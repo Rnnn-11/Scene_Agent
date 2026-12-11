@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "case_id": "scn_med_coastal_village",
+  "revision": "e1ca405c78383b9486a3c517643f79b5635d85b6ba22976c8060fac049d70535",
+  "parent_revision": null,
+  "workspace_ref": "snapshots/e1ca405c78383b9486a3c517643f79b5635d85b6ba22976c8060fac049d70535/workspace",
+  "registry_ref": "snapshots/e1ca405c78383b9486a3c517643f79b5635d85b6ba22976c8060fac049d70535/registry.json",
+  "tree_sha256": "6965896c936de343f0b97d6a607851ee55da4ac37cf0cf9209606fcaed2e6f2d",
+  "spec_sha256": "d7f30ab77156227908112291f4f8ca95963771645a7335f122a9b92a52f1a9b6",
+  "plan_sha256": "25c3ac63c8483cdbdffba2758990f269a200493570fa56ef8b45d90e12ba4b1e"
+}

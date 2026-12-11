@@ -1,0 +1,1 @@
+Extract SceneIntent from the exact supplied prompt. Return only the schema. Every explicit requirement, preference and purpose must point to exact Python Unicode string offsets and a verbatim quote in the prompt. Do not present inferred requirements as explicit. Preserve the prompt byte-for-byte. Put ambiguity in unresolved. Do not call external services.

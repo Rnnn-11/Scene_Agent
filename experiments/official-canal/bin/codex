@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Route the existing harnesses' Codex calls through Mify Responses."""
+
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+
+
+def main():
+    binary = os.environ.get("MIFY_CODEX_BIN", "")
+    if not binary or not Path(binary).is_absolute() or not os.access(binary, os.X_OK):
+        raise SystemExit("Set MIFY_CODEX_BIN to the absolute path of the installed Codex executable.")
+    if Path(binary).resolve() == Path(__file__).resolve():
+        raise SystemExit("MIFY_CODEX_BIN points to the gateway wrapper.")
+    args = sys.argv[1:]
+    if args in (["--version"], ["-V"]):
+        os.execv(binary, [binary, *args])
+
+    url = os.environ.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/")
+    route = urlsplit(url)
+    if (route.scheme not in ("http", "https") or not route.hostname or route.username
+            or route.password or route.query or route.fragment or not route.path.endswith("/v1")):
+        raise SystemExit("Set MIFY_RESPONSES_BASE_URL to the approved gateway's /v1 endpoint.")
+    if not os.environ.get("XM_API_KEY", "").strip():
+        raise SystemExit("Load XM_API_KEY from the server's private credential file.")
+
+    options = (
+        'model_provider="mify"',
+        'model_providers.mify.name="Mify"',
+        'model_providers.mify.base_url=' + json.dumps(url),
+        'model_providers.mify.wire_api="responses"',
+        'model_providers.mify.env_key="XM_API_KEY"',
+        'model_providers.mify.requires_openai_auth=false',
+        'model_providers.mify.supports_websockets=false',
+        'check_for_update_on_startup=false',
+        'shell_environment_policy.exclude=["XM_API_KEY","MIFY_API_KEY","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
+    )
+    arguments = [item for option in options for item in ("-c", option)]
+    os.execv(binary, [binary, *arguments, *args])
+
+
+if __name__ == "__main__":
+    main()

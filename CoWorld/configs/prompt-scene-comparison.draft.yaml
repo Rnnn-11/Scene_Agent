@@ -1,0 +1,41 @@
+# Not executable or frozen: complete workflows and independent scoring must be verified.
+status: draft_blocked
+case:
+  id: scn_hard_canal_town
+  repository: https://github.com/gaoypeng/3dcodeverse.git
+  commit: 5f66671f562e351cdb17b04ecc332708873bdf86
+  path: eval/bench/prompts/scenes_v2.yaml
+  content_sha256: 382244ff854c017aee1072855a02501f02ff6ede69c65a4b87a2452ada2cfe9b
+  must_have_count: 12
+modeling: {model: gpt-6.2-astra, effort: high, replacement_allowed: false}
+groups: 3
+independent_generations_per_side_per_group: 1
+start: empty_workspace
+sides:
+  native: {workflow: native_3dcodeverse, commit: null}
+  coworld: {workflow: complete_coworld, commit: null}
+freeze_required:
+  - both_clean_harness_commits
+  - modeling_parameters_and_actual_model_receipts
+  - repair_and_stop_configuration
+  - independent_scorer_version_and_identity_blinding
+  - identical_sampling_and_rubric
+  - final_candidate_selection_rule
+  - budgets_and_extra_model_limits
+scoring:
+  unloaded_after_repairs: 0
+  retain_unloaded_in_denominator: true
+  loaded_with_missing_must_haves: normal_rubric
+  unrounded_source: independent_native_judgment.raw.caps.overall
+  mean: unrounded_three_final_scores
+  pass: coworld_mean_strictly_greater_than_native
+faults:
+  infrastructure_retry: affected_side_only_same_frozen_configuration
+  require_logged_attribution_before_opponent_score_seen: true
+  retain_original_failure_and_opponent_result: true
+required_temporal_evidence:
+  - boat_passes_under_bridge
+  - camera_cranes_from_quay_to_bridge_crest
+  - camera_never_clips_bridge_or_facades
+cost_without_billing_receipt: not_obtained
+conclusion_scope: two_complete_systems_on_three_independent_generations_of_official_canal_town

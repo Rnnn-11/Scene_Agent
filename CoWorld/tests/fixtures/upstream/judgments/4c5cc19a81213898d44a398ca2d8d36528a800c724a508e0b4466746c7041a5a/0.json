@@ -1,0 +1,206 @@
+{
+  "tree_sha256": "4c5cc19a81213898d44a398ca2d8d36528a800c724a508e0b4466746c7041a5a",
+  "spec_sha256": "988d6f72b205affe7788668e3f20df09000f2918e0e00c674b030a0d2575dca3",
+  "plan_sha256": "5264d42e05078ba24b596111970578aec18b6f74ab2b4f3464d1cf162b89b6e3",
+  "judgment": {
+    "summary": "A curved timber footbridge spans a reflective pond with three koi, flanked by two stone lanterns under a red tree. The bridge planks and rails read clearly, but the garden ends at a rectangular patch of grooves and the broad foliage clumps lack a maple silhouette.",
+    "issues": [
+      {
+        "target": "PondCourt",
+        "kind": "composition",
+        "severity": "major",
+        "evidence": "MONTAGE 2 top-left (overview_front_right) shows a small rectangular patch isolated on a broad plate within a single band of rounded hills."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "detail",
+        "severity": "major",
+        "evidence": "DETAIL CROP 1 shows smooth red polyhedra forming the crown above a thick trunk with little visible branching."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "material",
+        "severity": "minor",
+        "evidence": "DETAIL CROP 1 shows exceptionally even grooves terminating against a bare oval pond edge with little visible gravel texture."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "effect",
+        "severity": "minor",
+        "evidence": "MONTAGE 1 top-right (Bridge) shows reflections breaking into broad angular fields across a large fraction of the pond."
+      },
+      {
+        "target": "Bridge",
+        "kind": "composition",
+        "severity": "minor",
+        "evidence": "MONTAGE 1 top-right (Bridge) looks across the bridge from nearly the Arrival bearing and cuts off much of the near lantern."
+      }
+    ],
+    "defects": {
+      "wrong_place": {
+        "present": false
+      },
+      "camera_unusable": {
+        "present": false
+      },
+      "unlit_or_blown": {
+        "present": false
+      },
+      "floating_asset": {
+        "present": false
+      },
+      "sunken_asset": {
+        "present": false
+      },
+      "interpenetration": {
+        "present": false
+      },
+      "wrong_scale": {
+        "present": false
+      },
+      "hard_edged_particles": {
+        "present": false
+      },
+      "missing_planned_element": {
+        "present": false
+      },
+      "hero_misplaced": {
+        "present": false
+      },
+      "empty_zone": {
+        "present": false
+      },
+      "placeholder_material": {
+        "present": false
+      },
+      "nothing_moves": {
+        "present": false
+      },
+      "world_edge_visible": {
+        "present": false
+      },
+      "flat_ground": {
+        "present": false
+      },
+      "monotonous_vegetation": {
+        "present": false
+      },
+      "empty_midground": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows only blank tan ground between the garden and the distant hills."
+      },
+      "diorama_look": {
+        "present": true,
+        "evidence": "MONTAGE 2 top-left (overview_front_right) shows a small rectangular patch isolated on a broad plate within a single band of rounded hills."
+      },
+      "undressed_scene": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows a completely bare pond margin and bridge landing, with no bank stones, plants or approach path."
+      },
+      "thin_atmosphere": {
+        "present": false
+      }
+    },
+    "acceptance": {
+      "a1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows the requested garden features together in warm light against hazy hills."
+      },
+      "must1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows a dark tree silhouette reflected in the blue pond."
+      },
+      "must2": {
+        "verified": true,
+        "evidence": "DETAIL CROP 1 shows a timber deck and paired rails arching from bank to bank."
+      },
+      "must3": {
+        "verified": true,
+        "evidence": "DETAIL CROP 1 shows two separate stone lanterns with open chambers, capped roofs and pedestal bases."
+      },
+      "must4": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows a red-crowned deciduous tree behind the bridge, although individual maple leaves are indistinct."
+      },
+      "must5": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows closely spaced rake lines in the gravel around the pond."
+      },
+      "must6": {
+        "verified": true,
+        "evidence": "MONTAGE 1 right-hand Bridge tiles show changing contours in the water reflection and measured Bridge motion covers 8.8% of pixels."
+      }
+    },
+    "criteria": {
+      "brief_fidelity": {
+        "score": 0.85,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows all required landmarks together, with the red canopy only weakly suggesting a maple."
+      },
+      "composition_and_camera": {
+        "score": 0.64,
+        "evidence": "MONTAGE 1 top-left (Arrival) establishes the full arrangement but top-right (Bridge) tightens almost the same angle and crops the right-hand lantern."
+      },
+      "lighting_atmosphere": {
+        "score": 0.77,
+        "evidence": "MONTAGE 1 top-left (Arrival) has warm gravel, shade under the canopy and softened distant hills, with limited modeling across the lantern faces."
+      },
+      "asset_quality_detail": {
+        "score": 0.54,
+        "evidence": "DETAIL CROP 1 resolves individual deck boards and the open lantern housings, while the foliage and orange fish bodies remain largely featureless solids."
+      },
+      "spatial_coherence_scale": {
+        "score": 0.82,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows the deck crossing between believable landings and the measured placement check finds all seven assets supported, although neither end has a visible approach."
+      },
+      "materials_shaders_effects": {
+        "score": 0.61,
+        "evidence": "MONTAGE 1 top-right (Bridge) distinguishes timber and reflective water, but the reflected shapes are angular and the lantern stone looks uniformly smooth."
+      },
+      "animation_life": {
+        "score": 0.78,
+        "evidence": "The measured change of 1.9% in Arrival and 8.8% in Bridge agrees with the moving koi and changing water contours in MONTAGE 1."
+      },
+      "technical_cleanliness": {
+        "score": 0.89,
+        "evidence": "MONTAGE 1 top-right (Bridge) renders the open railings and reflected shoreline cleanly, while the probe reports unnamed meshes and shader preflight passes."
+      }
+    },
+    "improvement_plan": [
+      {
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Extend the garden out from the bridge landings with stepping stones, asymmetrical rock groups and low planting that connects the pond to its surroundings.",
+        "priority": 1,
+        "expected_gain": 0.09
+      },
+      {
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Build the maple crown from layered sprays of lobed leaves on fine branching limbs to open gaps in its silhouette.",
+        "priority": 2,
+        "expected_gain": 0.06
+      },
+      {
+        "target": "PondCourt",
+        "kind": "material",
+        "instruction": "Give the gravel a fine mineral texture beneath shallower rake marks that follow the shoreline.",
+        "priority": 3,
+        "expected_gain": 0.04
+      },
+      {
+        "target": "PondCourt",
+        "kind": "effect",
+        "instruction": "Break up the reflected tree into fine low-amplitude ripples across the water.",
+        "priority": 4,
+        "expected_gain": 0.03
+      },
+      {
+        "target": "Bridge",
+        "kind": "composition",
+        "instruction": "Position the Bridge camera near the deck entrance looking along the planks toward the far bank to give the second view a distinct subject.",
+        "priority": 5,
+        "expected_gain": 0.04
+      }
+    ]
+  }
+}

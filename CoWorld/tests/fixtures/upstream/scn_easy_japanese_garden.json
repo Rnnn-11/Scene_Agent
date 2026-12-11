@@ -1,0 +1,26 @@
+{
+  "prompt": "a small japanese garden with a koi pond, a wooden bridge, stone lanterns, raked gravel and a maple tree, soft afternoon light",
+  "tier": "easy",
+  "category": "nature",
+  "must_have": [
+    "pond with reflective water",
+    "arched bridge",
+    "at least two stone lanterns",
+    "maple tree with red foliage",
+    "raked gravel pattern",
+    "gentle water ripple animation"
+  ],
+  "schema_version": 1,
+  "case_id": "scn_easy_japanese_garden",
+  "track": "scene",
+  "language": "scene_threejs",
+  "dimensions_m": {},
+  "constraints": {},
+  "provenance": {
+    "repo": "https://github.com/gaoypeng/3dcodeverse.git",
+    "commit": "5f66671f562e351cdb17b04ecc332708873bdf86",
+    "path": "eval/bench/prompts/scenes_v1.yaml",
+    "blob_sha": "79aa70b897868be275b89b3130b6b4187fc03636"
+  },
+  "content_sha256": "73ff5d61a49b9b95b6921a37f5bea13f147623671b3120c8d538a0d2f4294fb8"
+}

@@ -1,0 +1,15 @@
+verse: {repo: https://github.com/gaoypeng/3dcodeverse.git, commit: 55d00d059d6d57a71eae9b73eccb910e773d6166, license: Apache-2.0}
+history: {repo: https://github.com/gaoypeng/3dcodeverse.git, commit: 5f66671f562e351cdb17b04ecc332708873bdf86}
+solar: {repo: https://github.com/Enderfga/SolarRenderer.git, commit: fa8e6f18695552c9d9a999996b7d44db2cf11d69, license: Apache-2.0, weights_license: MiniMax-H3}
+runtime: {python: '3.13', node: 24, three: 0.182.0, plugin: 0.0.15}
+weights:
+  h3:
+    repo: MiniMaxAI/MiniMax-H3
+    revision: 12253298adb81e36757eabebb81d2ba1c0cc70cc
+    transformer_bf16_bytes: 66280504216
+  solar:
+    repo: Enderfga/SolarRenderer
+    revision: c5512be825f297ed8db390cbeda0289fb0c24779
+    files:
+      solarrenderer_control_lora.safetensors: bbd1b3cb01f59e5ead1a195341c0ecf44a1a8e02b3b26ccccd50c5f826f7ffe4
+      solarrenderer_4step_lora.safetensors: 26494ad0c9acafe61926e4a2203b16e3c616eabf87f0b35875bfc8f57789a4fe

@@ -1,0 +1,1 @@
+Author plan.json in this workspace for the supplied exact CaseSpec. Follow the supplied scene plan contract. Provide at least two authored views, including a fixed close view of the editable near-field object last. Finish after writing the plan.

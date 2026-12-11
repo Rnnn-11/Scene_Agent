@@ -1,0 +1,1 @@
+Choose skip, image, video or both using the registered objects, local images, allowed modes and remaining budget. Use the supplied candidate request identifiers and capture metadata. Explain which views address appearance or geometry and what alternatives you considered. Return the required JSON.

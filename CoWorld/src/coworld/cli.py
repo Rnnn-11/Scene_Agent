@@ -1,0 +1,350 @@
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .baseline import baseline
+from .capture import Capture
+from .case_import import load_case
+from .contracts import CaseSpec, PatchPlan, VisualEvidence
+from .diagnosis import diagnose
+from .doctor import doctor
+from .evaluate import evaluate, report
+from .loop import Loop, fork, stage
+from .query import ARMS, template
+from .reference import generate
+from .validate import Validator
+from .workspace import (
+    Failure,
+    config,
+    contained,
+    describe,
+    read,
+    runpath,
+    verified,
+    write,
+)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="coworld")
+    p.add_argument("--config", default="configs/mvp.yaml")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    gen = sub.add_parser("generate")
+    source = gen.add_mutually_exclusive_group()
+    source.add_argument("--prompt")
+    source.add_argument("--case", help="Use a hash-verified registered upstream case.")
+    gen.add_argument("--run", required=True)
+    gen.add_argument("--resume", action="store_true")
+    gen.add_argument("--live", action="store_true")
+    gen.add_argument("--prepare-only", action="store_true")
+    gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
+    blockout = sub.add_parser("review-blockout")
+    blockout.add_argument("--run", required=True)
+    blockout.add_argument("--from-run", required=True)
+    blockout.add_argument("--revision")
+    blockout.add_argument("--live", action="store_true")
+    comparison = sub.add_parser("report-prompt-comparison")
+    comparison.add_argument("--run", required=True)
+    comparison.add_argument("--protocol", required=True)
+    comparison_run = sub.add_parser("run-prompt-comparison")
+    comparison_run.add_argument("--run", required=True)
+    comparison_run.add_argument("--protocol", required=True)
+    comparison_run.add_argument("--group", type=int, required=True)
+    comparison_run.add_argument("--side", choices=("native", "coworld"), required=True)
+    region = sub.add_parser("refine-region")
+    region.add_argument("--run", required=True)
+    region.add_argument("--from-run", required=True)
+    region.add_argument("--review", type=Path, required=True)
+    region.add_argument("--target", action="append", required=True)
+    region.add_argument("--trial-criterion", help="Run an isolated trial on one unresolved blockout criterion.")
+    region.add_argument("--resume", action="store_true")
+    region.add_argument("--live", action="store_true")
+    doc = sub.add_parser("doctor")
+    doc.add_argument("--write", default="runs/preflight.json")
+    cases = sub.add_parser("cases")
+    cases.add_argument("action", choices=["verify"])
+    cases.add_argument("--catalog", default="configs/cases.yaml")
+    diagnosis = sub.add_parser("diagnose")
+    diagnosis.add_argument("--run", required=True)
+    diagnosis.add_argument("--score", required=True)
+    for name in (
+        "baseline",
+        "capture",
+        "reference",
+        "patch",
+        "validate",
+        "loop",
+        "eval",
+    ):
+        c = sub.add_parser(name)
+        c.add_argument("--run", required=True)
+        if name in ("baseline", "reference", "patch", "loop", "eval"):
+            c.add_argument("--live", action="store_true")
+        if name == "baseline":
+            c.add_argument("--case", required=True)
+            c.add_argument("--judge", choices=["loop", "skip"], default="loop")
+        elif name == "capture":
+            c.add_argument("--revision", default="head")
+            c.add_argument(
+                "--profile", choices=["solar-landscape"], default="solar-landscape"
+            )
+        elif name == "reference":
+            c.add_argument("--from-run")
+            c.add_argument(
+                "--mode", choices=["skip", "image", "video", "both"], required=True
+            )
+            c.add_argument(
+                "--backend",
+                choices=["fixture", "image-api", "flux", "solar", "live-stack"],
+                default="fixture",
+            )
+        elif name == "patch":
+            c.add_argument(
+                "--from",
+                dest="source",
+                choices=["latest-reference"],
+                default="latest-reference",
+            )
+            c.add_argument("--stage-only", action="store_true")
+            c.add_argument("--backend", choices=["fixture", "live-stack"])
+        elif name == "validate":
+            c.add_argument("--candidate", choices=["latest"], default="latest")
+        elif name == "loop":
+            c.add_argument("--from-run")
+            c.add_argument("--arm", choices=list(ARMS), default="both")
+            c.add_argument(
+                "--backend", choices=["fixture", "live-stack"], default="fixture"
+            )
+            c.add_argument("--resume", action="store_true")
+            c.add_argument("--adaptive", action="store_true", default=None)
+        elif name == "eval":
+            c.add_argument("action", choices=["run", "report"])
+            c.add_argument("--experiment", default="configs/experiment.yaml")
+            c.add_argument(
+                "--stage", choices=["offline", "pilot", "extended"], default="offline"
+            )
+            c.add_argument("--from-records", action="store_true")
+    return p
+
+
+def execute(a):
+    cfg = config(a.config)
+    if a.cmd == "generate":
+        from .generation import generate_scene
+
+        run = runpath(a.run)
+        if a.complete and not a.prepare_only and not a.live:
+            raise Failure("live_required", "complete generation uses live scene review")
+        state = generate_scene(run, a.prompt, cfg, live=a.live,
+                               resume=a.resume, prepare_only=a.prepare_only, case_id=a.case)
+        if a.complete and not a.prepare_only:
+            from .scene_completion import complete_scene
+
+            return complete_scene(run, cfg)
+        return state
+    if a.cmd == "review-blockout":
+        from .blockout_review import review_blockout
+
+        return review_blockout(runpath(a.run), runpath(a.from_run), a.revision, cfg, live=a.live)
+    if a.cmd == "report-prompt-comparison":
+        from .prompt_comparison import comparison_report
+
+        return comparison_report(runpath(a.run), config(a.protocol))
+    if a.cmd == "run-prompt-comparison":
+        from .comparison_run import run_comparison_side
+
+        return run_comparison_side(runpath(a.run), config(a.protocol), a.group, a.side)
+    if a.cmd == "refine-region":
+        from .region_generation import refine_region
+
+        return refine_region(runpath(a.run), runpath(a.from_run), a.review, a.target,
+                             cfg, live=a.live, resume=a.resume, trial_criterion=a.trial_criterion)
+    if a.cmd == "doctor":
+        result = doctor(cfg, Path(a.write))
+        if result["engineering"] != "ready":
+            raise Failure("preflight_failed", a.write)
+        return {k: v for k, v in result.items() if k != "checks"} | {"report": a.write}
+    if a.cmd == "cases":
+        return {
+            cid: CaseSpec.model_validate(
+                load_case(cid, a.catalog, repo=Path(cfg["verse"]))
+            ).content_sha256
+            for cid in config(a.catalog)
+        }
+    run = runpath(a.run)
+    if a.cmd == "diagnose":
+        head = read(run / "head.json")
+        source = verified(run, head)
+        score = Path(a.score).resolve()
+        judge_workspace = next(
+            (
+                p
+                for p in score.parents
+                if (p / "spec.json").is_file() and (p / "plan.json").is_file()
+            ),
+            None,
+        )
+        if judge_workspace is None or describe(judge_workspace) != describe(source):
+            raise Failure("stale_revision", "score workspace differs from head")
+        state = read(run / "run.json")
+        capture = contained(run, state["capture_ref"])
+        manifest = read(capture / "manifest.json")
+        views = (
+            capture.glob("rgb-*.png")
+            if manifest["revision"] == head["revision"]
+            else ()
+        )
+        return diagnose(
+            head,
+            contained(run, head["registry_ref"]),
+            score,
+            views,
+            run / "run.json",
+        ).model_dump()
+    if a.cmd == "baseline":
+        return baseline(run, a.case, cfg, a.live, a.judge)
+    if a.cmd == "eval":
+        return (
+            report(run)
+            if a.action == "report"
+            else evaluate(run, a.experiment, a.stage, cfg, a.live)
+        )
+    if getattr(a, "from_run", None):
+        if getattr(a, "resume", False):
+            raise Failure(
+                "invalid_arguments", "--resume and --from-run are mutually exclusive"
+            )
+        fork(runpath(a.from_run), run)
+    if not (run / "head.json").exists():
+        raise Failure("missing_run", str(run))
+    state = read(run / "run.json")
+    head = read(run / "head.json")
+    capdir = contained(run, state["capture_ref"])
+    if a.cmd == "loop":
+        if not a.resume and not a.from_run:
+            raise Failure("invalid_arguments", "use --from-run or --resume")
+        if a.adaptive is not None:
+            cfg["adaptive"] = a.adaptive
+        elif a.resume and state.get("adaptive"):
+            cfg["adaptive"] = True
+        return Loop(cfg).run(run, a.arm, a.backend, a.resume, a.live)
+    if a.cmd == "capture":
+        if a.revision not in ("head", head["revision"]):
+            raise Failure("stale_revision", a.revision)
+        dest = run / "captures" / head["revision"] / a.profile
+        manifest = Capture(cfg).export(verified(run, head), dest, head["revision"])
+        state["capture_ref"] = str(dest.relative_to(run))
+        write(run / "run.json", state)
+        return {
+            "capture": str(dest / "manifest.json"),
+            "capture_id": manifest["capture_id"],
+            "coverage": manifest["coverage"],
+        }
+    if a.cmd == "reference":
+        if (a.backend == "solar" and a.mode != "video") or (
+            a.backend in ("image-api", "flux") and a.mode != "image"
+        ):
+            raise Failure("unsupported_condition", a.mode)
+        cap = read(capdir / "manifest.json")
+        q = template(
+            a.mode,
+            cap,
+            read(run / "case.json")["prompt"]
+            + " Preserve camera and layout; refine target timber surfaces and joins.",
+        )
+        dest = (
+            run
+            / "queries"
+            / f"request-{len(list((run / 'queries').glob('request-*'))):04}"
+        )
+        result = generate(run, q, a.mode, capdir, dest, cfg, a.backend, a.live)
+        state["latest_reference"] = str(dest.relative_to(run))
+        write(run / "run.json", state)
+        if result["status"] != "succeeded":
+            raise Failure(
+                "blocked_live"
+                if result["status"] == "unavailable"
+                else result["status"],
+                str(dest / "result.json"),
+            )
+        return {"status": result["status"], "result": str(dest / "result.json")}
+    if a.cmd == "patch":
+        ref = contained(run, state["latest_reference"])
+        res = read(ref / "result.json")
+        if res["status"] != "succeeded":
+            raise Failure("reference_failed", str(ref))
+        decision = read(ref / "decision.json")
+        if any(q["scene_revision"] != head["revision"] for q in decision["requests"]):
+            raise Failure("stale_revision", str(ref))
+        n = state.get("completed_round", 0) + 1
+        dest = (
+            run
+            / f"rounds/r{n:02}/attempt-{len(list((run / f'rounds/r{n:02}').glob('attempt-*')))}"
+        )
+        dest.mkdir(parents=True)
+        write(dest / "base.json", head)
+        backend = a.backend or ("live-stack" if a.live else "fixture")
+        stage(
+            run,
+            cfg,
+            backend,
+            a.live,
+            head,
+            capdir,
+            res["children"],
+            dest,
+            ["appearance", "geometry"],
+        )
+        state["candidate_ref"] = str(dest.relative_to(run))
+        write(run / "run.json", state)
+        return {"status": "staged", "candidate": str(dest)}
+    if a.cmd == "validate":
+        dest = contained(run, state["candidate_ref"])
+        plan = PatchPlan.model_validate(read(dest / "patch/plan.json"))
+        ev = [VisualEvidence.model_validate(x) for x in read(dest / "evidence.json")]
+        n = state.get("completed_round", 0) + 1
+        v = Validator(cfg).check(
+            run, head, dest / "workspace", plan, ev, dest / "validation", n
+        )
+        if v.verdict != "accept":
+            raise Failure(v.verdict, str(dest / "validation/report.json"))
+        return v.model_dump()
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        result = execute(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except (
+        Failure,
+        ValidationError,
+        OSError,
+        subprocess.SubprocessError,
+        KeyError,
+        ValueError,
+    ) as exc:
+        print(
+            json.dumps(
+                {"status": getattr(exc, "code", "tool_error"), "error": str(exc)},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    finally:
+        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region"):
+            from .audit import summarize
+
+            if args.run.isidentifier() or all(
+                c.isalnum() or c in "_-" for c in args.run
+            ):
+                summarize(runpath(args.run), config(args.config))
+
+
+if __name__ == "__main__":
+    main()

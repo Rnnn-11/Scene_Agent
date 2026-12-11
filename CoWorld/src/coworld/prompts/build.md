@@ -1,0 +1,1 @@
+Build the normalized plan as a Three.js scene. Read spec.json and plan.json. Assign a unique persistent userData.coworldId to each direct child of a c3d_zone. For the near-field cottage or bridge give its root userData.editPaths listing its dedicated module. Use deterministic animation and geometry. Finish after writing the scene modules.

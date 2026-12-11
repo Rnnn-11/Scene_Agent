@@ -1,0 +1,101 @@
+{
+  "title": "Lantern Quay",
+  "summary": "a coastal fishing village at dusk with a harbour, moored boats, cottages with lit windows, a lighthouse and gentle animated waves",
+  "setting": "Small coastal fishing village in late autumn dusk",
+  "mood": "quiet",
+  "bounds": {
+    "center": [
+      0.0,
+      3.0,
+      0.0
+    ],
+    "extents": [
+      36.0,
+      12.0,
+      28.0
+    ]
+  },
+  "environment": "Ground at y=0, distant hills at 65m, sun azimuth 35 degrees and fill from a blue sky; near fog at 20m, far at 120m.",
+  "interior": false,
+  "glazed": false,
+  "zones": [
+    {
+      "name": "Waterfront",
+      "description": "Three fishing boats moored in front of a stone quay.",
+      "bbox": {
+        "center": [
+          0.0,
+          2.0,
+          3.0
+        ],
+        "extents": [
+          36.0,
+          8.0,
+          10.0
+        ]
+      },
+      "contents": []
+    },
+    {
+      "name": "Quayside",
+      "description": "Three cottages along the quay front and one striped lighthouse to the east.",
+      "bbox": {
+        "center": [
+          0.0,
+          4.0,
+          -4.5
+        ],
+        "extents": [
+          36.0,
+          12.0,
+          5.0
+        ]
+      },
+      "contents": []
+    }
+  ],
+  "assets": [],
+  "effects": [],
+  "animation": [
+    "Boats rise and rock with the swell. The lighthouse beam rotates."
+  ],
+  "cameras": [
+    {
+      "name": "Harbour",
+      "position": [
+        12.0,
+        6.0,
+        16.0
+      ],
+      "look_at": [
+        0.0,
+        2.0,
+        -2.0
+      ],
+      "fov": 48.0,
+      "purpose": "Fishing boats against the village and the lighthouse."
+    },
+    {
+      "name": "Facade",
+      "position": [
+        2.0,
+        3.3,
+        5.0
+      ],
+      "look_at": [
+        -2.0,
+        1.9,
+        -3.0
+      ],
+      "fov": 50.0,
+      "purpose": "Looking over quay at the central cottage."
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "a1",
+      "text": "a coastal fishing village at dusk with a harbour, moored boats, cottages with lit windows, a lighthouse and gentle animated waves",
+      "how": "visual"
+    }
+  ]
+}
