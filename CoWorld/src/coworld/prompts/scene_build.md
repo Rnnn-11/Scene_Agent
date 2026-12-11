@@ -1,0 +1,3 @@
+Build the supplied free-text scene from spec.json, plan.json and scene-plan.json. Follow the supplied native Three.js contract. All scene objects must belong to the planned regions with stable unique userData.coworldId. Set userData.editPaths to dedicated source modules. Preserve both plans and spec.json. Deterministic animation and geometry. Honor purpose, edit granularity and all prompt requirements, not only aesthetics. Do not touch parent directories. Finish after writing the scene modules.
+
+Write a runnable scene entrypoint and minimal geometry for every required zone first. Confirm all required files are present before spending time on asset detailing. Prefer a small complete blockout to a partially written detailed scene.

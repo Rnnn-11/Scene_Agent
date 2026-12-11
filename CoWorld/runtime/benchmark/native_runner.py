@@ -1,0 +1,165 @@
+"""Launch the pinned native benchmark with a Codex CLI ChatModel transport.
+
+Run with the pinned upstream harness and eval directories first on PYTHONPATH.
+The native stage graph, prompts, selection, and scorer are supplied by upstream.
+"""
+
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from codeverse3d.agents.backends import parse_codex_jsonl
+from codeverse3d.contracts.chat import ChatResponse, ImagePart
+from codeverse3d.models import registry
+from codeverse3d.models.base import ModelError
+
+
+class CodexCLITransport:
+    provider = "codex-cli"
+
+    def __init__(self, model, timeout_s=600, **_):
+        self.model = model
+        self.timeout_s = timeout_s
+
+    @property
+    def id(self):
+        return f"{self.provider}:{self.model}"
+
+    def generate(self, request):
+        # Planning is a generation stage and uses the frozen effort for the experiment.
+        effort = os.environ.get("COWORLD_NATIVE_REASONING", "high")
+        root = Path(os.environ["COWORLD_NATIVE_CALLS"]).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        log = Path(tempfile.mkdtemp(prefix="request-", dir=root))
+        (log / "invocation.json").write_text(
+            json.dumps(
+                {
+                    "model": self.model,
+                    "effort": effort,
+                    "billing_receipt": "not_obtained",
+                    "stage": request.label,
+                    "version": subprocess.check_output(
+                        ["codex", "--version"], text=True
+                    ).strip(),
+                }
+            )
+            + "\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="coworld-native-judge-") as temp:
+            folder = Path(temp)
+            answer = folder / "response.txt"
+            command = [
+                "codex",
+                "exec",
+                "--ignore-user-config",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--json",
+                "-s",
+                "read-only",
+                "-C",
+                str(folder),
+                "-m",
+                self.model,
+                "-c",
+                "model_reasoning_effort=" + json.dumps(effort),
+                "-o",
+                str(answer),
+            ]
+            prompt = [request.system]
+            image_count = 0
+            for message in request.messages:
+                prompt.append(f"## {message.role}")
+                for part in message.parts:
+                    if isinstance(part, ImagePart):
+                        if part.path:
+                            path = Path(part.path).resolve()
+                        else:
+                            path = folder / f"attachment-{image_count}.png"
+                            path.write_bytes(base64.b64decode(part.data_b64 or ""))
+                        command.extend(["--image", str(path)])
+                        image_count += 1
+                        prompt.append(f"Attachment {image_count}: {part.label}")
+                    else:
+                        prompt.append(part.text)
+            if request.response_schema:
+                prompt.extend(
+                    [
+                        "Return only JSON conforming to this schema.",
+                        json.dumps(request.response_schema, ensure_ascii=False),
+                    ]
+                )
+            started = time.monotonic()
+            with (
+                (log / "events.jsonl").open("w") as stdout,
+                (log / "stderr.log").open("w") as stderr,
+            ):
+                try:
+                    proc = subprocess.run(
+                        [*command, "-"],
+                        input="\n\n".join(prompt),
+                        text=True,
+                        stdout=stdout,
+                        stderr=stderr,
+                        timeout=min(
+                            request.max_wait_s or self.timeout_s, self.timeout_s
+                        ),
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    raise ModelError(
+                        f"Codex CLI transport failed; see {log}: {exc}", attempts=1
+                    ) from exc
+            events = parse_codex_jsonl((log / "events.jsonl").read_text())
+            usage = events.usage(self.model)
+            usage.latency_ms = round((time.monotonic() - started) * 1000)
+            if proc.returncode or not answer.is_file():
+                reason = next(iter(events.errors), "no completed Codex CLI response")
+                raise ModelError(f"{reason}; invocation {log}", usage=usage, attempts=1)
+            result = answer.read_text().strip()
+            (log / "response.txt").write_text(result + "\n")
+            parsed = None
+            if request.response_schema:
+                fence = chr(96) * 3
+                try:
+                    parsed = json.loads(
+                        result.removeprefix(fence + "json").removesuffix(fence).strip()
+                    )
+                except ValueError as exc:
+                    raise ModelError(
+                        f"invalid JSON response; invocation {log}",
+                        usage=usage,
+                        attempts=1,
+                    ) from exc
+            return ChatResponse(
+                text=result,
+                parsed=parsed,
+                finish_reason="stop",
+                usage=usage,
+                raw={"attempts": 1, "transport_log": str(log)},
+            )
+
+
+def install_transport():
+    original = registry.build_chat_model
+
+    def build(model_id, **kwargs):
+        provider, model = registry.parse_model_id(model_id)
+        return (
+            CodexCLITransport(model, **kwargs)
+            if provider == "codex-cli"
+            else original(model_id, **kwargs)
+        )
+
+    registry.PROVIDERS = (*registry.PROVIDERS, "codex-cli")
+    registry.build_chat_model = build
+
+
+if __name__ == "__main__":
+    install_transport()
+    from bench.run_bench import main
+
+    raise SystemExit(main())

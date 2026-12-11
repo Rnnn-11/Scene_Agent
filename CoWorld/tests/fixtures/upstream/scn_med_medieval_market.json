@@ -1,0 +1,26 @@
+{
+  "prompt": "a medieval market square with market stalls under striped awnings, a central well, timber-framed houses and fluttering banners",
+  "tier": "medium",
+  "category": "urban",
+  "must_have": [
+    "at least four stalls with awnings",
+    "stone well",
+    "timber-framed houses around the square",
+    "banners or flags waving",
+    "cobblestone ground",
+    "daylight with shadows"
+  ],
+  "schema_version": 1,
+  "case_id": "scn_med_medieval_market",
+  "track": "scene",
+  "language": "scene_threejs",
+  "dimensions_m": {},
+  "constraints": {},
+  "provenance": {
+    "repo": "https://github.com/gaoypeng/3dcodeverse.git",
+    "commit": "5f66671f562e351cdb17b04ecc332708873bdf86",
+    "path": "eval/bench/prompts/scenes_v1.yaml",
+    "blob_sha": "79aa70b897868be275b89b3130b6b4187fc03636"
+  },
+  "content_sha256": "b14fdead2fc4b391ee2f2aa7cc5c485b5683846edc6d667e92820e02a6e3a455"
+}

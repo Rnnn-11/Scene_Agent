@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "case_id": "scn_easy_japanese_garden",
+  "revision": "85d117dab6c19b2b64d537aace5e71cbe89a6705233b9a0f902db11c9f562685",
+  "parent_revision": null,
+  "workspace_ref": "snapshots/85d117dab6c19b2b64d537aace5e71cbe89a6705233b9a0f902db11c9f562685/workspace",
+  "registry_ref": "snapshots/85d117dab6c19b2b64d537aace5e71cbe89a6705233b9a0f902db11c9f562685/registry.json",
+  "tree_sha256": "35ffe62cebc78fffc2ca45863645a83b21020dd1b70b0a67b4783f090e3b7858",
+  "spec_sha256": "988d6f72b205affe7788668e3f20df09000f2918e0e00c674b030a0d2575dca3",
+  "plan_sha256": "5264d42e05078ba24b596111970578aec18b6f74ab2b4f3464d1cf162b89b6e3"
+}

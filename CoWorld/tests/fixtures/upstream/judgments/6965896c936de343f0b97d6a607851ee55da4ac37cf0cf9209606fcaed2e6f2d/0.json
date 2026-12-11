@@ -1,0 +1,197 @@
+{
+  "tree_sha256": "6965896c936de343f0b97d6a607851ee55da4ac37cf0cf9209606fcaed2e6f2d",
+  "spec_sha256": "d7f30ab77156227908112291f4f8ca95963771645a7335f122a9b92a52f1a9b6",
+  "plan_sha256": "25c3ac63c8483cdbdffba2758990f269a200493570fa56ef8b45d90e12ba4b1e",
+  "judgment": {
+    "summary": "Three small cabin boats sit off a row of glowing cottages, with a striped lighthouse marking the end of the quay. The changing water reflections and beacon give the harbour life. The exposed quay, repeated cottage fronts and perimeter of smooth hills make the village feel like a display model.",
+    "issues": [
+      {
+        "target": "Quayside",
+        "kind": "detail",
+        "severity": "major",
+        "detail": "The cottages share the same bare doorway, two luminous rectangles and plain gable, and the working quay lacks mooring fittings or fishing equipment.",
+        "evidence": "DETAIL CROP 1 shows the same frontage on all three cottages and an empty strip of pavement beside the boats."
+      },
+      {
+        "target": "overall",
+        "kind": "geometry",
+        "severity": "major",
+        "detail": "A belt of rounded hill forms encloses a small straight waterfront on a rectangular ground plane.",
+        "evidence": "MONTAGE 2 top-right (overview_back_left) shows the plate corner beyond the continuous arc of round hills and a single strip of village in the middle."
+      },
+      {
+        "target": "Quayside",
+        "kind": "material",
+        "severity": "minor",
+        "detail": "The quay paving has a uniform smooth finish all the way to the cottage foundations.",
+        "evidence": "MONTAGE 1 top-right (Facade) shows broad strips of constant-colour pavement with sharp borders and no surface wear."
+      },
+      {
+        "target": "Waterfront",
+        "kind": "effect",
+        "severity": "minor",
+        "detail": "The beam has a hard geometric silhouette, and the reflections break into broad angular patches.",
+        "evidence": "MONTAGE 1 bottom-left (Harbour) shows the solid tapered beam beside the lantern and angular patches beneath the hulls."
+      }
+    ],
+    "defects": {
+      "wrong_place": {
+        "present": false
+      },
+      "camera_unusable": {
+        "present": false
+      },
+      "unlit_or_blown": {
+        "present": false
+      },
+      "floating_asset": {
+        "present": false
+      },
+      "sunken_asset": {
+        "present": false
+      },
+      "interpenetration": {
+        "present": false
+      },
+      "wrong_scale": {
+        "present": false
+      },
+      "hard_edged_particles": {
+        "present": false
+      },
+      "missing_planned_element": {
+        "present": false
+      },
+      "hero_misplaced": {
+        "present": false
+      },
+      "empty_zone": {
+        "present": false
+      },
+      "placeholder_material": {
+        "present": false
+      },
+      "nothing_moves": {
+        "present": false
+      },
+      "world_edge_visible": {
+        "present": false
+      },
+      "flat_ground": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-right (Facade) shows broad strips of constant-colour pavement with sharp borders and no surface wear."
+      },
+      "monotonous_vegetation": {
+        "present": false
+      },
+      "empty_midground": {
+        "present": false
+      },
+      "diorama_look": {
+        "present": true,
+        "evidence": "MONTAGE 2 top-right (overview_back_left) shows the plate corner beyond the continuous arc of round hills and a single strip of village in the middle."
+      },
+      "undressed_scene": {
+        "present": true,
+        "evidence": "DETAIL CROP 1 shows the same frontage on all three cottages and an empty strip of pavement beside the boats."
+      },
+      "thin_atmosphere": {
+        "present": false
+      }
+    },
+    "acceptance": {
+      "a1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left and bottom-left (Harbour) show three fishing boats beside glowing cottages and a lighthouse, with their reflections shifting on the dusk water."
+      },
+      "must1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Facade) shows the masonry face of the harbour wall and the water immediately below it."
+      },
+      "must2": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left and bottom-left (Harbour) show three boats holding station by the quay with changing hull attitudes as the water moves."
+      },
+      "must3": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Facade) shows bright gold cottage windows with surrounding bloom."
+      },
+      "must4": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left and bottom-left (Harbour) show the lighthouse casting its beam at different projected angles from the same lantern."
+      },
+      "must5": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Harbour) shows a teal upper sky grading through olive to a warm dark horizon."
+      },
+      "must6": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left and bottom-left (Harbour) show the rolling change in the stripes and reflected window shapes across the water."
+      }
+    },
+    "criteria": {
+      "brief_fidelity": {
+        "score": 0.87,
+        "evidence": "MONTAGE 1 top-left and bottom-left (Harbour) show three fishing boats beside glowing cottages and a lighthouse, with their reflections shifting on the dusk water."
+      },
+      "composition_and_camera": {
+        "score": 0.76,
+        "evidence": "MONTAGE 1 top-left (Harbour) layers boats, houses and beacon along the diagonal quay, while top-right (Facade) crops the nearest house and repeats the front elevation."
+      },
+      "lighting_atmosphere": {
+        "score": 0.75,
+        "evidence": "MONTAGE 1 top-left (Harbour) sets warm windows against cooler dusk water, though the uniformly pale lilac hills read as a single band of distance."
+      },
+      "asset_quality_detail": {
+        "score": 0.49,
+        "evidence": "DETAIL CROP 1 shows the same frontage on all three cottages and an empty strip of pavement beside the boats."
+      },
+      "spatial_coherence_scale": {
+        "score": 0.87,
+        "evidence": "MONTAGE 2 bottom-left (overview_top) shows three proportionately sized hulls alongside the quay, and measured placement passes all seven assets."
+      },
+      "materials_shaders_effects": {
+        "score": 0.63,
+        "evidence": "MONTAGE 1 bottom-left (Harbour) shows coloured water reflections, glowing panes and a visible beacon with hard edges around its shaft."
+      },
+      "animation_life": {
+        "score": 0.87,
+        "evidence": "Measured motion changes 25.5% of Harbour and 11.6% of Facade, with visibly rocking hulls, a turning beacon and shifting reflections in MONTAGE 1 bottom-left (Harbour)."
+      },
+      "technical_cleanliness": {
+        "score": 0.86,
+        "evidence": "MONTAGE 1 top-right (Facade) shows continuous roof and quay faces, and the probe and shader checks pass with a probe naming warning."
+      }
+    },
+    "improvement_plan": [
+      {
+        "target": "Quayside",
+        "kind": "geometry",
+        "instruction": "Give each cottage a distinct frontage with recessed frames, sills and a different roof or entry detail, and place bollards, coiled lines and fish crates along the working quay.",
+        "priority": 1,
+        "expected_gain": 0.09
+      },
+      {
+        "target": "Waterfront",
+        "kind": "geometry",
+        "instruction": "Replace the surrounding arc of rounded hills with headlands of varied profile and staggered distance that continue the shoreline beyond the quay.",
+        "priority": 2,
+        "expected_gain": 0.07
+      },
+      {
+        "target": "Quayside",
+        "kind": "material",
+        "instruction": "Break up the pavement with stone joints, damp patches and weathering at the base of the cottages.",
+        "priority": 3,
+        "expected_gain": 0.04
+      },
+      {
+        "target": "Waterfront",
+        "kind": "effect",
+        "instruction": "Feather the lighthouse shaft towards its sides and tip, and smooth the reflected shapes with finer ripple normals.",
+        "priority": 4,
+        "expected_gain": 0.04
+      }
+    ]
+  }
+}

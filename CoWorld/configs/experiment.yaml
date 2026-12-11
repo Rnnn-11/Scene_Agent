@@ -1,0 +1,11 @@
+name: 3DCodeVerse 历史场景题子集 × 当前 Scene Harness v2
+arms: [code-only, image, video, both]
+order_seed: 731
+judge_repeats: 2
+endpoint: last_accepted
+build_failure_score: 0
+infrastructure_failure_score: null
+stages:
+  offline: {cases: [scn_easy_japanese_garden], blocks: [0]}
+  pilot: {cases: [scn_med_coastal_village], blocks: [0]}
+  extended: {cases: [scn_med_coastal_village, scn_hard_canal_town], blocks: [0, 1, 2]}

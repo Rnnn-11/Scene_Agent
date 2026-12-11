@@ -1,0 +1,14 @@
+name: Co-World 2.0 paired experiments
+arms: [code-only, image, video, both]
+adaptive_comparator: true
+order_seed: 731
+judge_repeats: 2
+reference_rounds: [1]
+endpoint: global_best
+checkpoint: {repeats: 2, min_gain: 0.02}
+build_failure_score: 0
+infrastructure_failure_score: null
+stages:
+  offline: {cases: [scn_med_coastal_village], blocks: [0]}
+  pilot: {cases: [scn_med_coastal_village], blocks: [0]}
+  extended: {cases: [scn_med_coastal_village, scn_hard_canal_town], blocks: [0, 1, 2, 3, 4]}

@@ -1,0 +1,26 @@
+{
+  "prompt": "a coastal fishing village at dusk with a harbour, moored boats, cottages with lit windows, a lighthouse and gentle animated waves",
+  "tier": "medium",
+  "category": "landscape",
+  "must_have": [
+    "harbour wall and water",
+    "at least three boats bobbing",
+    "cottages with emissive windows",
+    "lighthouse with rotating beam",
+    "dusk sky gradient",
+    "wave animation"
+  ],
+  "schema_version": 1,
+  "case_id": "scn_med_coastal_village",
+  "track": "scene",
+  "language": "scene_threejs",
+  "dimensions_m": {},
+  "constraints": {},
+  "provenance": {
+    "repo": "https://github.com/gaoypeng/3dcodeverse.git",
+    "commit": "5f66671f562e351cdb17b04ecc332708873bdf86",
+    "path": "eval/bench/prompts/scenes_v1.yaml",
+    "blob_sha": "79aa70b897868be275b89b3130b6b4187fc03636"
+  },
+  "content_sha256": "c80e813a8f022b85c2bc315e06c9f678269f6210d08a56a7438773ffc95786aa"
+}

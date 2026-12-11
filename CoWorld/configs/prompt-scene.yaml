@@ -1,0 +1,54 @@
+schema_version: 1
+verse: vendor/3dcodeverse
+solar: vendor/SolarRenderer
+rounds: 2
+max_repairs: 1
+budgets:
+  image: 1
+  video: 1
+  usd: 0
+  wall_seconds: 3600
+  gpu_seconds: 1800
+  tokens: 500000
+  model_calls: 12
+image:
+  backend: flux
+  profile: flux-klein-local
+flux:
+  python: ../SolarRenderer/.venv/bin/python
+  weights: vendor/weights/flux2-klein-4b
+  lock: configs/flux2-klein-4b.lock.json
+  timeout_s: 900
+  seed: 0
+video:
+  backend: wan
+wan:
+  python: ../SolarRenderer/.venv/bin/python
+  repo: vendor/Wan2.1
+  dependencies: vendor/wan-python
+  weights: vendor/weights/wan21-vace-1.3b
+  lock: configs/wan21-vace-1.3b.lock.json
+  width: 832
+  height: 480
+  frames: 49
+  fps: 16
+  steps: 24
+  min_free_mib: 12000
+  timeout_s: 750
+solar_profile:
+  width: 1344
+  height: 768
+  frames: 158
+  fps: 24
+  seed: 0
+  timeout_s: 1800
+  steps: 4
+codex:
+  model: gpt-6.2-astra
+  effort: high
+  timeout_s: 600
+validation:
+  triangle_growth: 0.1
+  score_tolerance: 0.02
+  min_confidence: 0.75
+joint_first_frame: omit

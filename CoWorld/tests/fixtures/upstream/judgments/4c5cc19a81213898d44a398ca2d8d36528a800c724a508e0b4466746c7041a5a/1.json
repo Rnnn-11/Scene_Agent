@@ -1,0 +1,203 @@
+{
+  "tree_sha256": "4c5cc19a81213898d44a398ca2d8d36528a800c724a508e0b4466746c7041a5a",
+  "spec_sha256": "988d6f72b205affe7788668e3f20df09000f2918e0e00c674b030a0d2575dca3",
+  "plan_sha256": "5264d42e05078ba24b596111970578aec18b6f74ab2b4f3464d1cf162b89b6e3",
+  "judgment": {
+    "summary": "Two stone lanterns frame a planked arch bridge over a reflective pond with three koi, with a red tree and parallel rake marks defining the garden. The bare banks and isolated rectangular gravel patch make the scene feel like a display model, and the maple canopy has very little leaf structure.",
+    "issues": [
+      {
+        "target": "PondCourt",
+        "kind": "composition",
+        "severity": "major",
+        "detail": "The garden ends abruptly at the edge of its patterned gravel and gives way to empty terrain.",
+        "evidence": "MONTAGE 1 top-left (Arrival) shows an uninterrupted tan strip between the maple and the distant hills."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "detail",
+        "severity": "major",
+        "detail": "The red crown consists of a handful of solid lobes, with little silhouette detail to identify the maple.",
+        "evidence": "MONTAGE 1 top-right (Bridge) shows large smooth red masses directly above the exposed trunk."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "material",
+        "severity": "minor",
+        "detail": "The shoreline has a hard elliptical edge and the pond reflections form broad bands.",
+        "evidence": "DETAIL CROP 1 shows the blue reflective surface meeting the tan ground along a clean cut edge."
+      },
+      {
+        "target": "Bridge",
+        "kind": "composition",
+        "severity": "minor",
+        "detail": "The closer shot repeats the arrival angle and crops the nearest lantern.",
+        "evidence": "MONTAGE 1 top-right (Bridge) shows the lantern base and roof extending beyond the lower and right frame boundaries."
+      }
+    ],
+    "defects": {
+      "wrong_place": {
+        "present": false
+      },
+      "camera_unusable": {
+        "present": false
+      },
+      "unlit_or_blown": {
+        "present": false
+      },
+      "floating_asset": {
+        "present": false
+      },
+      "sunken_asset": {
+        "present": false
+      },
+      "interpenetration": {
+        "present": false
+      },
+      "wrong_scale": {
+        "present": false
+      },
+      "hard_edged_particles": {
+        "present": false
+      },
+      "missing_planned_element": {
+        "present": false
+      },
+      "hero_misplaced": {
+        "present": false
+      },
+      "empty_zone": {
+        "present": false
+      },
+      "placeholder_material": {
+        "present": false
+      },
+      "nothing_moves": {
+        "present": false
+      },
+      "world_edge_visible": {
+        "present": false
+      },
+      "flat_ground": {
+        "present": false
+      },
+      "monotonous_vegetation": {
+        "present": false
+      },
+      "empty_midground": {
+        "present": false
+      },
+      "diorama_look": {
+        "present": true,
+        "evidence": "MONTAGE 2 top-left (overview_front_right) shows the entire garden confined to a small rectangular patch on a plate enclosed by a belt of rounded hills."
+      },
+      "undressed_scene": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows an abrupt bare bank and an uninterrupted expanse of tan ground beyond the lanterns without any path, planting or stonework."
+      },
+      "thin_atmosphere": {
+        "present": false
+      }
+    },
+    "acceptance": {
+      "a1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows a warmly lit raked garden with a red tree, paired lanterns and an arched wooden bridge crossing a koi pond."
+      },
+      "must1": {
+        "verified": true,
+        "evidence": "DETAIL CROP 1 shows the inverted tree silhouette across the blue water."
+      },
+      "must2": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows both rail and planked walking surface arching over the pond."
+      },
+      "must3": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows two pagoda-roofed stone lanterns on opposite sides of the crossing."
+      },
+      "must4": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows a branching ornamental tree with red and orange foliage behind the bridge."
+      },
+      "must5": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows parallel rake grooves across the gravel surrounding the pond."
+      },
+      "must6": {
+        "verified": true,
+        "evidence": "MONTAGE 1 right column (Bridge) shows soft undulation in the reflected tree, with measured motion affecting 8.8% of that view."
+      }
+    },
+    "criteria": {
+      "brief_fidelity": {
+        "score": 0.84,
+        "evidence": "MONTAGE 1 top-left (Arrival) contains the named garden features and warm light, though the maple is represented by a generic lobed crown."
+      },
+      "composition_and_camera": {
+        "score": 0.69,
+        "evidence": "MONTAGE 1 top-left (Arrival) frames the entire ensemble while top-right (Bridge) repeats its angle and cuts through the foreground lantern."
+      },
+      "lighting_atmosphere": {
+        "score": 0.77,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows warm directional shading and pale receding hills, though the angular canopy has a dark, abrupt shadow beneath it."
+      },
+      "asset_quality_detail": {
+        "score": 0.59,
+        "evidence": "DETAIL CROP 1 shows individual deck boards, rail posts and open lantern chambers alongside smooth capsule-shaped fish and a lumpy canopy."
+      },
+      "spatial_coherence_scale": {
+        "score": 0.84,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows the bridge spanning the pond between grounded lanterns at compatible scales, consistent with seven passing placement checks."
+      },
+      "materials_shaders_effects": {
+        "score": 0.64,
+        "evidence": "DETAIL CROP 1 shows varied board tones and reflective blue water, though the gravel lines and unbroken tan banks have little granular texture."
+      },
+      "animation_life": {
+        "score": 0.79,
+        "evidence": "MONTAGE 1 right column (Bridge) shows koi and a changing reflected silhouette with motion measured on both authored cameras, although the broad distortion is pronounced."
+      },
+      "technical_cleanliness": {
+        "score": 0.94,
+        "evidence": "DETAIL CROP 1 shows intact bridge and lantern surfaces and the probe and shader preflight both passed, with a naming warning in the probe digest."
+      }
+    },
+    "improvement_plan": [
+      {
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Extend a stepping-stone path from the bridge approaches into staggered rock and shrub beds so the garden continues beyond the raked patch.",
+        "priority": 1,
+        "expected_gain": 0.1
+      },
+      {
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Split the maple crown into irregular branch-supported sprays with fine lobed foliage at the edges to make its species recognizable.",
+        "priority": 2,
+        "expected_gain": 0.07
+      },
+      {
+        "target": "PondCourt",
+        "kind": "material",
+        "instruction": "Model an irregular gravel lip with small bank stones and granular variation so the pond sits naturally in the ground.",
+        "priority": 3,
+        "expected_gain": 0.06
+      },
+      {
+        "target": "Bridge",
+        "kind": "composition",
+        "instruction": "Move the camera toward one bridge approach and aim along the planks to give the second shot its own subject and depth.",
+        "priority": 4,
+        "expected_gain": 0.04
+      },
+      {
+        "target": "PondCourt",
+        "kind": "animation",
+        "instruction": "Add smaller overlapping wavelets and reduce the broad reflection displacement to give the pond a gentler ripple.",
+        "priority": 5,
+        "expected_gain": 0.03
+      }
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+Choose one bounded region trial from the unresolved blockout criteria. Use the supplied plan, the observed findings and the authorized paths. Choose the same criterion and region for all supplied alternatives. Return empty regions and a null criterion when a localized trial cannot address the issue. Do not edit any files.

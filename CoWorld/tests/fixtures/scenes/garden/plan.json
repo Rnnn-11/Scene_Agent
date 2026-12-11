@@ -1,0 +1,84 @@
+{
+  "title": "Maple Court",
+  "summary": "a small japanese garden with a koi pond, a wooden bridge, stone lanterns, raked gravel and a maple tree, soft afternoon light",
+  "setting": "Soft afternoon in a Japanese garden",
+  "mood": "quiet",
+  "bounds": {
+    "center": [
+      0.0,
+      3.0,
+      0.0
+    ],
+    "extents": [
+      36.0,
+      12.0,
+      28.0
+    ]
+  },
+  "environment": "Ground at y=0, distant hills at 65m, sun azimuth 35 degrees and fill from a blue sky; near fog at 20m, far at 120m.",
+  "interior": false,
+  "glazed": false,
+  "zones": [
+    {
+      "name": "PondCourt",
+      "description": "A red maple shades the north end of a footbridge across a shallow pond. Two stone lanterns flank the bridge.",
+      "bbox": {
+        "center": [
+          0.0,
+          2.0,
+          0.0
+        ],
+        "extents": [
+          28.0,
+          8.0,
+          24.0
+        ]
+      },
+      "contents": []
+    }
+  ],
+  "assets": [],
+  "effects": [],
+  "animation": [
+    "Rippling water, koi swimming"
+  ],
+  "cameras": [
+    {
+      "name": "Arrival",
+      "position": [
+        8.0,
+        4.6,
+        10.0
+      ],
+      "look_at": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov": 45.0,
+      "purpose": "Bridge, lanterns and the maple canopy across the pond."
+    },
+    {
+      "name": "Bridge",
+      "position": [
+        3.8,
+        2.5,
+        5.1
+      ],
+      "look_at": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov": 48.0,
+      "purpose": "Deck boards viewed upstream."
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "a1",
+      "text": "a small japanese garden with a koi pond, a wooden bridge, stone lanterns, raked gravel and a maple tree, soft afternoon light",
+      "how": "visual"
+    }
+  ]
+}

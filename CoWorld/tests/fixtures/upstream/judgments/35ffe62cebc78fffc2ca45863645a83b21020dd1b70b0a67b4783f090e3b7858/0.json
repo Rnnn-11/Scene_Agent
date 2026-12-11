@@ -1,0 +1,213 @@
+{
+  "tree_sha256": "35ffe62cebc78fffc2ca45863645a83b21020dd1b70b0a67b4783f090e3b7858",
+  "spec_sha256": "988d6f72b205affe7788668e3f20df09000f2918e0e00c674b030a0d2575dca3",
+  "plan_sha256": "5264d42e05078ba24b596111970578aec18b6f74ab2b4f3464d1cf162b89b6e3",
+  "judgment": {
+    "summary": "Two stone lanterns frame an arched timber crossing over a reflective koi pond, with raked lines and a red tree behind it. The geometric canopy, smooth surfaces and bare oval bank give the garden a schematic appearance. Warm light and distant haze distinguish the afternoon setting.",
+    "issues": [
+      {
+        "target": "PondCourt",
+        "kind": "composition",
+        "severity": "major",
+        "detail": "The isolated rectangular gravel patch has no transition into the surrounding grounds.",
+        "evidence": "MONTAGE 1 top-left (Arrival) shows a straight edge across the sand and a wide empty band before the distant hills."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "geometry",
+        "severity": "major",
+        "detail": "The maple canopy consists of a handful of oversized smooth clusters without leaf or twig silhouettes.",
+        "evidence": "DETAIL CROP 1 shows rounded red masses sitting over straight branch forks."
+      },
+      {
+        "target": "PondCourt",
+        "kind": "material",
+        "severity": "major",
+        "detail": "Stone, timber and the shoreline have nearly uniform colours and little surface detail.",
+        "evidence": "MONTAGE 1 top-right (Bridge) exposes plain post faces, smooth lantern bases and an unbroken tan pond rim."
+      },
+      {
+        "target": "Bridge",
+        "kind": "composition",
+        "severity": "minor",
+        "detail": "The close shot repeats the arrival angle, clipping the right lantern and looking across the deck.",
+        "evidence": "MONTAGE 1 top-right (Bridge) and top-left (Arrival) show essentially the same alignment of the maple, bridge and pond."
+      }
+    ],
+    "defects": {
+      "wrong_place": {
+        "present": false
+      },
+      "camera_unusable": {
+        "present": false
+      },
+      "unlit_or_blown": {
+        "present": false
+      },
+      "floating_asset": {
+        "present": false
+      },
+      "sunken_asset": {
+        "present": false
+      },
+      "interpenetration": {
+        "present": false
+      },
+      "wrong_scale": {
+        "present": false
+      },
+      "hard_edged_particles": {
+        "present": false
+      },
+      "missing_planned_element": {
+        "present": false
+      },
+      "hero_misplaced": {
+        "present": false
+      },
+      "empty_zone": {
+        "present": false
+      },
+      "nothing_moves": {
+        "present": false
+      },
+      "world_edge_visible": {
+        "present": false
+      },
+      "monotonous_vegetation": {
+        "present": false
+      },
+      "thin_atmosphere": {
+        "present": false
+      },
+      "placeholder_material": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows smooth solid-colour foliage, timber, stone and fish with very little surface differentiation."
+      },
+      "flat_ground": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows the rectangular patch of combed lines terminating abruptly on uninterrupted tan ground, with the same bare tan edge around the water."
+      },
+      "empty_midground": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows only uniform comb lines in front of the pond and an empty tan expanse between the maple and the hills."
+      },
+      "diorama_look": {
+        "present": true,
+        "evidence": "MONTAGE 2 top-left (overview_front_right) and top-right (overview_back_left) show a small rectangular garden in the centre of a plate surrounded by a ring of rounded hill forms."
+      },
+      "undressed_scene": {
+        "present": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows a bare waterline and an otherwise empty bank around the isolated bridge, lanterns and tree."
+      }
+    },
+    "acceptance": {
+      "a1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) groups the bridge, lanterns, warm-toned gravel, koi and red tree into a recognisable small Japanese garden."
+      },
+      "must1": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows sky colour and a dark distorted tree reflection across the pond."
+      },
+      "must2": {
+        "verified": true,
+        "evidence": "DETAIL CROP 1 shows timber deck boards stepping over a curved span."
+      },
+      "must3": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows two roofed stone lanterns on opposite ends of the crossing."
+      },
+      "must4": {
+        "verified": true,
+        "evidence": "MONTAGE 1 top-right (Bridge) shows the stylised red-orange maple above its branching dark trunk."
+      },
+      "must5": {
+        "verified": true,
+        "evidence": "MONTAGE 1 bottom-left (Arrival) shows closely spaced raked grooves across the gravel court."
+      },
+      "must6": {
+        "verified": true,
+        "evidence": "MONTAGE 1 right-hand Bridge tiles show softly distorted water reflections, with 8.7% measured pixel change in this view."
+      }
+    },
+    "criteria": {
+      "brief_fidelity": {
+        "score": 0.81,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows every requested landmark in warm afternoon colours, though the maple and koi are heavily simplified."
+      },
+      "composition_and_camera": {
+        "score": 0.58,
+        "evidence": "MONTAGE 1 top-left (Arrival) centres a small group against empty ground and top-right (Bridge) enlarges nearly the same sightline, cutting off the near lantern."
+      },
+      "lighting_atmosphere": {
+        "score": 0.71,
+        "evidence": "MONTAGE 1 top-right (Bridge) has warm directional light and paler distant hills, though the shadows on the raked bed are quite hard."
+      },
+      "asset_quality_detail": {
+        "score": 0.47,
+        "evidence": "DETAIL CROP 1 shows individually divided deck planks and lantern apertures alongside smooth canopy blobs, capsule-like fish and plain rectangular bridge posts."
+      },
+      "spatial_coherence_scale": {
+        "score": 0.86,
+        "evidence": "MONTAGE 1 top-left (Arrival) shows the bridge spanning the water with a lantern at each approach, consistent with the clean seven-asset placement measurement."
+      },
+      "materials_shaders_effects": {
+        "score": 0.48,
+        "evidence": "MONTAGE 1 top-right (Bridge) has legible water reflections, while the roof, wood planks, gravel and foliage rely heavily on uniform solid colour."
+      },
+      "animation_life": {
+        "score": 0.82,
+        "evidence": "MONTAGE 1 right-hand Bridge tiles show the fish in distinct positions amid changing reflections, with motion measured in both authored views."
+      },
+      "technical_cleanliness": {
+        "score": 0.9,
+        "evidence": "DETAIL CROP 1 shows cleanly defined planks and lantern openings, and both the probe and shader checks passed despite the unnamed-mesh warning."
+      }
+    },
+    "improvement_plan": [
+      {
+        "priority": 1,
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Build an irregular pond margin with stone groups, moss and low bank plants to connect the crossing to its surroundings.",
+        "expected_gain": 0.12
+      },
+      {
+        "priority": 2,
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Replace the maple's rounded masses with tiered branching sprays and groups of pointed leaves to establish its species.",
+        "expected_gain": 0.1
+      },
+      {
+        "priority": 3,
+        "target": "PondCourt",
+        "kind": "material",
+        "instruction": "Add fine gravel, subtle timber grain and mottled stone roughness that remain legible in the close view.",
+        "expected_gain": 0.09
+      },
+      {
+        "priority": 4,
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Extend the court into an approach path and overlapping, uneven planted banks to break the isolated rectangle and distant ring.",
+        "expected_gain": 0.09
+      },
+      {
+        "priority": 5,
+        "target": "Bridge",
+        "kind": "composition",
+        "instruction": "Move the camera to the bridge approach and aim along the deck so its boards lead toward the far bank.",
+        "expected_gain": 0.06
+      },
+      {
+        "priority": 6,
+        "target": "PondCourt",
+        "kind": "geometry",
+        "instruction": "Give the koi tapered bodies, fins and irregular colour patches so their silhouettes read clearly in the water.",
+        "expected_gain": 0.04
+      }
+    ]
+  }
+}

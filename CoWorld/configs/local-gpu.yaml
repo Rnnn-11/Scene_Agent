@@ -1,0 +1,16 @@
+schema_version: 1
+verse: vendor/3dcodeverse
+solar: vendor/SolarRenderer
+rounds: 2
+max_repairs: 1
+budgets: {image: 4, video: 1, usd: 0, wall_seconds: 3600, gpu_seconds: 1800, tokens: 250000}
+image: {backend: flux, profile: openai-edits, model: gpt-image-1, endpoint: 'https://api.openai.com/v1/images/edits', auth_env: OPENAI_API_KEY, request_timeout_s: 160, max_attempts: 1, reserve_usd: 0.30, sizes: [[1536, 1024]], max_bytes: 20000000}
+solar_profile: {width: 1344, height: 768, frames: 158, fps: 24, seed: 0, timeout_s: 1800, steps: 4, runner: sharded, gpus: 8}
+codex: {model: gpt-6-astra, effort: medium, timeout_s: 480}
+validation: {triangle_growth: 0.10, score_tolerance: 0.02, min_confidence: 0.75}
+flux:
+  python: ../SolarRenderer/.venv/bin/python
+  weights: vendor/weights/flux2-klein-4b
+  lock: configs/flux2-klein-4b.lock.json
+  timeout_s: 900
+  seed: 0

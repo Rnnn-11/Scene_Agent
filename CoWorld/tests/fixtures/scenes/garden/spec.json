@@ -1,0 +1,21 @@
+{
+  "id": "workspace",
+  "track": "scene",
+  "language": "scene_threejs",
+  "prompt": "a small japanese garden with a koi pond, a wooden bridge, stone lanterns, raked gravel and a maple tree, soft afternoon light",
+  "references": [],
+  "constraints": {
+    "dimensions_m": null,
+    "style": "",
+    "must_have": [
+      "pond with reflective water",
+      "arched bridge",
+      "at least two stone lanterns",
+      "maple tree with red foliage",
+      "raked gravel pattern",
+      "gentle water ripple animation"
+    ],
+    "must_not": []
+  },
+  "created_at": "2026-12-04T12:34:57.715104Z"
+}

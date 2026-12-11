@@ -1,0 +1,32 @@
+{
+  "prompt": "a canal town at golden hour: gabled rowhouses along both quays, an arched stone bridge, moored and drifting boats, a cafe terrace, warm low sun with long reflections on the water\n",
+  "tier": "hard",
+  "category": "urban",
+  "must_have": [
+    "5 zones: canal, left quay, right quay, arched bridge, cafe terrace",
+    "at least 10 gabled rowhouses using at least 3 facade variants",
+    "at least 5 boats, at least 3 moored at bollards",
+    "arched stone bridge spanning the canal",
+    "cafe terrace with at least 6 tables and umbrellas",
+    "at least 8 lamp posts along the quays",
+    "at least 6 bicycles leaning at the quay railings",
+    "water surface with ripples and sun reflections",
+    "golden hour mood: low warm sun with long shadows, mid-bright frames, none black or blown out (mean luminance roughly 0.30-0.60)",
+    "one boat drifts along the canal and passes under the bridge",
+    "camera cranes upward from quay level toward the bridge crest between the sampled times",
+    "camera never clips the bridge or house facades"
+  ],
+  "schema_version": 1,
+  "case_id": "scn_hard_canal_town",
+  "track": "scene",
+  "language": "scene_threejs",
+  "dimensions_m": {},
+  "constraints": {},
+  "provenance": {
+    "repo": "https://github.com/gaoypeng/3dcodeverse.git",
+    "commit": "5f66671f562e351cdb17b04ecc332708873bdf86",
+    "path": "eval/bench/prompts/scenes_v2.yaml",
+    "blob_sha": "d055fe4612ccc6d315d78e49e33b5033a04a791b"
+  },
+  "content_sha256": "382244ff854c017aee1072855a02501f02ff6ede69c65a4b87a2452ada2cfe9b"
+}
