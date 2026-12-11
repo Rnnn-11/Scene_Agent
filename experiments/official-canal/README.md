@@ -49,6 +49,22 @@ PROTOCOL="runs/$RUN/frozen.json"
 .venv/bin/python -m coworld.cli report-prompt-comparison --run "$RUN" --protocol "$PROTOCOL"
 ```
 
-默认配置用 Mify 完成规划、建模和视觉评分，场景与渲染在本机运行。若服务器已部署锁定的 FLUX 和 Wan 权重与本地运行环境，冻结前可给 `prepare.py` 传 `--local-media`。配置一经冻结，应选用原定模式跑完这一组。
+默认配置用 Mify 完成规划、建模和视觉评分，场景与渲染在本机运行。
 
 原题由固定上游版本读取，准备脚本会校验内容哈希和全部 12 项验收要求，并记录 Scene_Agent 提交和其中的 CoWorld 源码树。CoWorld 的历史补评分数仅保留在旧运行记录。新结果保存在 `CoWorld/runs/<run>/comparison-report.json`，每侧的候选、验证、评分和调用原始记录位于同一运行目录。
+
+## 启用 FLUX 与 Wan
+
+仓库包含 FLUX.2-klein-4B 的 Diffusers 工作脚本，以及 Wan2.1-VACE-1.3B 使用的 Wan 上游源码。两套锁定权重共约 33 GiB，放在小米服务器批准的本地或共享权重目录。权重根目录下保留 `flux2-klein-4b/` 和 `wan21-vace-1.3b/` 两个文件夹。用现有兼容 CUDA Python，或在独立 Python 3.11 环境中从内网 wheel 仓库安装 [媒体依赖](requirements-media.txt)。Wan 还需要 `ffmpeg` 和 `ffprobe`。
+
+从 `CoWorld/` 冻结新的一组，确保 `CANAL_TOOLS`、`C3D_PYTHON` 和 Mify 的环境变量已经设置。
+
+```bash
+RUN=official-canal-xiaomi-media-01
+.venv/bin/python "$CANAL_TOOLS/prepare.py" --run "$RUN" \
+  --native vendor/3dcodeverse-native --native-python "$C3D_PYTHON" \
+  --local-media --media-python /actual/path/to/cuda-python \
+  --media-weights /actual/path/to/weights
+```
+
+如果 Wan 的部分 Python 包安装在独立目录，追加 `--wan-dependencies /actual/path/to/packages`。冻结时会校验两份权重清单中的每个文件、Wan 源码哈希和两个工作脚本的依赖导入。冻结成功后，使用上一节的两条运行命令和汇总命令，并令 `PROTOCOL="runs/$RUN/frozen.json"`。
