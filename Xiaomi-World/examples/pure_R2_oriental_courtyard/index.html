@@ -1,0 +1,2273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>R2 Oriental Courtyard Garden — XM-World</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0d1117; }
+    #app { position: absolute; inset: 0; }
+    #app canvas { display: block; width: 100%; height: 100%; }
+    #fatal {
+      position: absolute; left: 12px; bottom: 12px; z-index: 20; display: none;
+      padding: 10px 12px; color: #ffd9d9; background: rgba(120,20,20,0.92);
+      font: 12px/1.4 monospace; white-space: pre-wrap; border-radius: 6px;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.module.js",
+      "three/addons/": "/vendor/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="fatal"></div>
+  <script type="module">
+    const showFatal = (err) => {
+      const el = document.getElementById('fatal');
+      el.style.display = 'block';
+      el.textContent = err?.stack || String(err);
+    };
+    window.addEventListener('error', (e) => showFatal(e.error || e.message));
+    window.addEventListener('unhandledrejection', (e) => showFatal(e.reason));
+
+    import * as THREE from 'three';
+    import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
+
+    // -------------------------------------------------------------------------
+    // Deterministic PRNG for repeatable procedural detailing
+    // -------------------------------------------------------------------------
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rng = mulberry32(20260818);
+
+    function tagSemantic(obj, label) {
+      obj.userData.semantic = label;
+      obj.traverse((child) => {
+        child.userData.semantic = label;
+      });
+      return obj;
+    }
+
+    function enableShadows(obj, cast = true, receive = true) {
+      obj.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = cast;
+          child.receiveShadow = receive;
+        }
+      });
+      return obj;
+    }
+
+    // -------------------------------------------------------------------------
+    // Renderer, Scene, Camera, Lighting
+    // -------------------------------------------------------------------------
+    const appEl = document.getElementById('app');
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    appEl.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xcde0ec);
+    scene.fog = new THREE.FogExp2(0xd6e4ec, 0.0085);
+
+    const camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.12, 260);
+    camera.rotation.order = 'YXZ';
+
+    const hemiLight = new THREE.HemisphereLight(0xdff0ff, 0x7c7565, 0.85);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfff4df, 2.75);
+    sunLight.position.set(16, 26, 28);
+    sunLight.target.position.set(0, 0, 2);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.left = -22;
+    sunLight.shadow.camera.right = 22;
+    sunLight.shadow.camera.top = 24;
+    sunLight.shadow.camera.bottom = -22;
+    sunLight.shadow.camera.near = 2;
+    sunLight.shadow.camera.far = 68;
+    sunLight.shadow.bias = -0.00025;
+    sunLight.shadow.normalBias = 0.02;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    const bounceLight = new THREE.DirectionalLight(0x9ec5d8, 0.55);
+    bounceLight.position.set(-14, 10, -12);
+    scene.add(bounceLight);
+
+    // -------------------------------------------------------------------------
+    // Procedural Canvas Textures (Zero external files)
+    // -------------------------------------------------------------------------
+    function makeCanvasTex(w, h, drawFn, repeatX = 1, repeatY = 1, isSRGB = true) {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      drawFn(ctx, w, h);
+      const tex = new THREE.CanvasTexture(canvas);
+      if (isSRGB) tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(repeatX, repeatY);
+      tex.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
+      return tex;
+    }
+
+    const stonePaveTex = makeCanvasTex(256, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#929699';
+      ctx.fillRect(0, 0, w, h);
+      const rows = 8, cols = 4;
+      const rw = w / cols, rh = h / rows;
+      const localRng = mulberry32(101);
+      for (let r = 0; r < rows; r++) {
+        const offset = (r % 2) * (rw * 0.5);
+        for (let c = -1; c <= cols; c++) {
+          const v = 132 + Math.floor((localRng() - 0.5) * 26);
+          ctx.fillStyle = `rgb(${v},${v + 2},${v + 4})`;
+          ctx.fillRect(c * rw + offset + 2, r * rh + 2, rw - 4, rh - 4);
+        }
+      }
+      for (let i = 0; i < 650; i++) {
+        const g = 100 + Math.floor(localRng() * 65);
+        ctx.fillStyle = `rgba(${g},${g},${g},0.16)`;
+        ctx.fillRect(localRng() * w, localRng() * h, 3, 3);
+      }
+    }, 8, 8);
+
+    const plasterWallTex = makeCanvasTex(256, 256, (ctx, w, h) => {
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0.0, '#f2efe6');
+      grad.addColorStop(0.82, '#ece8dc');
+      grad.addColorStop(1.0, '#d5d0c3');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+      const localRng = mulberry32(202);
+      for (let i = 0; i < 900; i++) {
+        const shade = 215 + Math.floor(localRng() * 32);
+        ctx.fillStyle = `rgba(${shade},${shade - 2},${shade - 7},0.18)`;
+        ctx.fillRect(localRng() * w, localRng() * h, 4 + localRng() * 8, 3 + localRng() * 6);
+      }
+    }, 3, 1);
+
+    const woodPlankTex = makeCanvasTex(256, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#7a5236';
+      ctx.fillRect(0, 0, w, h);
+      const planks = 8;
+      const pw = w / planks;
+      const localRng = mulberry32(303);
+      for (let p = 0; p < planks; p++) {
+        const r = 112 + Math.floor((localRng() - 0.5) * 22);
+        const g = 75 + Math.floor((localRng() - 0.5) * 16);
+        const b = 49 + Math.floor((localRng() - 0.5) * 12);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(p * pw + 1.5, 0, pw - 3, h);
+        ctx.fillStyle = 'rgba(40,22,10,0.45)';
+        ctx.fillRect(p * pw, 0, 2, h);
+        for (let s = 0; s < 18; s++) {
+          ctx.fillStyle = 'rgba(55,32,16,0.12)';
+          ctx.fillRect(p * pw + 2 + localRng() * (pw - 5), localRng() * h, 1.5, 18 + localRng() * 35);
+        }
+      }
+    }, 2, 4);
+
+    const roofTileTex = makeCanvasTex(256, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#2d3239';
+      ctx.fillRect(0, 0, w, h);
+      const cols = 16;
+      const cw = w / cols;
+      for (let c = 0; c < cols; c++) {
+        const g = ctx.createLinearGradient(c * cw, 0, (c + 1) * cw, 0);
+        g.addColorStop(0.0, '#1f2329');
+        g.addColorStop(0.45, '#3b424c');
+        g.addColorStop(0.65, '#464e59');
+        g.addColorStop(1.0, '#1e2228');
+        ctx.fillStyle = g;
+        ctx.fillRect(c * cw, 0, cw, h);
+      }
+      ctx.fillStyle = 'rgba(16,19,24,0.38)';
+      for (let r = 0; r < 12; r++) {
+        ctx.fillRect(0, r * (h / 12), w, 2);
+      }
+    }, 3, 3);
+
+    const waterBumpTex = makeCanvasTex(256, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#808080';
+      ctx.fillRect(0, 0, w, h);
+      const localRng = mulberry32(404);
+      for (let i = 0; i < 160; i++) {
+        const x = localRng() * w;
+        const y = localRng() * h;
+        const rx = 10 + localRng() * 22;
+        const ry = 4 + localRng() * 8;
+        const grd = ctx.createRadialGradient(x, y, 1, x, y, rx);
+        grd.addColorStop(0, 'rgba(220,220,220,0.28)');
+        grd.addColorStop(1, 'rgba(128,128,128,0)');
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(1, ry / rx);
+        ctx.fillStyle = grd;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }, 7, 7, false);
+
+    // Shared Materials
+    const mats = {
+      whiteWall: new THREE.MeshStandardMaterial({ map: plasterWallTex, roughness: 0.86, metalness: 0.02 }),
+      wallDado: new THREE.MeshStandardMaterial({ color: 0x4d5359, roughness: 0.82, metalness: 0.05 }),
+      greyBrick: new THREE.MeshStandardMaterial({ color: 0x3f454d, roughness: 0.78, metalness: 0.06 }),
+      darkTile: new THREE.MeshStandardMaterial({ map: roofTileTex, roughness: 0.58, metalness: 0.14 }),
+      stonePave: new THREE.MeshStandardMaterial({ map: stonePaveTex, roughness: 0.82, metalness: 0.04 }),
+      granite: new THREE.MeshStandardMaterial({ color: 0x8d9194, roughness: 0.76, metalness: 0.05 }),
+      scholarRock: new THREE.MeshStandardMaterial({ color: 0x767b7e, roughness: 0.84, metalness: 0.06 }),
+      redColumn: new THREE.MeshStandardMaterial({ color: 0x7c231e, roughness: 0.44, metalness: 0.08 }),
+      darkTimber: new THREE.MeshStandardMaterial({ color: 0x4a2e1d, roughness: 0.65, metalness: 0.06 }),
+      bridgeDeck: new THREE.MeshStandardMaterial({ map: woodPlankTex, roughness: 0.74, metalness: 0.04 }),
+      goldBronze: new THREE.MeshStandardMaterial({ color: 0xc99c3e, roughness: 0.34, metalness: 0.68 }),
+      lanternGlow: new THREE.MeshStandardMaterial({
+        color: 0xf45b38, emissive: 0xd9481e, emissiveIntensity: 0.55, roughness: 0.45
+      }),
+      mossGrass: new THREE.MeshStandardMaterial({ color: 0x4f6c3d, roughness: 0.92, metalness: 0.0 }),
+      pondBed: new THREE.MeshStandardMaterial({ color: 0x1d2b28, roughness: 0.95, metalness: 0.0 }),
+      pondWater: new THREE.MeshStandardMaterial({
+        color: 0x21554f,
+        roughness: 0.15,
+        metalness: 0.16,
+        bumpMap: waterBumpTex,
+        bumpScale: 0.025
+      }),
+      lotusLeaf: new THREE.MeshStandardMaterial({ color: 0x3b7441, roughness: 0.68, metalness: 0.02, side: THREE.DoubleSide }),
+      lotusLeafAlt: new THREE.MeshStandardMaterial({ color: 0x48834b, roughness: 0.66, metalness: 0.02, side: THREE.DoubleSide }),
+      lotusPetalPink: new THREE.MeshStandardMaterial({ color: 0xf2a6b8, roughness: 0.52, side: THREE.DoubleSide }),
+      lotusPetalWhite: new THREE.MeshStandardMaterial({ color: 0xf8eff0, roughness: 0.5, side: THREE.DoubleSide }),
+      willowBark: new THREE.MeshStandardMaterial({ color: 0x4e4033, roughness: 0.88 }),
+      willowLeaf: new THREE.MeshStandardMaterial({ color: 0x5c8a3e, roughness: 0.68, side: THREE.DoubleSide }),
+      mapleBark: new THREE.MeshStandardMaterial({ color: 0x3e3129, roughness: 0.85 }),
+      mapleRed1: new THREE.MeshStandardMaterial({ color: 0xa62c22, roughness: 0.72 }),
+      mapleRed2: new THREE.MeshStandardMaterial({ color: 0xc54829, roughness: 0.7 }),
+      bambooCulm: new THREE.MeshStandardMaterial({ color: 0x5d8244, roughness: 0.52 }),
+      bambooLeaf: new THREE.MeshStandardMaterial({ color: 0x456e35, roughness: 0.65, side: THREE.DoubleSide })
+    };
+
+    // -------------------------------------------------------------------------
+    // Sky Dome & Distant Jiangnan Mountain Silhouettes (100% Semantic Coverage)
+    // -------------------------------------------------------------------------
+    function buildSkyAndMountains() {
+      const skyGeo = new THREE.SphereGeometry(195, 32, 20);
+      const pos = skyGeo.attributes.position;
+      const colors = new Float32Array(pos.count * 3);
+      const cZenith = new THREE.Color(0x7fb4dc);
+      const cMid = new THREE.Color(0xc5dfee);
+      const cHorizon = new THREE.Color(0xeae6dc);
+      const tmp = new THREE.Color();
+      for (let i = 0; i < pos.count; i++) {
+        const yNorm = THREE.MathUtils.clamp(pos.getY(i) / 195, -0.2, 1.0);
+        if (yNorm >= 0) {
+          tmp.copy(cHorizon).lerp(cMid, Math.min(1, yNorm * 2.4));
+          if (yNorm > 0.35) tmp.lerp(cZenith, (yNorm - 0.35) / 0.65);
+        } else {
+          tmp.copy(cHorizon);
+        }
+        colors[i * 3] = tmp.r;
+        colors[i * 3 + 1] = tmp.g;
+        colors[i * 3 + 2] = tmp.b;
+      }
+      skyGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      const skyMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false });
+      const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+      tagSemantic(skyMesh, 'sky');
+      scene.add(skyMesh);
+
+      // Distant misty Jiangnan hills visible over courtyard walls
+      const mtnGroup = new THREE.Group();
+      const mtnMat1 = new THREE.MeshStandardMaterial({ color: 0x7c979a, roughness: 0.95 });
+      const mtnMat2 = new THREE.MeshStandardMaterial({ color: 0x92aab0, roughness: 0.95 });
+      const peaks = [
+        { x: -38, z: -78, rx: 32, ry: 17, rz: 20, mat: mtnMat1 },
+        { x: -6, z: -86, rx: 38, ry: 21, rz: 22, mat: mtnMat2 },
+        { x: 34, z: -74, rx: 30, ry: 15, rz: 18, mat: mtnMat1 },
+        { x: -72, z: -30, rx: 26, ry: 14, rz: 34, mat: mtnMat2 },
+        { x: 72, z: -28, rx: 26, ry: 15, rz: 34, mat: mtnMat2 }
+      ];
+      for (const p of peaks) {
+        const g = new THREE.ConeGeometry(1, 1, 18, 3);
+        g.translate(0, 0.5, 0);
+        const gp = g.attributes.position;
+        for (let i = 0; i < gp.count; i++) {
+          const vx = gp.getX(i), vy = gp.getY(i), vz = gp.getZ(i);
+          const soft = vy > 0.7 ? 1 - (vy - 0.7) * 0.45 : 1;
+          gp.setXYZ(i, vx * p.rx * soft, vy * p.ry, vz * p.rz * soft);
+        }
+        g.computeVertexNormals();
+        const m = new THREE.Mesh(g, p.mat);
+        m.position.set(p.x, -1, p.z);
+        mtnGroup.add(m);
+      }
+      tagSemantic(mtnGroup, 'mountain');
+      scene.add(mtnGroup);
+    }
+    buildSkyAndMountains();
+
+    // -------------------------------------------------------------------------
+    // Ground, Pond Basin, Zigzag Bridge Geometry & Shared getGroundHeight(x, z)
+    // -------------------------------------------------------------------------
+    // Zigzag bridge centerline waypoints (3 segments from z=10.5 to z=1.4)
+    const MOON_GATE_Z = 12.15;
+    const BRIDGE_PTS = [
+      new THREE.Vector2(0.0, 10.55),
+      new THREE.Vector2(1.55, 7.50),
+      new THREE.Vector2(-1.45, 4.45),
+      new THREE.Vector2(0.0, 1.40)
+    ];
+    const BRIDGE_HALF_WIDTH = 1.04;
+    const BRIDGE_DECK_Y = 0.20;
+    const PAVILION_CENTER = new THREE.Vector2(0.0, -2.4);
+    const PAVILION_DECK_Y = 0.32;
+
+    function distToSegment2D(px, pz, ax, az, bx, bz) {
+      const vx = bx - ax, vz = bz - az;
+      const wx = px - ax, wz = pz - az;
+      const lenSq = vx * vx + vz * vz;
+      const t = lenSq > 1e-6 ? THREE.MathUtils.clamp((wx * vx + wz * vz) / lenSq, 0, 1) : 0;
+      const cx = ax + t * vx, cz = az + t * vz;
+      return { dist: Math.hypot(px - cx, pz - cz), t };
+    }
+
+    function isOnZigzagBridge(x, z, halfW = BRIDGE_HALF_WIDTH) {
+      for (let i = 0; i < BRIDGE_PTS.length - 1; i++) {
+        const a = BRIDGE_PTS[i], b = BRIDGE_PTS[i + 1];
+        if (distToSegment2D(x, z, a.x, a.y, b.x, b.y).dist <= halfW) return true;
+      }
+      return false;
+    }
+
+    // Analytical height function shared by Ego, dynamic visitors, and static props
+    function getGroundHeight(x, z) {
+      // Pavilion raised stone terrace (-5.2..+0.6 in z, -2.8..+2.8 in x)
+      const dxPav = Math.abs(x - PAVILION_CENTER.x);
+      const dzPav = Math.abs(z - PAVILION_CENTER.y);
+      if (dxPav <= 2.65 && dzPav <= 2.65) {
+        return PAVILION_DECK_Y;
+      }
+      // South ramp/steps from zigzag bridge (z = 0.6..1.45) onto pavilion terrace
+      if (Math.abs(x) <= 1.25 && z > 0.4 && z <= 1.45) {
+        const u = THREE.MathUtils.clamp((1.45 - z) / (1.45 - 0.65), 0, 1);
+        return THREE.MathUtils.lerp(BRIDGE_DECK_Y, PAVILION_DECK_Y, u);
+      }
+      // North steps & gentle stone arch footbridge (z = -5.05..-10.4, |x| <= 1.15)
+      if (Math.abs(x) <= 1.15 && z >= -10.4 && z < -5.05) {
+        if (z > -5.75) {
+          const u = THREE.MathUtils.clamp((z - (-5.75)) / 0.7, 0, 1);
+          return THREE.MathUtils.lerp(0.24, PAVILION_DECK_Y, u);
+        }
+        const s = (z - (-10.4)) / (-5.75 - (-10.4));
+        const arch = Math.sin(s * Math.PI) * 0.34;
+        return THREE.MathUtils.lerp(0.0, 0.24, s) + arch;
+      }
+      // South approach steps onto zigzag bridge (z = 10.55..11.10, |x| <= 1.15)
+      if (Math.abs(x) <= 1.15 && z >= 10.55 && z <= 11.10) {
+        const u = THREE.MathUtils.clamp((11.10 - z) / 0.55, 0, 1);
+        return THREE.MathUtils.lerp(0.0, BRIDGE_DECK_Y, u);
+      }
+      // Three-segment zigzag bridge deck
+      if (isOnZigzagBridge(x, z, BRIDGE_HALF_WIDTH + 0.08)) {
+        return BRIDGE_DECK_Y;
+      }
+      // Covered perimeter corridors (East x >= 10.6, West x <= -10.6, North z <= -11.5)
+      if (z >= -13.6 && z <= 11.9 && (Math.abs(x) >= 10.6 && Math.abs(x) <= 13.3)) {
+        return 0.20;
+      }
+      if (z >= -13.6 && z <= -11.5 && Math.abs(x) <= 13.3) {
+        return 0.20;
+      }
+      // Moon-gate low stone threshold at z = MOON_GATE_Z
+      if (Math.abs(z - MOON_GATE_Z) < 0.24 && Math.abs(x) < 0.95) {
+        return 0.03;
+      }
+      return 0.0;
+    }
+
+    function buildGroundAndPond() {
+      // Base world ground plane so no pixel ever lacks ground semantic
+      const outerTerrain = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), mats.mossGrass);
+      outerTerrain.rotation.x = -Math.PI / 2;
+      outerTerrain.position.y = -0.92;
+      outerTerrain.receiveShadow = true;
+      tagSemantic(outerTerrain, 'terrain');
+      scene.add(outerTerrain);
+
+      // Forecourt ground (z = 12.15..19.8, x = -14..+14)
+      const forecourtGroup = new THREE.Group();
+      const grassLeft = new THREE.Mesh(new THREE.BoxGeometry(11.6, 0.2, 8.2), mats.mossGrass);
+      grassLeft.position.set(-7.6, -0.1, 16.0);
+      const grassRight = new THREE.Mesh(new THREE.BoxGeometry(11.6, 0.2, 8.2), mats.mossGrass);
+      grassRight.position.set(7.6, -0.1, 16.0);
+      enableShadows(grassLeft, false, true);
+      enableShadows(grassRight, false, true);
+      tagSemantic(grassLeft, 'grass');
+      tagSemantic(grassRight, 'grass');
+      scene.add(grassLeft, grassRight);
+
+      // Forecourt central bluestone walkway leading to moon-gate
+      const entryWalk = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.22, 8.2), mats.stonePave);
+      entryWalk.position.set(0, -0.10, 16.0);
+      const curbL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.26, 7.8), mats.granite);
+      curbL.position.set(-1.95, -0.09, 16.0);
+      const curbR = curbL.clone();
+      curbR.position.x = 1.95;
+      forecourtGroup.add(entryWalk, curbL, curbR);
+
+      // Courtyard perimeter paved walkways surrounding the pond (-10.8..+10.8 in x, -11.6..+12.15 in z)
+      // Pond cutout spans x = -8.6..+8.6, z = -10.1..+10.5
+      const paveSouth = new THREE.Mesh(new THREE.BoxGeometry(22.0, 0.36, 1.72), mats.stonePave);
+      paveSouth.position.set(0, -0.18, 11.34);
+      const paveNorth = new THREE.Mesh(new THREE.BoxGeometry(22.0, 0.36, 1.65), mats.stonePave);
+      paveNorth.position.set(0, -0.18, -10.88);
+      const paveWest = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.36, 20.9), mats.stonePave);
+      paveWest.position.set(-9.68, -0.18, 0.20);
+      const paveEast = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.36, 20.9), mats.stonePave);
+      paveEast.position.set(9.68, -0.18, 0.20);
+      forecourtGroup.add(paveSouth, paveNorth, paveWest, paveEast);
+      enableShadows(forecourtGroup, false, true);
+      tagSemantic(forecourtGroup, 'sidewalk');
+      scene.add(forecourtGroup);
+
+      // Sunken Pond Bed & Reflective Water Surface
+      const pondBed = new THREE.Mesh(new THREE.PlaneGeometry(18.4, 21.4), mats.pondBed);
+      pondBed.rotation.x = -Math.PI / 2;
+      pondBed.position.set(0, -0.88, 0.20);
+      pondBed.receiveShadow = true;
+      tagSemantic(pondBed, 'terrain');
+      scene.add(pondBed);
+
+      const waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(17.6, 20.9, 24, 24), mats.pondWater);
+      waterMesh.rotation.x = -Math.PI / 2;
+      waterMesh.position.set(0, -0.30, 0.20);
+      waterMesh.receiveShadow = true;
+      tagSemantic(waterMesh, 'water');
+      scene.add(waterMesh);
+
+      // Sculpted Pond Rim Coping Stones & Shoreline Boulders
+      const rimGroup = new THREE.Group();
+      const rimSegments = [
+        { x: -4.95, z: 10.48, w: 7.3, d: 0.40 },
+        { x: 4.95, z: 10.48, w: 7.3, d: 0.40 },
+        { x: -4.95, z: -10.05, w: 7.3, d: 0.40 },
+        { x: 4.95, z: -10.05, w: 7.3, d: 0.40 },
+        { x: -8.55, z: 0.20, w: 0.42, d: 20.6 },
+        { x: 8.55, z: 0.20, w: 0.42, d: 20.6 }
+      ];
+      for (const s of rimSegments) {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(s.w, 0.52, s.d), mats.granite);
+        m.position.set(s.x, -0.20, s.z);
+        rimGroup.add(m);
+      }
+      const boulderGeo = new THREE.DodecahedronGeometry(0.36, 1);
+      const bCount = 46;
+      const bInst = new THREE.InstancedMesh(boulderGeo, mats.scholarRock, bCount);
+      const dummy = new THREE.Object3D();
+      let idx = 0;
+      for (let i = 0; i < bCount; i++) {
+        const side = i % 4;
+        let bx = 0, bz = 0;
+        if (side === 0) { bx = -8.35 + (rng() - 0.5) * 0.35; bz = -9.2 + rng() * 19.0; }
+        else if (side === 1) { bx = 8.35 + (rng() - 0.5) * 0.35; bz = -9.2 + rng() * 19.0; }
+        else if (side === 2) { bx = (rng() < 0.5 ? -1 : 1) * (1.8 + rng() * 6.2); bz = 10.28 + (rng() - 0.5) * 0.25; }
+        else { bx = (rng() < 0.5 ? -1 : 1) * (1.8 + rng() * 6.2); bz = -9.85 + (rng() - 0.5) * 0.25; }
+        dummy.position.set(bx, -0.12 + rng() * 0.14, bz);
+        dummy.rotation.set(rng() * 2, rng() * 3, rng() * 2);
+        dummy.scale.set(0.8 + rng() * 0.9, 0.55 + rng() * 0.45, 0.75 + rng() * 0.8);
+        dummy.updateMatrix();
+        bInst.setMatrixAt(idx++, dummy.matrix);
+      }
+      bInst.instanceMatrix.needsUpdate = true;
+      bInst.computeBoundingSphere();
+      bInst.castShadow = true;
+      bInst.receiveShadow = true;
+      rimGroup.add(bInst);
+      enableShadows(rimGroup, true, true);
+      tagSemantic(rimGroup, 'rock');
+      scene.add(rimGroup);
+
+      return waterMesh;
+    }
+    const pondWaterMesh = buildGroundAndPond();
+
+    // -------------------------------------------------------------------------
+    // Moon-Gate Wall & Perimeter Jiangnan Courtyard Walls (Passable Circular Arch!)
+    // -------------------------------------------------------------------------
+    function buildWallCoping(length, zPos, yTop, rotY = 0) {
+      const grp = new THREE.Group();
+      grp.position.set(0, yTop, zPos);
+      grp.rotation.y = rotY;
+
+      // Eave drip board
+      const base = new THREE.Mesh(new THREE.BoxGeometry(length + 0.36, 0.08, 0.68), mats.greyBrick);
+      base.position.y = 0.04;
+      grp.add(base);
+
+      // Pitched double-slope dark grey tile roof
+      const roofShape = new THREE.Shape();
+      roofShape.moveTo(-0.36, 0.08);
+      roofShape.quadraticCurveTo(-0.16, 0.18, 0, 0.30);
+      roofShape.quadraticCurveTo(0.16, 0.18, 0.36, 0.08);
+      roofShape.closePath();
+      const roofGeo = new THREE.ExtrudeGeometry(roofShape, { depth: length + 0.44, bevelEnabled: false });
+      roofGeo.rotateY(Math.PI / 2);
+      roofGeo.translate(-(length + 0.44) / 2, 0, 0);
+      const roofMesh = new THREE.Mesh(roofGeo, mats.darkTile);
+      grp.add(roofMesh);
+
+      // Ridge spine
+      const ridge = new THREE.Mesh(new THREE.BoxGeometry(length + 0.48, 0.09, 0.11), mats.greyBrick);
+      ridge.position.y = 0.31;
+      grp.add(ridge);
+
+      // Upturned end horns
+      for (const s of [-1, 1]) {
+        const horn = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 6), mats.darkTile);
+        horn.position.set(s * (length * 0.5 + 0.24), 0.38, 0);
+        horn.rotation.z = -s * 0.65;
+        grp.add(horn);
+      }
+      return grp;
+    }
+
+    function createOctagonHole(cx, cy, r) {
+      const path = new THREE.Path();
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+        if (i === 0) path.moveTo(px, py);
+        else path.lineTo(px, py);
+      }
+      path.closePath();
+      return path;
+    }
+
+    function buildLatticeTracery(cx, cy, cz, r) {
+      const g = new THREE.Group();
+      g.position.set(cx, cy, cz);
+      // Octagonal outer frame
+      for (let i = 0; i < 8; i++) {
+        const a1 = (i / 8) * Math.PI * 2 + Math.PI / 8;
+        const a2 = ((i + 1) / 8) * Math.PI * 2 + Math.PI / 8;
+        const mx = (Math.cos(a1) + Math.cos(a2)) * 0.5 * r;
+        const my = (Math.sin(a1) + Math.sin(a2)) * 0.5 * r;
+        const segLen = 2 * r * Math.sin(Math.PI / 8) + 0.04;
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(segLen, 0.055, 0.46), mats.greyBrick);
+        bar.position.set(mx, my, 0);
+        bar.rotation.z = (a1 + a2) * 0.5 + Math.PI / 2;
+        g.add(bar);
+      }
+      // Traditional ice-ray / geometric inner lattice mullions
+      const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.035, r * 1.85, 0.12), mats.greyBrick);
+      const crossH = new THREE.Mesh(new THREE.BoxGeometry(r * 1.85, 0.035, 0.12), mats.greyBrick);
+      const innerDiamond = new THREE.Mesh(new THREE.TorusGeometry(r * 0.46, 0.025, 6, 4), mats.greyBrick);
+      g.add(crossV, crossH, innerDiamond);
+      return g;
+    }
+
+    function buildCourtyardWalls() {
+      const wallGroup = new THREE.Group();
+      const moonZ = MOON_GATE_Z;
+      const wallThick = 0.42;
+      const halfW = 6.2;
+      const wallH = 3.12;
+      const R = 1.54;
+      const yc = 1.32;
+      const sillY = 0.03;
+      const xInt = Math.sqrt(R * R - (sillY - yc) * (sillY - yc));
+      const thetaStart = Math.atan2(sillY - yc, xInt);
+      const thetaEnd = Math.PI - thetaStart;
+
+      // 1. Central Moon-Gate Wall constructed as a single closed non-intersecting 2D profile
+      // leaving the circular moon-gate 100% open air!
+      const wallShape = new THREE.Shape();
+      wallShape.moveTo(xInt, sillY);
+      wallShape.lineTo(halfW, sillY);
+      wallShape.lineTo(halfW, wallH);
+      wallShape.lineTo(-halfW, wallH);
+      wallShape.lineTo(-halfW, sillY);
+      wallShape.lineTo(-xInt, sillY);
+      wallShape.absarc(0, yc, R, thetaEnd, thetaStart, true);
+      wallShape.closePath();
+
+      // Flanking octagonal lattice window openings framed right inside first_frame_grid.png
+      const winRadius = 0.56;
+      const winX = 3.18;
+      wallShape.holes.push(createOctagonHole(-winX, 1.62, winRadius));
+      wallShape.holes.push(createOctagonHole(winX, 1.62, winRadius));
+
+      const moonWallGeo = new THREE.ExtrudeGeometry(wallShape, { depth: wallThick, bevelEnabled: false, curveSegments: 48 });
+      moonWallGeo.translate(0, 0, -wallThick / 2);
+      const moonWallMesh = new THREE.Mesh(moonWallGeo, mats.whiteWall);
+      moonWallMesh.position.z = moonZ;
+      wallGroup.add(moonWallMesh);
+
+      // Dark grey base dado flanking the moon-gate
+      for (const s of [-1, 1]) {
+        const dadoW = halfW - (xInt + 0.16);
+        const dado = new THREE.Mesh(new THREE.BoxGeometry(dadoW, 0.40, wallThick + 0.03), mats.wallDado);
+        dado.position.set(s * (xInt + 0.16 + dadoW * 0.5), 0.20, moonZ);
+        wallGroup.add(dado);
+      }
+
+      // Moulded dark-grey brick circular moon-gate arch trim ring (open center!)
+      const ROut = R + 0.16;
+      const xIntOut = Math.sqrt(ROut * ROut - (sillY - yc) * (sillY - yc));
+      const tStartOut = Math.atan2(sillY - yc, xIntOut);
+      const tEndOut = Math.PI - tStartOut;
+      const ringShape = new THREE.Shape();
+      ringShape.moveTo(xInt, sillY);
+      ringShape.lineTo(xIntOut, sillY);
+      ringShape.absarc(0, yc, ROut, tStartOut, tEndOut, false);
+      ringShape.lineTo(-xInt, sillY);
+      ringShape.absarc(0, yc, R, thetaEnd, thetaStart, true);
+      ringShape.closePath();
+      const ringGeo = new THREE.ExtrudeGeometry(ringShape, { depth: wallThick + 0.07, bevelEnabled: true, bevelSize: 0.015, bevelThickness: 0.015, curveSegments: 48 });
+      ringGeo.translate(0, 0, -(wallThick + 0.07) / 2);
+      const ringMesh = new THREE.Mesh(ringGeo, mats.greyBrick);
+      ringMesh.position.z = moonZ;
+      wallGroup.add(ringMesh);
+
+      // Low carved granite threshold sill under moon-gate (3cm high)
+      const sill = new THREE.Mesh(new THREE.BoxGeometry(xIntOut * 2 + 0.12, 0.06, wallThick + 0.14), mats.granite);
+      sill.position.set(0, 0.0, moonZ);
+      wallGroup.add(sill);
+
+      // Lattice window tracery in flanking openings
+      wallGroup.add(buildLatticeTracery(-winX, 1.62, moonZ, winRadius));
+      wallGroup.add(buildLatticeTracery(winX, 1.62, moonZ, winRadius));
+
+      // Coping roof atop central moon-gate wall
+      wallGroup.add(buildWallCoping(halfW * 2, moonZ, wallH));
+
+      // Stepped Matouqiang piers & outer wing walls at z = moonZ (x = ±6.2..±13.4)
+      for (const s of [-1, 1]) {
+        const pier = new THREE.Mesh(new THREE.BoxGeometry(0.56, 3.62, 0.56), mats.whiteWall);
+        pier.position.set(s * 6.2, 1.81, moonZ);
+        const pierCap = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.14, 0.74), mats.darkTile);
+        pierCap.position.set(s * 6.2, 3.69, moonZ);
+        wallGroup.add(pier, pierCap);
+
+        const wingW = 7.0;
+        const wingShape = new THREE.Shape();
+        wingShape.moveTo(-wingW / 2, 0);
+        wingShape.lineTo(wingW / 2, 0);
+        wingShape.lineTo(wingW / 2, 3.02);
+        wingShape.lineTo(-wingW / 2, 3.02);
+        wingShape.closePath();
+        wingShape.holes.push(createOctagonHole(0, 1.58, 0.56));
+        const wingGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.38, bevelEnabled: false });
+        wingGeo.translate(0, 0, -0.19);
+        const wingMesh = new THREE.Mesh(wingGeo, mats.whiteWall);
+        wingMesh.position.set(s * 9.8, 0, moonZ);
+        const wingDado = new THREE.Mesh(new THREE.BoxGeometry(wingW, 0.40, 0.41), mats.wallDado);
+        wingDado.position.set(s * 9.8, 0.20, moonZ);
+        wallGroup.add(wingMesh, wingDado);
+        wallGroup.add(buildLatticeTracery(s * 9.8, 1.58, moonZ, 0.56));
+
+        const wingCoping = buildWallCoping(wingW, moonZ, 3.02);
+        wingCoping.position.x = s * 9.8;
+        wallGroup.add(wingCoping);
+      }
+
+      // Outer Perimeter Enclosure Walls (North z=-13.8, South forecourt z=+19.8, West x=-13.3, East x=+13.3)
+      const addSolidWall = (cx, cz, len, height, rotY) => {
+        const g = new THREE.Group();
+        g.position.set(cx, 0, cz);
+        g.rotation.y = rotY;
+        const body = new THREE.Mesh(new THREE.BoxGeometry(len, height, 0.38), mats.whiteWall);
+        body.position.y = height * 0.5;
+        const dado = new THREE.Mesh(new THREE.BoxGeometry(len, 0.42, 0.41), mats.wallDado);
+        dado.position.y = 0.21;
+        g.add(body, dado);
+        g.add(buildWallCoping(len, 0, height));
+        wallGroup.add(g);
+      };
+
+      addSolidWall(0, -13.8, 26.8, 3.55, 0);
+      for (const sx of [-13.3, -6.8, 6.8, 13.3]) {
+        const gable = new THREE.Mesh(new THREE.BoxGeometry(0.55, 4.15, 0.58), mats.whiteWall);
+        gable.position.set(sx, 2.075, -13.8);
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.16, 0.78), mats.darkTile);
+        cap.position.set(sx, 4.22, -13.8);
+        wallGroup.add(gable, cap);
+      }
+      addSolidWall(-13.3, 3.0, 33.8, 3.35, Math.PI / 2);
+      addSolidWall(13.3, 3.0, 33.8, 3.35, Math.PI / 2);
+      addSolidWall(0, 19.8, 26.8, 3.35, 0);
+
+      enableShadows(wallGroup, true, true);
+      tagSemantic(wallGroup, 'wall');
+      scene.add(wallGroup);
+    }
+    buildCourtyardWalls();
+
+    // -------------------------------------------------------------------------
+    // Covered Perimeter Corridors (抄手游廊) along East, West, and North
+    // -------------------------------------------------------------------------
+    function buildPalaceLantern(x, y, z) {
+      const g = new THREE.Group();
+      g.position.set(x, y, z);
+      const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.28, 6), mats.darkTimber);
+      cord.position.y = -0.14;
+      const capTop = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.20, 0.09, 6), mats.darkTimber);
+      capTop.position.y = -0.30;
+      const silk = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.14, 0.30, 8), mats.lanternGlow);
+      silk.position.y = -0.48;
+      const capBot = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.07, 0.07, 6), mats.darkTimber);
+      capBot.position.y = -0.66;
+      const tassel = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.22, 6), mats.lanternGlow);
+      tassel.position.y = -0.80;
+      tassel.rotation.x = Math.PI;
+      g.add(cord, capTop, silk, capBot, tassel);
+      tagSemantic(g, 'streetlight');
+      return g;
+    }
+
+    function buildCoveredCorridors() {
+      const floorGrp = new THREE.Group();
+      const colGrp = new THREE.Group();
+      const roofGrp = new THREE.Group();
+      const railGrp = new THREE.Group();
+      const lanternGrp = new THREE.Group();
+
+      // West (x=-11.95) & East (x=+11.95) corridors from z=-13.6 to z=+11.95
+      for (const s of [-1, 1]) {
+        const cx = s * 11.95;
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.40, 25.55), mats.stonePave);
+        deck.position.set(cx, 0.0, -0.82);
+        floorGrp.add(deck);
+
+        const innerX = s * 10.82;
+        const bayZs = [-11.6, -8.3, -5.0, -1.7, 1.6, 4.9, 8.2, 11.5];
+        for (let i = 0; i < bayZs.length; i++) {
+          const bz = bayZs[i];
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.20, 0.16, 12), mats.granite);
+          base.position.set(innerX, 0.28, bz);
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.125, 2.55, 12), mats.redColumn);
+          col.position.set(innerX, 1.63, bz);
+          colGrp.add(base, col);
+
+          if (i < bayZs.length - 1) {
+            const midZ = (bz + bayZs[i + 1]) * 0.5;
+            const span = bayZs[i + 1] - bz;
+            const beam = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.22, span), mats.redColumn);
+            beam.position.set(innerX, 2.78, midZ);
+            const latticeBeam = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.22, span - 0.24), mats.darkTimber);
+            latticeBeam.position.set(innerX, 2.54, midZ);
+            roofGrp.add(beam, latticeBeam);
+
+            if (i !== 0 && i !== 6) {
+              const seat = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, span - 0.24), mats.darkTimber);
+              seat.position.set(innerX, 0.62, midZ);
+              const backRest = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.34, span - 0.24), mats.redColumn);
+              backRest.position.set(innerX - s * 0.14, 0.80, midZ);
+              backRest.rotation.z = s * 0.18;
+              railGrp.add(seat, backRest);
+            }
+
+            if (i % 2 === 1) {
+              lanternGrp.add(buildPalaceLantern(s * 11.35, 2.72, midZ));
+            }
+          }
+        }
+
+        const roofSlope = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.12, 25.75), mats.darkTile);
+        roofSlope.position.set(s * 11.82, 3.12, -0.82);
+        roofSlope.rotation.z = s * 0.24;
+        const eaveTrim = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.14, 25.75), mats.greyBrick);
+        eaveTrim.position.set(s * 10.45, 2.78, -0.82);
+        roofGrp.add(roofSlope, eaveTrim);
+      }
+
+      // North Veranda Gallery (z = -12.65, x = -10.8..+10.8)
+      const nDeck = new THREE.Mesh(new THREE.BoxGeometry(21.6, 0.40, 2.3), mats.stonePave);
+      nDeck.position.set(0, 0.0, -12.65);
+      floorGrp.add(nDeck);
+
+      const nBayXs = [-10.8, -7.2, -3.6, -1.35, 1.35, 3.6, 7.2, 10.8];
+      for (let i = 0; i < nBayXs.length; i++) {
+        const bx = nBayXs[i];
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.20, 0.16, 12), mats.granite);
+        base.position.set(bx, 0.28, -11.6);
+        const col = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.125, 2.55, 12), mats.redColumn);
+        col.position.set(bx, 1.63, -11.6);
+        colGrp.add(base, col);
+
+        if (i < nBayXs.length - 1) {
+          const midX = (bx + nBayXs[i + 1]) * 0.5;
+          const span = nBayXs[i + 1] - bx;
+          const beam = new THREE.Mesh(new THREE.BoxGeometry(span, 0.22, 0.16), mats.redColumn);
+          beam.position.set(midX, 2.78, -11.6);
+          roofGrp.add(beam);
+          // Leave central step bay (between -1.35 and +1.35) open
+          if (Math.abs(midX) > 1.5) {
+            const seat = new THREE.Mesh(new THREE.BoxGeometry(span - 0.24, 0.06, 0.34), mats.darkTimber);
+            seat.position.set(midX, 0.62, -11.6);
+            railGrp.add(seat);
+          }
+        }
+      }
+      const nRoof = new THREE.Mesh(new THREE.BoxGeometry(22.2, 0.12, 2.65), mats.darkTile);
+      nRoof.position.set(0, 3.12, -12.55);
+      nRoof.rotation.x = 0.24;
+      roofGrp.add(nRoof);
+      lanternGrp.add(buildPalaceLantern(-2.45, 2.72, -11.9));
+      lanternGrp.add(buildPalaceLantern(2.45, 2.72, -11.9));
+
+      enableShadows(floorGrp, true, true);
+      enableShadows(colGrp, true, true);
+      enableShadows(roofGrp, true, true);
+      enableShadows(railGrp, true, true);
+      enableShadows(lanternGrp, false, false);
+
+      tagSemantic(floorGrp, 'floor');
+      tagSemantic(colGrp, 'column');
+      tagSemantic(roofGrp, 'building');
+      tagSemantic(railGrp, 'railing');
+      tagSemantic(lanternGrp, 'streetlight');
+
+      scene.add(floorGrp, colGrp, roofGrp, railGrp, lanternGrp);
+    }
+    buildCoveredCorridors();
+
+    // -------------------------------------------------------------------------
+    // Three-Segment Zigzag Bridge (九曲桥) + North Stone Arch Bridge
+    // -------------------------------------------------------------------------
+    function buildBridges() {
+      const bridgeGrp = new THREE.Group();
+      const railGrp = new THREE.Group();
+      const stairGrp = new THREE.Group();
+      const deckW = BRIDGE_HALF_WIDTH * 2; // 2.08m wide
+
+      for (let i = 0; i < BRIDGE_PTS.length - 1; i++) {
+        const a = BRIDGE_PTS[i];
+        const b = BRIDGE_PTS[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.y - a.y;
+        const len = Math.hypot(dx, dz);
+        const mx = (a.x + b.x) * 0.5;
+        const mz = (a.y + b.y) * 0.5;
+        const yaw = Math.atan2(dx, dz);
+
+        const seg = new THREE.Group();
+        seg.position.set(mx, 0, mz);
+        seg.rotation.y = yaw;
+
+        // Trim segment span so angled ends tuck cleanly inside the octagonal joint/bridgehead pads!
+        const trimLen = len - 0.36;
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(deckW, 0.11, trimLen), mats.bridgeDeck);
+        deck.position.y = BRIDGE_DECK_Y - 0.055;
+        for (const s of [-1, 1]) {
+          const beam = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.18, trimLen), mats.darkTimber);
+          beam.position.set(s * (BRIDGE_HALF_WIDTH - 0.08), BRIDGE_DECK_Y - 0.12, 0);
+          seg.add(beam);
+        }
+        for (const tz of [-len * 0.26, len * 0.26]) {
+          for (const sx of [-0.72, 0.72]) {
+            const pier = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 1.05, 10), mats.granite);
+            pier.position.set(sx, -0.42, tz);
+            seg.add(pier);
+          }
+          const cross = new THREE.Mesh(new THREE.BoxGeometry(deckW - 0.15, 0.14, 0.22), mats.granite);
+          cross.position.set(0, 0.03, tz);
+          seg.add(cross);
+        }
+        seg.add(deck);
+        bridgeGrp.add(seg);
+
+        // Low traditional carved Chinese wooden balustrades along outer edges
+        const railSeg = new THREE.Group();
+        railSeg.position.set(mx, BRIDGE_DECK_Y, mz);
+        railSeg.rotation.y = yaw;
+        const railLen = len - 0.72;
+        for (const s of [-1, 1]) {
+          const rx = s * (BRIDGE_HALF_WIDTH - 0.09);
+          const topRail = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.055, railLen), mats.redColumn);
+          topRail.position.set(rx, 0.44, 0);
+          const midRail = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.04, railLen), mats.darkTimber);
+          midRail.position.set(rx, 0.26, 0);
+          const botRail = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.05, railLen), mats.darkTimber);
+          botRail.position.set(rx, 0.09, 0);
+          railSeg.add(topRail, midRail, botRail);
+
+          for (const pz of [-railLen * 0.5, 0, railLen * 0.5]) {
+            const post = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.52, 0.085), mats.darkTimber);
+            post.position.set(rx, 0.26, pz);
+            const finial = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), mats.goldBronze);
+            finial.position.set(rx, 0.54, pz);
+            railSeg.add(post, finial);
+          }
+        }
+        railGrp.add(railSeg);
+      }
+
+      // Octagonal wooden landing/junction pads at BOTH bridgeheads and both zigzag bends (zero corner overlap!)
+      for (let k = 0; k < BRIDGE_PTS.length; k++) {
+        const pt = BRIDGE_PTS[k];
+        const pad = new THREE.Mesh(new THREE.CylinderGeometry(BRIDGE_HALF_WIDTH + 0.04, BRIDGE_HALF_WIDTH + 0.04, 0.114, 8), mats.bridgeDeck);
+        pad.rotation.y = Math.PI / 8;
+        pad.position.set(pt.x, BRIDGE_DECK_Y - 0.054, pt.y);
+        const centralPier = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 1.05, 10), mats.granite);
+        centralPier.position.set(pt.x, -0.42, pt.y);
+        bridgeGrp.add(pad, centralPier);
+      }
+
+      // Square granite approach steps aligned squarely at south bridgehead (z = 10.75..11.15)
+      const southLanding = new THREE.Mesh(new THREE.BoxGeometry(deckW + 0.24, 0.19, 0.42), mats.granite);
+      southLanding.position.set(0, 0.095, 10.72);
+      const southStep = new THREE.Mesh(new THREE.BoxGeometry(deckW + 0.34, 0.10, 0.32), mats.granite);
+      southStep.position.set(0, 0.05, 11.04);
+      stairGrp.add(southLanding, southStep);
+
+      // North Stone Arch Bridge (z = -5.75 to -10.4)
+      const archSegs = 12;
+      for (let i = 0; i < archSegs; i++) {
+        const s0 = i / archSegs, s1 = (i + 1) / archSegs;
+        const sm = (s0 + s1) * 0.5;
+        const z0 = THREE.MathUtils.lerp(-10.4, -5.75, s0);
+        const z1 = THREE.MathUtils.lerp(-10.4, -5.75, s1);
+        const y0 = THREE.MathUtils.lerp(0.0, 0.24, s0) + Math.sin(s0 * Math.PI) * 0.34;
+        const y1 = THREE.MathUtils.lerp(0.0, 0.24, s1) + Math.sin(s1 * Math.PI) * 0.34;
+        const dz = z1 - z0, dy = y1 - y0;
+        const segLen = Math.hypot(dz, dy) + 0.04;
+        const slab = new THREE.Mesh(new THREE.BoxGeometry(1.95, 0.16, segLen), mats.granite);
+        slab.position.set(0, (y0 + y1) * 0.5 - 0.08, (z0 + z1) * 0.5);
+        slab.rotation.x = -Math.atan2(dy, dz);
+        bridgeGrp.add(slab);
+
+        for (const side of [-1, 1]) {
+          const parapet = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.38, segLen), mats.granite);
+          parapet.position.set(side * 0.90, (y0 + y1) * 0.5 + 0.18, (z0 + z1) * 0.5);
+          parapet.rotation.x = -Math.atan2(dy, dz);
+          railGrp.add(parapet);
+        }
+      }
+
+      enableShadows(bridgeGrp, true, true);
+      enableShadows(railGrp, true, true);
+      enableShadows(stairGrp, true, true);
+      tagSemantic(bridgeGrp, 'bridge');
+      tagSemantic(railGrp, 'railing');
+      tagSemantic(stairGrp, 'stairs');
+      scene.add(bridgeGrp, railGrp, stairGrp);
+    }
+    buildBridges();
+
+    // -------------------------------------------------------------------------
+    // Central Classical Pavilion with Double Swept Upturned Flying Eaves (重檐飞檐亭)
+    // -------------------------------------------------------------------------
+    function createSweptChineseRoofGeometry(rInner, rOuter, roofRise, upturnHeight, thickness = 0.09) {
+      const Nu = 14;
+      const Nv = 18;
+      const quadGeos = [];
+
+      function evalPoint(u, v) {
+        const flare = 1.0 + 0.17 * Math.pow(u, 1.75) * Math.pow(Math.abs(v), 2.4);
+        const z = THREE.MathUtils.lerp(rInner, rOuter, u) * flare;
+        const x = (rInner > 0.001 && u < 0.001) ? rInner * v : z * v;
+        const sag = Math.pow(1.0 - u, 1.62) * roofRise;
+        const lift = upturnHeight * Math.pow(u, 2.15) * Math.pow(Math.abs(v), 2.55);
+        const ripple = 0.014 * Math.sin(v * Math.PI * 16) * Math.sin(u * Math.PI);
+        const y = sag + lift + ripple;
+        return new THREE.Vector3(x, y, z);
+      }
+
+      for (let q = 0; q < 4; q++) {
+        const verts = [];
+        const uvs = [];
+        const indices = [];
+        const stride = Nv + 1;
+
+        // Top surface + bottom soffit surface so roof has solid 3D thickness
+        for (let layer = 0; layer < 2; layer++) {
+          const yOff = layer === 0 ? 0 : -thickness;
+          for (let iu = 0; iu <= Nu; iu++) {
+            const u = iu / Nu;
+            for (let iv = 0; iv <= Nv; iv++) {
+              const v = -1 + (2 * iv) / Nv;
+              const p = evalPoint(u, v);
+              verts.push(p.x, p.y + yOff, p.z);
+              uvs.push((v + 1) * 0.5, u);
+            }
+          }
+        }
+
+        const layerOffset = (Nu + 1) * stride;
+        for (let iu = 0; iu < Nu; iu++) {
+          for (let iv = 0; iv < Nv; iv++) {
+            const a = iu * stride + iv;
+            const b = a + 1;
+            const c = (iu + 1) * stride + iv;
+            const d = c + 1;
+            // Top face (CCW outward +Y)
+            indices.push(a, c, b, b, c, d);
+            // Bottom soffit face (reversed winding)
+            const a2 = a + layerOffset, b2 = b + layerOffset, c2 = c + layerOffset, d2 = d + layerOffset;
+            indices.push(a2, b2, c2, b2, d2, c2);
+          }
+        }
+        // Outer eave fascia strip at iu = Nu connecting top and bottom layers
+        for (let iv = 0; iv < Nv; iv++) {
+          const topA = Nu * stride + iv;
+          const topB = topA + 1;
+          const botA = topA + layerOffset;
+          const botB = topB + layerOffset;
+          indices.push(topA, botA, topB, topB, botA, botB);
+        }
+
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+        g.setIndex(indices);
+        g.rotateY((q * Math.PI) / 2);
+        g.computeVertexNormals();
+        quadGeos.push(g);
+      }
+
+      return BufferGeometryUtils.mergeGeometries(quadGeos, false);
+    }
+
+    function buildSweepRidge(rInner, yInner, rOuter, yOuter, upturnH, rotY) {
+      const pts = [];
+      const steps = 12;
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const flare = 1.0 + 0.17 * Math.pow(u, 1.75);
+        const rDiag = THREE.MathUtils.lerp(rInner, rOuter, u) * flare;
+        const sag = Math.pow(1.0 - u, 1.62) * (yInner - yOuter);
+        const lift = upturnH * Math.pow(u, 2.15);
+        pts.push(new THREE.Vector3(rDiag, yOuter + sag + lift + 0.04, rDiag));
+      }
+      // Dramatic upturned flying horn tip at the corner!
+      const last = pts[pts.length - 1];
+      pts.push(new THREE.Vector3(last.x + 0.18, last.y + 0.24, last.z + 0.18));
+
+      const curve = new THREE.CatmullRomCurve3(pts);
+      const geo = new THREE.TubeGeometry(curve, 20, 0.055, 8, false);
+      geo.rotateY(rotY);
+      return new THREE.Mesh(geo, mats.greyBrick);
+    }
+
+    function buildCentralPavilion() {
+      const px = PAVILION_CENTER.x;
+      const pz = PAVILION_CENTER.y;
+
+      // 1. Stone Island & Moulded Stylobate Terrace
+      const islandFoundation = new THREE.Mesh(new THREE.BoxGeometry(5.5, 1.22, 5.5), mats.granite);
+      islandFoundation.position.set(px, -0.30, pz);
+      const topDeck = new THREE.Mesh(new THREE.BoxGeometry(5.3, 0.08, 5.3), mats.stonePave);
+      topDeck.position.set(px, PAVILION_DECK_Y - 0.04, pz);
+      const stylobateGrp = new THREE.Group();
+      stylobateGrp.add(islandFoundation, topDeck);
+      // Island shore boulders around stylobate base
+      for (let i = 0; i < 16; i++) {
+        const ang = (i / 16) * Math.PI * 2 + 0.2;
+        const rad = 2.95 + (rng() - 0.5) * 0.25;
+        const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.42, 1), mats.scholarRock);
+        rock.position.set(px + Math.cos(ang) * rad, -0.18 + rng() * 0.12, pz + Math.sin(ang) * rad);
+        rock.scale.set(1.1, 0.65, 0.95);
+        rock.rotation.set(rng(), rng(), rng());
+        tagSemantic(rock, 'rock');
+        rock.castShadow = true;
+        rock.receiveShadow = true;
+        scene.add(rock);
+      }
+      enableShadows(stylobateGrp, true, true);
+      tagSemantic(stylobateGrp, 'floor');
+      scene.add(stylobateGrp);
+
+      // Steps on South (+Z) and North (-Z) connecting bridges to pavilion deck
+      const pavStairs = new THREE.Group();
+      for (const sz of [1, -1]) {
+        for (let k = 0; k < 2; k++) {
+          const st = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.08, 0.34), mats.granite);
+          st.position.set(px, 0.20 + k * 0.06, pz + sz * (2.82 - k * 0.22));
+          pavStairs.add(st);
+        }
+      }
+      enableShadows(pavStairs, true, true);
+      tagSemantic(pavStairs, 'stairs');
+      scene.add(pavStairs);
+
+      // 2. Four Main Vermilion Columns on Carved Stone Drum Bases
+      const colSpan = 1.88;
+      const colHeight = 2.75;
+      const colGrp = new THREE.Group();
+      const drumProfile = [
+        new THREE.Vector2(0, 0),
+        new THREE.Vector2(0.27, 0),
+        new THREE.Vector2(0.30, 0.08),
+        new THREE.Vector2(0.25, 0.18),
+        new THREE.Vector2(0.20, 0.22),
+        new THREE.Vector2(0, 0.22)
+      ];
+      const drumGeo = new THREE.LatheGeometry(drumProfile, 18);
+
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const cx = px + sx * colSpan;
+          const cz = pz + sz * colSpan;
+          const drum = new THREE.Mesh(drumGeo, mats.granite);
+          drum.position.set(cx, PAVILION_DECK_Y, cz);
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.17, colHeight, 16), mats.redColumn);
+          col.position.set(cx, PAVILION_DECK_Y + 0.22 + colHeight * 0.5, cz);
+          colGrp.add(drum, col);
+        }
+      }
+      enableShadows(colGrp, true, true);
+      tagSemantic(colGrp, 'column');
+      scene.add(colGrp);
+
+      // 3. East & West Curved "Beauty's Rely" Benches (美人靠), leaving South & North wide open!
+      const benchGrp = new THREE.Group();
+      for (const sx of [-1, 1]) {
+        const bx = px + sx * colSpan;
+        const len = colSpan * 2 - 0.34;
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.065, len), mats.darkTimber);
+        seat.position.set(bx, PAVILION_DECK_Y + 0.46, pz);
+        // Goose-neck curved backrest
+        const back = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.44, len), mats.redColumn);
+        back.position.set(bx + sx * 0.18, PAVILION_DECK_Y + 0.68, pz);
+        back.rotation.z = -sx * 0.26;
+        const topCap = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, len, 10), mats.darkTimber);
+        topCap.rotation.x = Math.PI / 2;
+        topCap.position.set(bx + sx * 0.24, PAVILION_DECK_Y + 0.90, pz);
+        benchGrp.add(seat, back, topCap);
+      }
+      enableShadows(benchGrp, true, true);
+      tagSemantic(benchGrp, 'bench');
+      scene.add(benchGrp);
+
+      // 4. Stone Tea Table & Stools offset slightly West (-0.68, pz) so Ego path on (+0.55) has 1.2m clear aisle
+      const tableGrp = new THREE.Group();
+      const tblPed = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 0.64, 14), mats.granite);
+      tblPed.position.set(px - 0.68, PAVILION_DECK_Y + 0.32, pz);
+      const tblTop = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.42, 0.08, 18), mats.granite);
+      tblTop.position.set(px - 0.68, PAVILION_DECK_Y + 0.66, pz);
+      tableGrp.add(tblPed, tblTop);
+      enableShadows(tableGrp, true, true);
+      tagSemantic(tableGrp, 'table');
+      scene.add(tableGrp);
+
+      const stoolGrp = new THREE.Group();
+      const stoolOffsets = [[-1.30, -0.35], [-1.30, 0.38], [-0.68, -0.68]];
+      for (const [ox, oz] of stoolOffsets) {
+        const st = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.14, 0.42, 12), mats.granite);
+        st.position.set(px + ox, PAVILION_DECK_Y + 0.21, pz + oz);
+        stoolGrp.add(st);
+      }
+      enableShadows(stoolGrp, true, true);
+      tagSemantic(stoolGrp, 'chair');
+      scene.add(stoolGrp);
+
+      // 5. Architrave Beams, Openwork Frieze, Bracket Sets, and Double-Tier Swept Flying Eaves!
+      const roofBuildGrp = new THREE.Group();
+      roofBuildGrp.position.set(px, 0, pz);
+      const eaveBaseY = PAVILION_DECK_Y + 0.22 + colHeight; // ~3.29m
+
+      // Perimeter ring beams & openwork lattice frieze (挂落)
+      for (let q = 0; q < 4; q++) {
+        const ring = new THREE.Group();
+        ring.rotation.y = (q * Math.PI) / 2;
+        const mainBeam = new THREE.Mesh(new THREE.BoxGeometry(colSpan * 2 + 0.36, 0.24, 0.22), mats.redColumn);
+        mainBeam.position.set(0, eaveBaseY - 0.08, colSpan);
+        const subBeam = new THREE.Mesh(new THREE.BoxGeometry(colSpan * 2, 0.10, 0.10), mats.darkTimber);
+        subBeam.position.set(0, eaveBaseY - 0.32, colSpan);
+        ring.add(mainBeam, subBeam);
+        // Bracket clusters (斗拱)
+        for (const bx of [-colSpan, -colSpan * 0.5, 0, colSpan * 0.5, colSpan]) {
+          const dg1 = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.10, 0.34), mats.darkTimber);
+          dg1.position.set(bx, eaveBaseY + 0.09, colSpan);
+          const dg2 = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.10, 0.46), mats.redColumn);
+          dg2.position.set(bx, eaveBaseY + 0.19, colSpan);
+          ring.add(dg1, dg2);
+        }
+        roofBuildGrp.add(ring);
+      }
+
+      // Lower Skirt Roof Tier (重檐下层) with upturned corners
+      const lowerRoofGeo = createSweptChineseRoofGeometry(1.38, 2.78, 0.72, 0.48, 0.09);
+      const lowerRoof = new THREE.Mesh(lowerRoofGeo, mats.darkTile);
+      lowerRoof.position.y = eaveBaseY + 0.24;
+      roofBuildGrp.add(lowerRoof);
+
+      for (let q = 0; q < 4; q++) {
+        roofBuildGrp.add(buildSweepRidge(1.38, eaveBaseY + 0.96, 2.78, eaveBaseY + 0.24, 0.48, (q * Math.PI) / 2));
+      }
+
+      // Upper Clerestory Necking Core (平座/腰檐墙)
+      const neckCore = new THREE.Mesh(new THREE.BoxGeometry(2.72, 0.58, 2.72), mats.redColumn);
+      neckCore.position.y = eaveBaseY + 1.12;
+      const neckLattice = new THREE.Mesh(new THREE.BoxGeometry(2.80, 0.28, 2.80), mats.darkTimber);
+      neckLattice.position.y = eaveBaseY + 1.15;
+      roofBuildGrp.add(neckCore, neckLattice);
+
+      // Upper Pyramidal Swept Roof Tier (重檐上层攒尖顶) with dramatic upturned flying horns
+      const upperY = eaveBaseY + 1.38;
+      const upperRoofGeo = createSweptChineseRoofGeometry(0.0, 2.32, 1.52, 0.54, 0.09);
+      const upperRoof = new THREE.Mesh(upperRoofGeo, mats.darkTile);
+      upperRoof.position.y = upperY;
+      roofBuildGrp.add(upperRoof);
+
+      for (let q = 0; q < 4; q++) {
+        roofBuildGrp.add(buildSweepRidge(0.04, upperY + 1.52, 2.32, upperY, 0.54, (q * Math.PI) / 2));
+      }
+
+      // Gilded Bronze Central Gourd Finial (攒尖宝顶)
+      const finialProfile = [
+        new THREE.Vector2(0, 0),
+        new THREE.Vector2(0.24, 0.02),
+        new THREE.Vector2(0.20, 0.14),
+        new THREE.Vector2(0.09, 0.22),
+        new THREE.Vector2(0.18, 0.36),
+        new THREE.Vector2(0.07, 0.50),
+        new THREE.Vector2(0.11, 0.62),
+        new THREE.Vector2(0.02, 0.84),
+        new THREE.Vector2(0, 0.92)
+      ];
+      const finialMesh = new THREE.Mesh(new THREE.LatheGeometry(finialProfile, 18), mats.goldBronze);
+      finialMesh.position.y = upperY + 1.48;
+      roofBuildGrp.add(finialMesh);
+
+      enableShadows(roofBuildGrp, true, true);
+      tagSemantic(roofBuildGrp, 'building');
+      scene.add(roofBuildGrp);
+
+      // Central Hanging Palace Lantern + warm point light inside pavilion
+      const centerLantern = buildPalaceLantern(px, eaveBaseY + 0.12, pz);
+      scene.add(centerLantern);
+      const pavLight = new THREE.PointLight(0xffb478, 35, 9, 2);
+      pavLight.position.set(px, eaveBaseY - 0.45, pz);
+      scene.add(pavLight);
+    }
+    buildCentralPavilion();
+
+    // -------------------------------------------------------------------------
+    // Taihu Scholar's Rockeries (太湖石假山) & Stone Garden Lanterns
+    // -------------------------------------------------------------------------
+    function createScholarRockCluster(cx, cz, baseY, scaleH, seedOffset) {
+      const localRng = mulberry32(8800 + seedOffset);
+      const geos = [];
+
+      function craggyGeo(geo, amp, freq = 5.4) {
+        const nonIdx = geo.index ? geo.toNonIndexed() : geo;
+        const pos = nonIdx.attributes.position;
+        for (let i = 0; i < pos.count; i++) {
+          const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+          const n1 = Math.sin(vx * freq + seedOffset * 1.7) * Math.cos(vy * (freq * 0.85) - seedOffset);
+          const n2 = 0.55 * Math.sin(vz * (freq * 1.35) + vx * 3.8) - 0.35 * Math.abs(Math.sin(vy * 8.2 + vz * 5.1));
+          const s = 1.0 + amp * (n1 + n2);
+          pos.setXYZ(i, vx * s, vy * (1 + amp * 0.45 * n1), vz * s);
+        }
+        nonIdx.computeVertexNormals();
+        return nonIdx;
+      }
+
+      // Sculpted craggy base reef boulders
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + localRng() * 0.45;
+        const g = craggyGeo(new THREE.DodecahedronGeometry(0.48 + localRng() * 0.24, 1), 0.24, 5.2);
+        g.scale(1.18, 0.68, 1.05);
+        g.translate(Math.cos(a) * 0.62, 0.22, Math.sin(a) * 0.54);
+        geos.push(g);
+      }
+
+      // Asymmetric vertical craggy limestone pinnacles (剑峰 & 奇石) with natural caves between spires
+      const spires = [
+        { x: -0.32, y: 0.95, z: 0.08, rx: 0.34, ry: 0.92, rz: 0.30, tilt: 0.16 },
+        { x: 0.28, y: 1.12, z: -0.06, rx: 0.36, ry: 1.08, rz: 0.32, tilt: -0.14 },
+        { x: 0.02, y: 1.58, z: 0.02, rx: 0.44, ry: 0.85, rz: 0.34, tilt: 0.22 },
+        { x: 0.18, y: 2.08, z: -0.04, rx: 0.38, ry: 0.62, rz: 0.30, tilt: -0.18 },
+        { x: -0.22, y: 1.52, z: -0.12, rx: 0.28, ry: 0.58, rz: 0.26, tilt: 0.25 }
+      ];
+      for (let k = 0; k < spires.length; k++) {
+        const sp = spires[k];
+        const g = craggyGeo(new THREE.DodecahedronGeometry(1.0, 2), 0.26, 4.8 + k);
+        g.scale(sp.rx, sp.ry, sp.rz);
+        g.rotateZ(sp.tilt);
+        g.rotateY(localRng() * Math.PI);
+        g.translate(sp.x, sp.y, sp.z);
+        geos.push(g);
+      }
+
+      const merged = BufferGeometryUtils.mergeGeometries(geos, false);
+      merged.scale(scaleH * 0.85, scaleH, scaleH * 0.85);
+      const rockGrp = new THREE.Group();
+      rockGrp.position.set(cx, baseY, cz);
+      const mesh = new THREE.Mesh(merged, mats.scholarRock);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      tagSemantic(mesh, 'rock');
+      rockGrp.add(mesh);
+
+      // Subtle emerald moss/fern cushion tucked on rockery ledge
+      const moss = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24 * scaleH, 1), mats.lotusLeaf);
+      moss.scale.set(1.3, 0.45, 1.1);
+      moss.position.set(-0.22 * scaleH, 0.56 * scaleH, 0.28 * scaleH);
+      moss.castShadow = true;
+      moss.receiveShadow = true;
+      tagSemantic(moss, 'plant');
+      rockGrp.add(moss);
+
+      return rockGrp;
+    }
+
+    function buildStoneGardenLantern(x, y, z) {
+      const g = new THREE.Group();
+      g.position.set(x, y, z);
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.30, 0.18, 6), mats.granite);
+      base.position.y = 0.09;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.10, 0.12, 0.72, 6), mats.granite);
+      post.position.y = 0.54;
+      const platform = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.18, 0.12, 6), mats.granite);
+      platform.position.y = 0.96;
+      const chamber = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.26, 6), mats.lanternGlow);
+      chamber.position.y = 1.15;
+      const roof = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.26, 6), mats.darkTile);
+      roof.position.y = 1.40;
+      const tip = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), mats.granite);
+      tip.position.y = 1.55;
+      g.add(base, post, platform, chamber, roof, tip);
+      enableShadows(g, true, true);
+      tagSemantic(g, 'streetlight');
+      return g;
+    }
+
+    function buildRockeriesAndLanterns() {
+      scene.add(createScholarRockCluster(5.2, 3.6, -0.55, 1.18, 1));
+      scene.add(createScholarRockCluster(-5.1, 5.8, -0.55, 1.06, 2));
+      scene.add(createScholarRockCluster(6.1, -6.8, -0.55, 1.15, 3));
+      scene.add(createScholarRockCluster(-6.0, -6.5, -0.55, 1.02, 4));
+
+      // Forecourt flanking scholar's rocks on stone plinths framing the moon-gate
+      for (const s of [-1, 1]) {
+        const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.54, 0.28, 8), mats.granite);
+        plinth.position.set(s * 2.55, 0.14, 13.45);
+        plinth.castShadow = true;
+        plinth.receiveShadow = true;
+        tagSemantic(plinth, 'rock');
+        scene.add(plinth);
+        scene.add(createScholarRockCluster(s * 2.55, 13.45, 0.24, 0.62, 10 + s));
+        scene.add(buildStoneGardenLantern(s * 2.35, 0.0, 14.55));
+      }
+      // Pondside stone lanterns
+      scene.add(buildStoneGardenLantern(2.35, 0.0, 10.85));
+      scene.add(buildStoneGardenLantern(-2.35, 0.0, 10.85));
+    }
+    buildRockeriesAndLanterns();
+
+    // -------------------------------------------------------------------------
+    // Lotus Pads & Blossoms Floating on the Pond
+    // -------------------------------------------------------------------------
+    function buildLotusPads() {
+      const lotusGroup = new THREE.Group();
+
+      // Custom radial lotus pad with classic V-notch & cupped rim
+      function createLotusPadGeo(radius) {
+        const segs = 22;
+        const verts = [0, -0.012, 0];
+        const uvs = [0.5, 0.5];
+        const indices = [];
+        const arcSpan = Math.PI * 1.88;
+        for (let i = 0; i <= segs; i++) {
+          const a = 0.06 * Math.PI + (i / segs) * arcSpan;
+          const wave = 1.0 + 0.045 * Math.sin(i * 2.4);
+          const r = radius * wave;
+          const cupY = 0.018 + 0.012 * Math.sin(i * 1.9);
+          verts.push(Math.cos(a) * r, cupY, Math.sin(a) * r);
+          uvs.push(0.5 + 0.5 * Math.cos(a), 0.5 + 0.5 * Math.sin(a));
+        }
+        for (let i = 1; i <= segs; i++) {
+          indices.push(0, i + 1, i);
+        }
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+        g.setIndex(indices);
+        g.computeVertexNormals();
+        return g;
+      }
+
+      const padGeo = createLotusPadGeo(0.38);
+
+      function buildLotusFlower(x, z, isPink) {
+        const fg = new THREE.Group();
+        fg.position.set(x, -0.28, z);
+        const stemH = 0.16 + rng() * 0.18;
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, stemH, 6), mats.lotusLeaf);
+        stem.position.y = stemH * 0.5;
+        fg.add(stem);
+
+        const head = new THREE.Group();
+        head.position.y = stemH;
+        const pod = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.06, 8), mats.goldBronze);
+        pod.rotation.x = Math.PI;
+        pod.position.y = 0.03;
+        head.add(pod);
+
+        const pMat = isPink ? mats.lotusPetalPink : mats.lotusPetalWhite;
+        for (let ring = 0; ring < 2; ring++) {
+          const count = ring === 0 ? 7 : 9;
+          const tilt = ring === 0 ? 0.52 : 0.92;
+          for (let k = 0; k < count; k++) {
+            const ang = (k / count) * Math.PI * 2 + ring * 0.35;
+            const petalGeo = new THREE.SphereGeometry(0.065, 6, 6);
+            petalGeo.scale(0.52, 1.35, 0.22);
+            petalGeo.translate(0, 0.065, 0);
+            const petal = new THREE.Mesh(petalGeo, pMat);
+            const piv = new THREE.Group();
+            piv.rotation.y = ang;
+            petal.rotation.x = tilt;
+            piv.add(petal);
+            head.add(piv);
+          }
+        }
+        fg.add(head);
+        return fg;
+      }
+
+      // Cluster centers across the pond (avoiding bridge footprint & koi channels)
+      const clusters = [
+        { cx: -2.8, cz: 8.0, n: 10 },
+        { cx: 3.4, cz: 8.2, n: 9 },
+        { cx: -3.6, cz: 2.2, n: 9 },
+        { cx: 3.2, cz: 0.2, n: 9 },
+        { cx: -4.2, cz: -3.2, n: 8 },
+        { cx: 4.2, cz: -3.8, n: 8 },
+        { cx: -2.8, cz: -8.2, n: 7 },
+        { cx: 2.9, cz: -8.0, n: 7 }
+      ];
+
+      for (const cl of clusters) {
+        for (let i = 0; i < cl.n; i++) {
+          const ang = rng() * Math.PI * 2;
+          const dist = Math.pow(rng(), 0.65) * 1.65;
+          const lx = cl.cx + Math.cos(ang) * dist;
+          const lz = cl.cz + Math.sin(ang) * dist;
+          if (isOnZigzagBridge(lx, lz, BRIDGE_HALF_WIDTH + 0.55)) continue;
+          if (Math.abs(lx) < 3.1 && Math.abs(lz - PAVILION_CENTER.y) < 3.1) continue;
+
+          const pad = new THREE.Mesh(padGeo, rng() < 0.5 ? mats.lotusLeaf : mats.lotusLeafAlt);
+          const sc = 0.72 + rng() * 0.68;
+          const liftY = rng() < 0.22 ? 0.06 + rng() * 0.10 : 0.0; // some standing leaves!
+          pad.position.set(lx, -0.285 + liftY, lz);
+          pad.rotation.y = rng() * Math.PI * 2;
+          pad.rotation.z = (rng() - 0.5) * 0.08;
+          pad.scale.setScalar(sc);
+          pad.castShadow = liftY > 0.02;
+          pad.receiveShadow = true;
+          lotusGroup.add(pad);
+
+          if (liftY > 0.02) {
+            const st = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.015, liftY + 0.08, 5), mats.lotusLeaf);
+            st.position.set(lx, -0.31 + liftY * 0.5, lz);
+            lotusGroup.add(st);
+          }
+          if (i < 2 || rng() < 0.18) {
+            lotusGroup.add(buildLotusFlower(lx + (rng() - 0.5) * 0.22, lz + (rng() - 0.5) * 0.22, rng() < 0.72));
+          }
+        }
+      }
+
+      tagSemantic(lotusGroup, 'plant');
+      scene.add(lotusGroup);
+    }
+    buildLotusPads();
+
+    // -------------------------------------------------------------------------
+    // Procedural Trees: Weeping Willows (垂柳), Red Maples (红枫), Bamboo Groves (翠竹)
+    // -------------------------------------------------------------------------
+    const willowFrondGroups = [];
+
+    function buildWeepingWillow(x, z, leanAngle, scale = 1.0) {
+      const tree = new THREE.Group();
+      tree.position.set(x, getGroundHeight(x, z), z);
+      tree.scale.setScalar(scale);
+
+      const lx = Math.cos(leanAngle), lz = Math.sin(leanAngle);
+      const trunkCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, -0.05, 0),
+        new THREE.Vector3(lx * 0.35, 1.25, lz * 0.35),
+        new THREE.Vector3(lx * 0.85, 2.55, lz * 0.85),
+        new THREE.Vector3(lx * 1.15, 3.55, lz * 1.15)
+      ]);
+      const trunk = new THREE.Mesh(new THREE.TubeGeometry(trunkCurve, 14, 0.24, 9, false), mats.willowBark);
+      tree.add(trunk);
+
+      const crownCenter = new THREE.Vector3(lx * 1.15, 3.50, lz * 1.15);
+      const boughCount = 7;
+      const swayPivot = new THREE.Group();
+      swayPivot.position.copy(crownCenter);
+      tree.add(swayPivot);
+      willowFrondGroups.push(swayPivot);
+
+      // Soft leafy dome clusters crowning the willow boughs so top canopy is lush & organic
+      const crownPuffGeo = new THREE.DodecahedronGeometry(0.68, 1);
+      crownPuffGeo.scale(1.25, 0.62, 1.25);
+      const centerPuff = new THREE.Mesh(crownPuffGeo, mats.willowLeaf);
+      centerPuff.position.set(0, 0.52, 0);
+      swayPivot.add(centerPuff);
+
+      // Slender drooping willow frond curtain geometry (crossed pair for volumetric fullness)
+      const frondShape = new THREE.BufferGeometry();
+      const fVerts = [];
+      const fIdx = [];
+      const segs = 7;
+      const frondLen = 2.55;
+      for (let plane = 0; plane < 2; plane++) {
+        const baseV = plane * (segs + 1) * 2;
+        for (let s = 0; s <= segs; s++) {
+          const u = s / segs;
+          const w = 0.095 * Math.sin(u * Math.PI * 0.90 + 0.14);
+          const dropY = -u * frondLen;
+          const curveOut = Math.sin(u * Math.PI * 0.62) * 0.18;
+          if (plane === 0) {
+            fVerts.push(-w, dropY, curveOut, w, dropY, curveOut);
+          } else {
+            fVerts.push(0, dropY, curveOut - w, 0, dropY, curveOut + w);
+          }
+          if (s < segs) {
+            const b = baseV + s * 2;
+            fIdx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+          }
+        }
+      }
+      frondShape.setAttribute('position', new THREE.Float32BufferAttribute(fVerts, 3));
+      frondShape.setIndex(fIdx);
+      frondShape.computeVertexNormals();
+
+      for (let b = 0; b < boughCount; b++) {
+        const ba = (b / boughCount) * Math.PI * 2 + 0.25;
+        const bx = Math.cos(ba) * 1.65;
+        const bz = Math.sin(ba) * 1.65;
+        const bCurve = new THREE.CatmullRomCurve3([
+          crownCenter.clone(),
+          crownCenter.clone().add(new THREE.Vector3(bx * 0.55, 0.58, bz * 0.55)),
+          crownCenter.clone().add(new THREE.Vector3(bx, 0.12, bz))
+        ]);
+        const bMesh = new THREE.Mesh(new THREE.TubeGeometry(bCurve, 10, 0.08, 7, false), mats.willowBark);
+        tree.add(bMesh);
+
+        const subPuff = new THREE.Mesh(crownPuffGeo, mats.willowLeaf);
+        subPuff.scale.setScalar(0.82);
+        subPuff.position.set(bx * 0.62, 0.42, bz * 0.62);
+        swayPivot.add(subPuff);
+
+        for (let f = 0; f < 8; f++) {
+          const t = 0.28 + (f / 7) * 0.72;
+          const anchor = bCurve.getPoint(t).sub(crownCenter);
+          for (let sub = 0; sub < 2; sub++) {
+            const frond = new THREE.Mesh(frondShape, mats.willowLeaf);
+            frond.position.set(
+              anchor.x + (rng() - 0.5) * 0.34,
+              anchor.y + 0.08 + (rng() - 0.5) * 0.16,
+              anchor.z + (rng() - 0.5) * 0.34
+            );
+            frond.rotation.y = ba + sub * 1.1 + (rng() - 0.5) * 0.6;
+            frond.scale.set(0.85 + rng() * 0.35, 0.80 + rng() * 0.38, 0.85 + rng() * 0.35);
+            swayPivot.add(frond);
+          }
+        }
+      }
+
+      enableShadows(tree, true, true);
+      tagSemantic(tree, 'tree');
+      return tree;
+    }
+
+    function buildOrientalMaple(x, z, scale = 1.0) {
+      const tree = new THREE.Group();
+      tree.position.set(x, getGroundHeight(x, z), z);
+      tree.scale.setScalar(scale);
+
+      const stems = [
+        { tx: 0.55, ty: 2.35, tz: 0.35, r: 0.11 },
+        { tx: -0.62, ty: 2.65, tz: -0.25, r: 0.12 },
+        { tx: 0.15, ty: 3.05, tz: -0.52, r: 0.10 }
+      ];
+      const padGeo = new THREE.IcosahedronGeometry(0.85, 2);
+      padGeo.scale(1.35, 0.38, 1.25);
+
+      for (let i = 0; i < stems.length; i++) {
+        const s = stems[i];
+        const curve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0, -0.04, 0),
+          new THREE.Vector3(s.tx * 0.45, s.ty * 0.48, s.tz * 0.45),
+          new THREE.Vector3(s.tx, s.ty, s.tz)
+        ]);
+        const br = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, s.r, 7, false), mats.mapleBark);
+        tree.add(br);
+
+        // Layered horizontal cloud-like crimson foliage pads
+        for (let k = 0; k < 3; k++) {
+          const pad = new THREE.Mesh(padGeo, (i + k) % 2 === 0 ? mats.mapleRed1 : mats.mapleRed2);
+          pad.position.set(
+            s.tx + (k - 1) * 0.42,
+            s.ty - 0.15 + k * 0.24,
+            s.tz + ((k % 2) - 0.5) * 0.42
+          );
+          pad.scale.setScalar(0.75 + (2 - k) * 0.18);
+          pad.rotation.y = k * 1.1;
+          tree.add(pad);
+        }
+      }
+
+      enableShadows(tree, true, true);
+      tagSemantic(tree, 'tree');
+      return tree;
+    }
+
+    function buildBambooClump(cx, cz, culmCount = 9) {
+      const grp = new THREE.Group();
+      grp.position.set(cx, getGroundHeight(cx, cz), cz);
+
+      const culmGeos = [];
+      const leafGeos = [];
+      const leafBase = new THREE.ConeGeometry(0.055, 0.34, 4);
+      leafBase.scale(1.0, 1.0, 0.25);
+      leafBase.translate(0, 0.17, 0);
+
+      for (let i = 0; i < culmCount; i++) {
+        const a = (i / culmCount) * Math.PI * 2 + rng() * 0.4;
+        const dist = 0.12 + rng() * 0.55;
+        const bx = Math.cos(a) * dist;
+        const bz = Math.sin(a) * dist;
+        const h = 3.2 + rng() * 1.4;
+        const leanX = Math.cos(a) * (0.18 + rng() * 0.22);
+        const leanZ = Math.sin(a) * (0.18 + rng() * 0.22);
+
+        const cGeo = new THREE.CylinderGeometry(0.028, 0.042, h, 7);
+        cGeo.translate(0, h * 0.5, 0);
+        cGeo.rotateZ(-leanX * 0.18);
+        cGeo.rotateX(leanZ * 0.18);
+        cGeo.translate(bx, 0, bz);
+        culmGeos.push(cGeo);
+
+        // Leaf sprays in upper half
+        for (let lv = 0; lv < 5; lv++) {
+          const ly = h * (0.52 + (lv / 5) * 0.45);
+          for (let sp = 0; sp < 3; sp++) {
+            const lg = leafBase.clone();
+            lg.rotateZ(0.85 + rng() * 0.4);
+            lg.rotateY((lv * 2.1) + sp * 2.09);
+            lg.translate(bx + leanX * (ly / h) * 0.6, ly, bz + leanZ * (ly / h) * 0.6);
+            leafGeos.push(lg);
+          }
+        }
+      }
+
+      const culmMesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(culmGeos, false), mats.bambooCulm);
+      const leafMesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(leafGeos, false), mats.bambooLeaf);
+      grp.add(culmMesh, leafMesh);
+      enableShadows(grp, true, true);
+      tagSemantic(grp, 'tree');
+      return grp;
+    }
+
+    function buildGardenVegetation() {
+      // Weeping willows gracefully leaning over the pond water
+      scene.add(buildWeepingWillow(-8.3, 8.8, -0.55, 1.02));
+      scene.add(buildWeepingWillow(8.3, -1.2, Math.PI + 0.25, 1.06));
+      scene.add(buildWeepingWillow(-8.4, -8.5, 0.45, 0.98));
+
+      // Vivid Oriental red maples framing the moon-gate vista & pavilion island
+      scene.add(buildOrientalMaple(7.8, 9.2, 1.02));
+      scene.add(buildOrientalMaple(-2.25, -4.35, 0.84));
+      scene.add(buildOrientalMaple(8.3, -9.6, 0.96));
+
+      // Lush green bamboo groves in forecourt (framing moon-gate walls) & courtyard corners
+      scene.add(buildBambooClump(-4.35, 13.5, 12));
+      scene.add(buildBambooClump(4.35, 13.5, 12));
+      scene.add(buildBambooClump(-7.6, 16.2, 10));
+      scene.add(buildBambooClump(7.6, 16.2, 10));
+      scene.add(buildBambooClump(-9.9, 11.2, 9));
+      scene.add(buildBambooClump(9.9, 11.2, 9));
+    }
+    buildGardenVegetation();
+
+    // -------------------------------------------------------------------------
+    // Dynamic Agents: 3 Articulated Strolling Visitors + 5 Gliding Koi Fish
+    // Local forward for ALL agents is strictly +Z so yaw = Math.atan2(vx, vz)!
+    // -------------------------------------------------------------------------
+    const visitors = [];
+
+    function createArticulatedVisitor(cfg) {
+      const root = new THREE.Group();
+
+      const skinMat = new THREE.MeshStandardMaterial({ color: 0xeac5a6, roughness: 0.65 });
+      const hairMat = new THREE.MeshStandardMaterial({ color: 0x1e1d22, roughness: 0.55 });
+      const topMat = new THREE.MeshStandardMaterial({ color: cfg.topColor, roughness: 0.72 });
+      const lowerMat = new THREE.MeshStandardMaterial({ color: cfg.lowerColor, roughness: 0.78 });
+      const sashMat = new THREE.MeshStandardMaterial({ color: cfg.sashColor, roughness: 0.55 });
+      const shoeMat = new THREE.MeshStandardMaterial({ color: 0x26282e, roughness: 0.75 });
+
+      const bodyBob = new THREE.Group();
+      root.add(bodyBob);
+
+      // Upper torso & flowing lower robe/trousers
+      const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.135, 0.48, 12), topMat);
+      torso.scale.set(1.12, 1, 0.76);
+      torso.position.y = 1.16;
+      const sash = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.150, 0.08, 12), sashMat);
+      sash.scale.set(1.12, 1, 0.78);
+      sash.position.y = 0.94;
+      // Crossed Hanfu collar lapel on +Z chest to visibly mark forward front
+      const lapelL = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.30, 0.02), sashMat);
+      lapelL.position.set(0.03, 1.24, 0.112);
+      lapelL.rotation.z = -0.35;
+      const hipSkirt = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.195, 0.28, 12), lowerMat);
+      hipSkirt.scale.set(1.08, 1, 0.84);
+      hipSkirt.position.y = 0.78;
+      bodyBob.add(torso, sash, lapelL, hipSkirt);
+
+      // Head Group (+Z face, -Z traditional hair bun)
+      const headGrp = new THREE.Group();
+      headGrp.position.set(0, 1.50, 0);
+      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.058, 0.10, 10), skinMat);
+      neck.position.y = -0.07;
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.108, 14, 12), skinMat);
+      head.scale.set(0.94, 1.06, 0.98);
+      const hairCap = new THREE.Mesh(new THREE.SphereGeometry(0.113, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), hairMat);
+      hairCap.position.set(0, 0.015, -0.008);
+      hairCap.rotation.x = -0.18;
+      const hairBun = new THREE.Mesh(new THREE.SphereGeometry(0.052, 10, 10), hairMat);
+      hairBun.position.set(0, 0.085, -0.075); // back/top of head (-Z)
+      const nose = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.035, 6), skinMat);
+      nose.rotation.x = Math.PI / 2;
+      nose.position.set(0, -0.005, 0.108); // front of face (+Z)
+      headGrp.add(neck, head, hairCap, hairBun, nose);
+      bodyBob.add(headGrp);
+
+      // Hierarchical Arms (Left = +X, Right = -X when facing +Z)
+      function makeArm(sideSign, hasFan = false) {
+        const shoulder = new THREE.Group();
+        shoulder.position.set(sideSign * 0.205, 1.35, 0);
+        const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.056, 0.28, 10), topMat);
+        upper.position.y = -0.13;
+        const elbow = new THREE.Group();
+        elbow.position.y = -0.26;
+        const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.038, 0.25, 10), topMat);
+        fore.position.y = -0.12;
+        const hand = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), skinMat);
+        hand.position.y = -0.25;
+        elbow.add(fore, hand);
+        if (hasFan) {
+          const fan = new THREE.Mesh(new THREE.CircleGeometry(0.15, 12, 0, Math.PI * 0.72), sashMat);
+          fan.material.side = THREE.DoubleSide;
+          fan.position.set(0, -0.27, 0.06);
+          fan.rotation.y = Math.PI / 2;
+          elbow.add(fan);
+        }
+        shoulder.add(upper, elbow);
+        return { shoulder, elbow };
+      }
+      const leftArm = makeArm(1, false);
+      const rightArm = makeArm(-1, cfg.hasFan);
+      bodyBob.add(leftArm.shoulder, rightArm.shoulder);
+
+      // Hierarchical Legs (Thigh + Knee + Calf + +Z-pointing Shoe)
+      function makeLeg(sideSign) {
+        const hip = new THREE.Group();
+        hip.position.set(sideSign * 0.095, 0.80, 0);
+        const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.054, 0.39, 10), lowerMat);
+        thigh.position.y = -0.195;
+        const knee = new THREE.Group();
+        knee.position.y = -0.39;
+        const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.042, 0.37, 10), lowerMat);
+        calf.position.y = -0.185;
+        const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.052, 0.19), shoeMat);
+        shoe.position.set(0, -0.384, 0.038); // toe extends toward +Z!
+        knee.add(calf, shoe);
+        hip.add(thigh, knee);
+        return { hip, knee };
+      }
+      const leftLeg = makeLeg(1);
+      const rightLeg = makeLeg(-1);
+      bodyBob.add(leftLeg.hip, rightLeg.hip);
+
+      enableShadows(root, true, true);
+      tagSemantic(root, 'person');
+      scene.add(root);
+
+      const curve = new THREE.CatmullRomCurve3(cfg.waypoints, true, 'centripetal', 0.25);
+      return {
+        root,
+        bodyBob,
+        headGrp,
+        leftArm,
+        rightArm,
+        leftLeg,
+        rightLeg,
+        curve,
+        totalLen: curve.getLength(),
+        dist: cfg.startFraction * curve.getLength(),
+        speed: cfg.speed,
+        phase: cfg.startFraction * 20
+      };
+    }
+
+    // Visitor 1: Scholar strolling from Zigzag Bridge Seg 2 -> Pavilion -> North Arch Bridge -> West Path -> South Promenade
+    visitors.push(createArticulatedVisitor({
+      topColor: 0x365475,
+      lowerColor: 0xdad5c8,
+      sashColor: 0x1f334a,
+      hasFan: true,
+      speed: 1.04,
+      startFraction: 0.0,
+      waypoints: [
+        new THREE.Vector3(-0.25, 0, 5.65),
+        new THREE.Vector3(-1.38, 0, 4.45),
+        new THREE.Vector3(-0.05, 0, 1.40),
+        new THREE.Vector3(0.45, 0, -2.3),
+        new THREE.Vector3(0.0, 0, -5.6),
+        new THREE.Vector3(0.0, 0, -10.5),
+        new THREE.Vector3(-5.2, 0, -10.85),
+        new THREE.Vector3(-9.65, 0, -8.5),
+        new THREE.Vector3(-9.65, 0, 2.5),
+        new THREE.Vector3(-9.4, 0, 11.15),
+        new THREE.Vector3(-3.8, 0, 11.25),
+        new THREE.Vector3(0.0, 0, 10.55),
+        new THREE.Vector3(1.48, 0, 7.50)
+      ]
+    }));
+
+    // Visitor 2: Strolling along East Pondside Promenade & East Covered Corridor (clearly visible across pond!)
+    visitors.push(createArticulatedVisitor({
+      topColor: 0xebe6dc,
+      lowerColor: 0xa63432,
+      sashColor: 0x6f2222,
+      hasFan: false,
+      speed: 1.08,
+      startFraction: 0.0,
+      waypoints: [
+        new THREE.Vector3(9.45, 0, 7.5),
+        new THREE.Vector3(9.45, 0, 0.5),
+        new THREE.Vector3(9.45, 0, -7.5),
+        new THREE.Vector3(11.65, 0, -9.8),
+        new THREE.Vector3(11.85, 0, 0.0),
+        new THREE.Vector3(11.65, 0, 9.8),
+        new THREE.Vector3(6.2, 0, 11.25)
+      ]
+    }));
+
+    // Visitor 3: Strolling along West Pondside Promenade & Pavilion North Terrace
+    visitors.push(createArticulatedVisitor({
+      topColor: 0xc99c62,
+      lowerColor: 0x3b444e,
+      sashColor: 0x7a4c28,
+      hasFan: false,
+      speed: 1.06,
+      startFraction: 0.0,
+      waypoints: [
+        new THREE.Vector3(-9.45, 0, 5.2),
+        new THREE.Vector3(-9.45, 0, -2.8),
+        new THREE.Vector3(-9.45, 0, -9.8),
+        new THREE.Vector3(-4.5, 0, -10.8),
+        new THREE.Vector3(-11.65, 0, -9.5),
+        new THREE.Vector3(-11.85, 0, 1.5),
+        new THREE.Vector3(-11.65, 0, 9.8),
+        new THREE.Vector3(-6.2, 0, 11.25)
+      ]
+    }));
+
+    // 5 Articulated Gliding Koi Fish in Pond
+    const koiAgents = [];
+    function createKoiFish(cfg) {
+      const root = new THREE.Group();
+      const bodyMat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 0.25, metalness: 0.08 });
+      const finMat = new THREE.MeshStandardMaterial({ color: cfg.finColor, roughness: 0.35, side: THREE.DoubleSide });
+
+      // Head/Torso (+Z snout!)
+      const headGeo = new THREE.SphereGeometry(0.075, 10, 8);
+      headGeo.scale(0.85, 0.72, 1.85);
+      const head = new THREE.Mesh(headGeo, bodyMat);
+      const dorsal = new THREE.Mesh(new THREE.ConeGeometry(0.025, 0.12, 4), finMat);
+      dorsal.scale.set(0.3, 1, 1.4);
+      dorsal.position.set(0, 0.055, -0.02);
+      dorsal.rotation.x = -0.4;
+      root.add(head, dorsal);
+
+      // Pectoral fins
+      for (const s of [-1, 1]) {
+        const pFin = new THREE.Mesh(new THREE.CircleGeometry(0.065, 6, 0, Math.PI * 0.65), finMat);
+        pFin.rotation.x = Math.PI / 2;
+        pFin.rotation.z = s * 0.6;
+        pFin.position.set(s * 0.05, -0.015, 0.02);
+        root.add(pFin);
+      }
+
+      // Articulated mid-tail & caudal fin
+      const midPivot = new THREE.Group();
+      midPivot.position.z = -0.10;
+      const midMesh = new THREE.Mesh(new THREE.ConeGeometry(0.052, 0.18, 8), bodyMat);
+      midMesh.rotation.x = -Math.PI / 2;
+      midMesh.scale.set(0.75, 1, 0.85);
+      midMesh.position.z = -0.08;
+      midPivot.add(midMesh);
+
+      const tailPivot = new THREE.Group();
+      tailPivot.position.z = -0.16;
+      const tailFin = new THREE.Mesh(new THREE.ConeGeometry(0.068, 0.14, 4), finMat);
+      tailFin.rotation.x = Math.PI / 2;
+      tailFin.scale.set(0.22, 1.0, 1.2);
+      tailFin.position.z = -0.06;
+      tailPivot.add(tailFin);
+      midPivot.add(tailPivot);
+      root.add(midPivot);
+
+      tagSemantic(root, 'animal');
+      scene.add(root);
+
+      const curve = new THREE.CatmullRomCurve3(cfg.pts, true);
+      return {
+        root,
+        midPivot,
+        tailPivot,
+        curve,
+        totalLen: curve.getLength(),
+        dist: cfg.offset * curve.getLength(),
+        speed: cfg.speed,
+        phase: cfg.offset * 15
+      };
+    }
+
+    const koiConfigs = [
+      {
+        color: 0xe85320, finColor: 0xfaf2ea, speed: 0.48, offset: 0.1,
+        pts: [new THREE.Vector3(-1.8, -0.285, 8.6), new THREE.Vector3(-0.9, -0.285, 7.2), new THREE.Vector3(-2.6, -0.285, 6.2), new THREE.Vector3(-3.4, -0.285, 7.6)]
+      },
+      {
+        color: 0xf0a624, finColor: 0xfff6dd, speed: 0.44, offset: 0.55,
+        pts: [new THREE.Vector3(-1.8, -0.285, 8.6), new THREE.Vector3(-0.9, -0.285, 7.2), new THREE.Vector3(-2.6, -0.285, 6.2), new THREE.Vector3(-3.4, -0.285, 7.6)]
+      },
+      {
+        color: 0xf4ede4, finColor: 0xd93b22, speed: 0.50, offset: 0.2,
+        pts: [new THREE.Vector3(2.9, -0.285, 6.4), new THREE.Vector3(3.9, -0.285, 4.8), new THREE.Vector3(2.0, -0.285, 4.4), new THREE.Vector3(1.6, -0.285, 5.8)]
+      },
+      {
+        color: 0xe24922, finColor: 0xfaf0e6, speed: 0.46, offset: 0.0,
+        pts: [new THREE.Vector3(1.9, -0.285, 3.2), new THREE.Vector3(3.2, -0.285, 1.8), new THREE.Vector3(1.8, -0.285, 1.2), new THREE.Vector3(0.8, -0.285, 2.5)]
+      },
+      {
+        color: 0xefb12b, finColor: 0xfff8eb, speed: 0.45, offset: 0.35,
+        pts: [new THREE.Vector3(-4.2, -0.285, -0.4), new THREE.Vector3(-5.8, -0.285, -2.0), new THREE.Vector3(-4.4, -0.285, -3.5), new THREE.Vector3(-3.4, -0.285, -1.8)]
+      }
+    ];
+    for (const kc of koiConfigs) koiAgents.push(createKoiFish(kc));
+
+    // -------------------------------------------------------------------------
+    // Ego Controller (First-Person Walker, eyeHeight = 1.65m, WASD + Autopilot)
+    // Autopilot path: Entry Forecourt -> Through Circular Moon-Gate ->
+    // Three-Segment Zigzag Bridge -> Central Pavilion -> North Arch Bridge -> Loop
+    // -------------------------------------------------------------------------
+    const EYE_HEIGHT = 1.65;
+    const WALK_SPEED = 1.64;
+
+    // Dense intermediate control points keep the spline strictly centered through
+    // the moon-gate and along each segment of the zigzag bridge!
+    const autopilotCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.0, 0, 15.75),   // t=0: Full moon-gate wall + lattice windows + courtyard vista
+      new THREE.Vector3(0.0, 0, 13.95),   // Approaching moon-gate
+      new THREE.Vector3(0.0, 0, 12.15),   // Passing cleanly through circular moon-gate!
+      new THREE.Vector3(0.0, 0, 11.25),   // South pond terrace
+      new THREE.Vector3(0.0, 0, 10.55),   // Stepping onto Zigzag Bridge Segment 1
+      new THREE.Vector3(0.77, 0, 9.02),   // Midpoint of Segment 1
+      new THREE.Vector3(1.44, 0, 7.50),   // Zigzag Corner 1
+      new THREE.Vector3(0.05, 0, 5.98),   // Midpoint of Segment 2
+      new THREE.Vector3(-1.34, 0, 4.45),  // Zigzag Corner 2
+      new THREE.Vector3(-0.67, 0, 2.92),  // Midpoint of Segment 3
+      new THREE.Vector3(0.0, 0, 1.40),    // Stepping onto Pavilion Island
+      new THREE.Vector3(0.45, 0, -0.60),  // Entering Pavilion South Opening
+      new THREE.Vector3(0.55, 0, -2.40),  // Passing smoothly inside Pavilion beside tea table
+      new THREE.Vector3(0.15, 0, -4.60),  // Exiting Pavilion North Opening
+      new THREE.Vector3(0.0, 0, -7.80),   // Crossing North Stone Arch Bridge
+      new THREE.Vector3(0.0, 0, -10.75),  // North Garden Walkway
+      new THREE.Vector3(5.5, 0, -10.80),  // Northeast Garden Walkway
+      new THREE.Vector3(9.65, 0, -7.50),  // East Pondside Promenade
+      new THREE.Vector3(9.65, 0, 2.50),
+      new THREE.Vector3(9.40, 0, 11.25),  // Southeast Promenade
+      new THREE.Vector3(2.80, 0, 11.35),
+      new THREE.Vector3(0.0, 0, 12.15),   // Back through Moon-Gate to loop seamlessly
+      new THREE.Vector3(0.0, 0, 14.10)
+    ], true, 'centripetal', 0.2);
+
+    const autopilotTotalLen = autopilotCurve.getLength();
+    let autopilotDist = 0.0;
+    let elapsedTime = 0.0;
+
+    const egoPos = new THREE.Vector3(0.0, EYE_HEIGHT, 15.75);
+    let egoYaw = 0.0;   // 0 = looking along -Z (toward moon-gate, bridge, pavilion)
+    let egoPitch = -0.02;
+
+    // Simple planar collision clamp for interactive WASD walking
+    function isWalkable(x, z) {
+      if (Math.abs(x) > 12.6 || z < -13.1 || z > 19.1) return false;
+      // Moon-gate partition wall at z = MOON_GATE_Z (open between x = -0.80 and +0.80)
+      if (Math.abs(z - MOON_GATE_Z) < 0.42 && Math.abs(x) > 0.78) return false;
+      // Pond water basin check: walkable only if on zigzag bridge, pavilion island, or north arch bridge
+      const inPondRect = Math.abs(x) < 8.45 && z > -9.95 && z < 10.35;
+      if (inPondRect) {
+        if (isOnZigzagBridge(x, z, BRIDGE_HALF_WIDTH - 0.15)) return true;
+        if (Math.abs(x - PAVILION_CENTER.x) <= 2.45 && Math.abs(z - PAVILION_CENTER.y) <= 2.45) {
+          // Keep clear of East/West bench railings & stone table
+          if (Math.abs(x) > 1.55) return false;
+          if (Math.hypot(x - (-0.68), z - (-2.4)) < 0.62) return false;
+          return true;
+        }
+        if (Math.abs(x) <= 0.82 && z >= -10.1 && z <= 1.5) return true;
+        return false;
+      }
+      return true;
+    }
+
+    function shortestAngleDiff(from, to) {
+      let d = (to - from) % (Math.PI * 2);
+      if (d > Math.PI) d -= Math.PI * 2;
+      if (d < -Math.PI) d += Math.PI * 2;
+      return d;
+    }
+
+    // Interactive browser input state
+    const keys = {};
+    let userManualControl = false;
+    window.addEventListener('keydown', (e) => {
+      keys[e.code] = true;
+      if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+        userManualControl = true;
+      }
+    });
+    window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+    let pointerDragging = false;
+    let lastPtrX = 0, lastPtrY = 0;
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      pointerDragging = true;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+    });
+    window.addEventListener('pointerup', () => { pointerDragging = false; });
+    window.addEventListener('pointermove', (e) => {
+      if (!pointerDragging) return;
+      const dx = e.clientX - lastPtrX;
+      const dy = e.clientY - lastPtrY;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      egoYaw -= dx * 0.0032;
+      egoPitch = THREE.MathUtils.clamp(egoPitch - dy * 0.0026, -1.05, 1.05);
+      userManualControl = true;
+    });
+
+    const tmpPt = new THREE.Vector3();
+    const tmpLook = new THREE.Vector3();
+    const tmpTan = new THREE.Vector3();
+
+    function updateDynamicAgents(dt) {
+      // 1. Articulated strolling visitors
+      for (const v of visitors) {
+        v.dist = (v.dist + v.speed * dt) % v.totalLen;
+        const u = v.dist / v.totalLen;
+        v.curve.getPointAt(u, tmpPt);
+        v.curve.getTangentAt(u, tmpTan);
+
+        const groundY = getGroundHeight(tmpPt.x, tmpPt.z);
+        v.root.position.set(tmpPt.x, groundY, tmpPt.z);
+        // Local +Z is forward -> yaw = Math.atan2(tx, tz)
+        v.root.rotation.y = Math.atan2(tmpTan.x, tmpTan.z);
+
+        v.phase += v.speed * dt * 4.3;
+        const swing = Math.sin(v.phase);
+        const oppSwing = -swing;
+
+        // Natural human stride: around +X, negative angle swings leg forward (+Z), positive bends knee back (-Z)
+        v.leftLeg.hip.rotation.x = -swing * 0.44;
+        v.rightLeg.hip.rotation.x = -oppSwing * 0.44;
+        v.leftLeg.knee.rotation.x = Math.max(0, -Math.cos(v.phase)) * 0.48;
+        v.rightLeg.knee.rotation.x = Math.max(0, Math.cos(v.phase)) * 0.48;
+
+        // Contralateral arm swing
+        v.leftArm.shoulder.rotation.x = -oppSwing * 0.36;
+        v.leftArm.elbow.rotation.x = -0.18 - Math.max(0, oppSwing) * 0.20;
+        v.rightArm.shoulder.rotation.x = -swing * 0.32;
+        v.rightArm.elbow.rotation.x = -0.24 - Math.max(0, swing) * 0.18;
+
+        v.bodyBob.position.y = Math.abs(Math.cos(v.phase)) * 0.022;
+        v.headGrp.rotation.y = Math.sin(v.phase * 0.35) * 0.12;
+      }
+
+      // 2. Gliding Koi Fish
+      for (const k of koiAgents) {
+        k.dist = (k.dist + k.speed * dt) % k.totalLen;
+        const u = k.dist / k.totalLen;
+        k.curve.getPointAt(u, tmpPt);
+        k.curve.getTangentAt(u, tmpTan);
+        k.root.position.copy(tmpPt);
+        k.root.rotation.y = Math.atan2(tmpTan.x, tmpTan.z);
+
+        k.phase += dt * 7.2;
+        k.midPivot.rotation.y = Math.sin(k.phase) * 0.26;
+        k.tailPivot.rotation.y = Math.sin(k.phase - 0.9) * 0.38;
+      }
+
+      // 3. Gentle willow breeze & pond shimmer
+      for (let i = 0; i < willowFrondGroups.length; i++) {
+        const wg = willowFrondGroups[i];
+        wg.rotation.z = Math.sin(elapsedTime * 1.15 + i * 1.7) * 0.032;
+        wg.rotation.x = Math.cos(elapsedTime * 0.92 + i * 1.3) * 0.024;
+      }
+      waterBumpTex.offset.x = (elapsedTime * 0.014) % 1;
+      waterBumpTex.offset.y = (elapsedTime * 0.010) % 1;
+    }
+
+    function updateWorld(dt, input = null) {
+      const safeDt = Math.min(Math.max(dt || 0, 0), 0.25);
+      elapsedTime += safeDt;
+
+      const useAutopilot = input ? Boolean(input.autopilot) : !userManualControl;
+
+      if (useAutopilot) {
+        autopilotDist = (autopilotDist + WALK_SPEED * safeDt) % autopilotTotalLen;
+        const u = autopilotDist / autopilotTotalLen;
+        const lookU = ((autopilotDist + 2.4) % autopilotTotalLen) / autopilotTotalLen;
+
+        autopilotCurve.getPointAt(u, tmpPt);
+        autopilotCurve.getPointAt(lookU, tmpLook);
+
+        const groundY = getGroundHeight(tmpPt.x, tmpPt.z);
+        const stepBob = safeDt > 0 ? Math.sin(autopilotDist * 3.2) * 0.014 : 0.0;
+        egoPos.set(tmpPt.x, groundY + EYE_HEIGHT + stepBob, tmpPt.z);
+
+        // Camera forward in Three.js is (-sin(yaw), 0, -cos(yaw)), so yaw = atan2(-dx, -dz)
+        const dx = tmpLook.x - tmpPt.x;
+        const dz = tmpLook.z - tmpPt.z;
+        const desiredYaw = Math.atan2(-dx, -dz);
+        if (safeDt === 0) {
+          egoYaw = desiredYaw;
+        } else {
+          const blend = 1.0 - Math.exp(-5.5 * safeDt);
+          egoYaw += shortestAngleDiff(egoYaw, desiredYaw) * blend;
+        }
+        egoPitch = -0.025;
+      } else {
+        let fwd = 0, strafe = 0, turn = 0, pitchDelta = 0;
+        if (input) {
+          fwd = input.forward || 0;
+          strafe = input.strafe || 0;
+          turn = input.turn || 0;
+          pitchDelta = input.pitchDelta || 0;
+        } else {
+          if (keys['KeyW'] || keys['ArrowUp']) fwd += 1;
+          if (keys['KeyS'] || keys['ArrowDown']) fwd -= 1;
+          if (keys['KeyD']) strafe += 1;
+          if (keys['KeyA']) strafe -= 1;
+          if (keys['ArrowLeft'] || keys['KeyQ']) turn += 1;
+          if (keys['ArrowRight'] || keys['KeyE']) turn -= 1;
+        }
+
+        egoYaw += turn * 1.65 * safeDt;
+        egoPitch = THREE.MathUtils.clamp(egoPitch + pitchDelta, -1.05, 1.05);
+
+        const fwdX = -Math.sin(egoYaw);
+        const fwdZ = -Math.cos(egoYaw);
+        const rightX = Math.cos(egoYaw);
+        const rightZ = -Math.sin(egoYaw);
+
+        let vx = fwdX * fwd + rightX * strafe;
+        let vz = fwdZ * fwd + rightZ * strafe;
+        const mag = Math.hypot(vx, vz);
+        if (mag > 1.0) { vx /= mag; vz /= mag; }
+
+        const nx = egoPos.x + vx * WALK_SPEED * safeDt;
+        const nz = egoPos.z + vz * WALK_SPEED * safeDt;
+        if (isWalkable(nx, nz)) {
+          egoPos.x = nx;
+          egoPos.z = nz;
+        } else if (isWalkable(nx, egoPos.z)) {
+          egoPos.x = nx;
+        } else if (isWalkable(egoPos.x, nz)) {
+          egoPos.z = nz;
+        }
+        egoPos.y = getGroundHeight(egoPos.x, egoPos.z) + EYE_HEIGHT;
+      }
+
+      camera.position.copy(egoPos);
+      camera.rotation.set(egoPitch, egoYaw, 0, 'YXZ');
+
+      updateDynamicAgents(safeDt);
+    }
+
+    // Initialize t = 0 frame deterministically
+    updateWorld(0, { autopilot: true });
+    renderer.render(scene, camera);
+
+    // Expose XM-World Thin Delivery Contract
+    window.__WORLD__ = {
+      scene,
+      camera,
+      renderer,
+      meta: {
+        title: 'Classical Oriental Courtyard Garden',
+        egoType: 'person',
+        prompt: 'Photorealistic classical Chinese courtyard garden, tranquil lotus pond, zigzag wooden bridge, traditional pavilion with curved upturned eaves, white walls with dark grey tiles, rocks and willow trees, visitors strolling peacefully.'
+      },
+      step(dt, input = null) {
+        updateWorld(dt, input);
+        renderer.render(scene, camera);
+      },
+      getState() {
+        return {
+          time: elapsedTime,
+          egoPosition: [egoPos.x, egoPos.y, egoPos.z],
+          egoYaw: egoYaw
+        };
+      }
+    };
+
+    // Standard interactive browser animation loop
+    const timer = new THREE.Timer();
+    timer.connect(document);
+
+    renderer.setAnimationLoop(() => {
+      timer.update();
+      const dt = Math.min(timer.getDelta(), 0.1);
+      updateWorld(dt, null);
+      renderer.render(scene, camera);
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>

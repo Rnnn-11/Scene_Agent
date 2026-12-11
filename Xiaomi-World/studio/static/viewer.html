@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>XM-World Universal 3D WASD Explorer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0f16; color: #e6edf3; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  #viewport { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  #viewport:active { cursor: grabbing; }
+  .hud-top {
+    position: fixed; top: 12px; left: 12px; right: 12px; z-index: 20;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; pointer-events: none;
+  }
+  .hud-panel {
+    pointer-events: auto;
+    background: rgba(13, 17, 23, 0.84); backdrop-filter: blur(10px);
+    border: 1px solid rgba(88, 166, 255, 0.25); border-radius: 10px;
+    padding: 8px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+  .title { font-weight: 700; color: #f0f6fc; font-size: 13px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stat { font-family: ui-monospace, monospace; font-size: 11px; color: #8b949e; }
+  .btn {
+    background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
+    padding: 4px 9px; font-size: 11px; cursor: pointer; transition: all 0.15s;
+  }
+  .btn:hover { border-color: #58a6ff; color: #fff; }
+  .btn.active { background: #1f6feb; border-color: #388bfd; color: #fff; font-weight: 600; }
+  .hud-bottom {
+    position: fixed; bottom: 12px; left: 12px; right: 12px; z-index: 20;
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; pointer-events: none;
+  }
+  .keys-hint {
+    pointer-events: auto;
+    background: rgba(13, 17, 23, 0.82); backdrop-filter: blur(8px);
+    border: 1px solid #30363d; border-radius: 8px; padding: 7px 12px;
+    font-size: 11px; color: #9fb0c3;
+  }
+  .keys-hint kbd {
+    background: #21262d; border: 1px solid #484f58; border-radius: 4px;
+    padding: 1px 5px; font-family: ui-monospace, monospace; color: #f0f6fc; font-size: 10px;
+  }
+  #loading {
+    position: fixed; inset: 0; z-index: 30; background: rgba(11, 15, 22, 0.92);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  }
+  .spinner {
+    width: 36px; height: 36px; border: 3px solid #30363d; border-top-color: #58a6ff;
+    border-radius: 50%; animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .speed-wrap { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #9fb0c3; }
+  input[type=range] { width: 80px; accent-color: #58a6ff; }
+  select.cam-sel { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 3px 6px; font-size: 11px; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/vendor/three.module.js",
+    "three/addons/": "/vendor/three/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="viewport"></canvas>
+
+<div class="hud-top">
+  <div class="hud-panel">
+    <span class="title" id="sceneTitle">3D Scene Explorer</span>
+    <span class="stat" id="sceneStats">Loading...</span>
+  </div>
+  <div class="hud-panel">
+    <button class="btn active" data-shade="shaded">Shaded</button>
+    <button class="btn" data-shade="clay">Clay</button>
+    <button class="btn" data-shade="normal">Normal</button>
+    <button class="btn" data-shade="wire">Wire</button>
+    <select class="cam-sel" id="camSelect" style="display:none"></select>
+    <button class="btn" id="btnLock">🔒 FPS 鼠标锁定</button>
+    <button class="btn" id="btnReset">↺ 重置视角</button>
+  </div>
+</div>
+
+<div class="hud-bottom">
+  <div class="keys-hint">
+    <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动 &nbsp;·&nbsp;
+    <kbd>Q</kbd>/<kbd>E</kbd> 升降 &nbsp;·&nbsp;
+    <kbd>Shift</kbd> 3×加速 &nbsp;·&nbsp;
+    左键拖拽旋转 / 右键平移 / 滚轮缩放 &nbsp;·&nbsp;
+    <kbd>R</kbd> 重置
+  </div>
+  <div class="hud-panel">
+    <div class="speed-wrap">
+      速度 <input type="range" id="speedSlider" min="0.2" max="5" step="0.1" value="1.0" />
+      <span id="speedVal">1.0×</span>
+    </div>
+    <span class="stat" id="camPos">XYZ: 0.0, 0.0, 0.0</span>
+  </div>
+</div>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div id="loadingText" style="color:#c9d1d9;font-size:13px;">正在加载 3D 场景...</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+
+const qs = new URLSearchParams(location.search);
+const glbUrl = qs.get('glb');
+const plyUrl = qs.get('ply');
+const title = qs.get('title') || 'XM-World 3D Explorer';
+document.getElementById('sceneTitle').textContent = title;
+
+const canvas = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0f1520);
+scene.fog = new THREE.FogExp2(0x0f1520, 0.00045);
+
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.05, 10000);
+camera.position.set(12, 8, 12);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.maxDistance = 5000;
+
+// Clean balanced studio/outdoor lighting fallback so both dark and bright GLBs read clearly
+const hemi = new THREE.HemisphereLight(0xdbeafe, 0x334155, 1.35);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff5e4, 2.2);
+sun.position.set(45, 85, 35);
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0x93c5fd, 0.85);
+rim.position.set(-40, 30, -45);
+scene.add(rim);
+
+const grid = new THREE.GridHelper(120, 60, 0x334155, 0x1e293b);
+grid.position.y = -0.02;
+scene.add(grid);
+
+let rootObj = null;
+let sceneRadius = 20;
+let defaultPos = new THREE.Vector3(12, 8, 12);
+let defaultTarget = new THREE.Vector3(0, 2, 0);
+const originalMats = new Map();
+const clayMat = new THREE.MeshStandardMaterial({ color: 0xb8c0cc, roughness: 0.78, metalness: 0.05 });
+const normalMat = new THREE.MeshNormalMaterial();
+const wireMat = new THREE.MeshBasicMaterial({ color: 0x58a6ff, wireframe: true });
+let mixer = null;
+
+function applyShading(mode) {
+  if (!rootObj) return;
+  rootObj.traverse((o) => {
+    if (!o.isMesh) return;
+    if (!originalMats.has(o)) originalMats.set(o, o.material);
+    if (mode === 'shaded') o.material = originalMats.get(o);
+    else if (mode === 'clay') o.material = clayMat;
+    else if (mode === 'normal') o.material = normalMat;
+    else if (mode === 'wire') o.material = wireMat;
+  });
+  document.querySelectorAll('[data-shade]').forEach(b => b.classList.toggle('active', b.dataset.shade === mode));
+}
+
+document.querySelectorAll('[data-shade]').forEach(btn => {
+  btn.addEventListener('click', () => applyShading(btn.dataset.shade));
+});
+
+function fitCameraToObject(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  if (box.isEmpty()) return;
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  sceneRadius = Math.max(2, size.length() * 0.5);
+  camera.near = Math.max(0.02, sceneRadius / 2500);
+  camera.far = Math.max(4000, sceneRadius * 40);
+  camera.updateProjectionMatrix();
+  const dist = Math.max(4, sceneRadius * 1.15);
+  defaultTarget.copy(center);
+  defaultPos.set(center.x + dist * 0.65, center.y + dist * 0.35, center.z + dist * 0.65);
+  camera.position.copy(defaultPos);
+  controls.target.copy(defaultTarget);
+  controls.update();
+  grid.position.y = box.min.y - 0.02;
+  grid.scale.setScalar(Math.max(1, sceneRadius / 40));
+}
+
+function resetCamera() {
+  camera.position.copy(defaultPos);
+  controls.target.copy(defaultTarget);
+  controls.update();
+}
+document.getElementById('btnReset').addEventListener('click', resetCamera);
+
+// Load GLB or PLY
+const loadingEl = document.getElementById('loading');
+const loadingText = document.getElementById('loadingText');
+const statsEl = document.getElementById('sceneStats');
+
+if (glbUrl) {
+  const loader = new GLTFLoader();
+  loader.load(
+    glbUrl,
+    (gltf) => {
+      rootObj = gltf.scene;
+      scene.add(rootObj);
+      let meshes = 0, tris = 0;
+      rootObj.traverse((o) => {
+        if (o.isMesh && o.geometry) {
+          meshes++;
+          const idx = o.geometry.index;
+          tris += idx ? idx.count / 3 : (o.geometry.attributes.position ? o.geometry.attributes.position.count / 3 : 0);
+        }
+      });
+      statsEl.textContent = `Meshes: ${meshes.toLocaleString()} | Tris: ${Math.round(tris).toLocaleString()}`;
+      fitCameraToObject(rootObj);
+
+      if (gltf.animations && gltf.animations.length) {
+        mixer = new THREE.AnimationMixer(rootObj);
+        gltf.animations.forEach((clip) => mixer.clipAction(clip).play());
+      }
+      if (gltf.cameras && gltf.cameras.length) {
+        const sel = document.getElementById('camSelect');
+        sel.style.display = 'inline-block';
+        sel.innerHTML = '<option value="-1">自由相机 (WASD)</option>' +
+          gltf.cameras.map((c, i) => `<option value="${i}">相机: ${c.name || ('Cam ' + i)}</option>`).join('');
+        sel.addEventListener('change', () => {
+          const i = parseInt(sel.value, 10);
+          if (i >= 0 && gltf.cameras[i]) {
+            const c = gltf.cameras[i];
+            c.updateMatrixWorld(true);
+            const pos = new THREE.Vector3();
+            const quat = new THREE.Quaternion();
+            c.getWorldPosition(pos);
+            c.getWorldQuaternion(quat);
+            camera.position.copy(pos);
+            const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+            controls.target.copy(pos).add(fwd.multiplyScalar(Math.max(5, sceneRadius * 0.25)));
+            controls.update();
+          }
+        });
+      }
+      loadingEl.style.display = 'none';
+    },
+    (evt) => {
+      if (evt.total) {
+        const pct = Math.round((evt.loaded / evt.total) * 100);
+        loadingText.textContent = `加载 GLB 模型中... ${pct}% (${(evt.loaded / 1048576).toFixed(1)} MB)`;
+      }
+    },
+    (err) => {
+      loadingText.textContent = `GLB 加载失败: ${err.message || err}`;
+    }
+  );
+} else if (plyUrl) {
+  const loader = new PLYLoader();
+  loader.load(
+    plyUrl,
+    (geom) => {
+      geom.computeBoundingBox();
+      const mat = new THREE.PointsMaterial({ size: 0.08, vertexColors: Boolean(geom.attributes.color) });
+      const pts = new THREE.Points(geom, mat);
+      // Blender Z-up -> Three.js Y-up
+      pts.rotation.x = -Math.PI / 2;
+      rootObj = pts;
+      scene.add(pts);
+      const count = geom.attributes.position ? geom.attributes.position.count : 0;
+      statsEl.textContent = `Point Cloud: ${count.toLocaleString()} pts`;
+      fitCameraToObject(pts);
+      loadingEl.style.display = 'none';
+    },
+    undefined,
+    (err) => { loadingText.textContent = `PLY 加载失败: ${err.message || err}`; }
+  );
+} else {
+  loadingText.textContent = '未指定 glb 或 ply 参数';
+}
+
+// WASD + QE + Shift + optional PointerLock FPS look
+const keys = new Set();
+let speedMult = 1.0;
+const speedSlider = document.getElementById('speedSlider');
+const speedVal = document.getElementById('speedVal');
+speedSlider.addEventListener('input', () => {
+  speedMult = parseFloat(speedSlider.value);
+  speedVal.textContent = `${speedMult.toFixed(1)}×`;
+});
+
+let isLocked = false;
+const btnLock = document.getElementById('btnLock');
+btnLock.addEventListener('click', () => {
+  if (!document.pointerLockElement) canvas.requestPointerLock();
+  else document.exitPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+  isLocked = document.pointerLockElement === canvas;
+  btnLock.classList.toggle('active', isLocked);
+  btnLock.textContent = isLocked ? '🔓 ESC 退出锁定' : '🔒 FPS 鼠标锁定';
+  controls.enabled = !isLocked;
+});
+document.addEventListener('mousemove', (e) => {
+  if (!isLocked) return;
+  const sens = 0.0022;
+  const offset = camera.position.clone().sub(controls.target);
+  const fwd = controls.target.clone().sub(camera.position);
+  const dist = Math.max(1, fwd.length());
+  const sph = new THREE.Spherical().setFromVector3(fwd);
+  sph.theta -= e.movementX * sens;
+  sph.phi = Math.max(0.05, Math.min(Math.PI - 0.05, sph.phi + e.movementY * sens));
+  fwd.setFromSpherical(sph).setLength(dist);
+  controls.target.copy(camera.position).add(fwd);
+  camera.lookAt(controls.target);
+});
+
+window.addEventListener('keydown', (e) => {
+  const k = e.code;
+  if (['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','Space','ShiftLeft','ShiftRight','KeyC'].includes(k)) {
+    keys.add(k);
+  }
+  if (k === 'KeyR') resetCamera();
+  if (k === 'Digit1') applyShading('shaded');
+  if (k === 'Digit2') applyShading('clay');
+  if (k === 'Digit3') applyShading('normal');
+  if (k === 'Digit4') applyShading('wire');
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+const camPosEl = document.getElementById('camPos');
+const _fwd = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _move = new THREE.Vector3();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta());
+  if (mixer) mixer.update(dt);
+
+  const baseSpeed = Math.max(2.5, sceneRadius * 0.28) * speedMult;
+  const boost = (keys.has('ShiftLeft') || keys.has('ShiftRight')) ? 3.0 : 1.0;
+  const step = baseSpeed * boost * dt;
+
+  _move.set(0, 0, 0);
+  camera.getWorldDirection(_fwd);
+  _right.crossVectors(_fwd, camera.up).normalize();
+
+  if (keys.has('KeyW')) _move.addScaledVector(_fwd, step);
+  if (keys.has('KeyS')) _move.addScaledVector(_fwd, -step);
+  if (keys.has('KeyD')) _move.addScaledVector(_right, step);
+  if (keys.has('KeyA')) _move.addScaledVector(_right, -step);
+  if (keys.has('KeyE') || keys.has('Space')) _move.y += step;
+  if (keys.has('KeyQ') || keys.has('KeyC')) _move.y -= step;
+
+  if (_move.lengthSq() > 0) {
+    camera.position.add(_move);
+    controls.target.add(_move);
+  }
+  if (!isLocked) controls.update();
+  renderer.render(scene, camera);
+  camPosEl.textContent = `XYZ: ${camera.position.x.toFixed(1)}, ${camera.position.y.toFixed(1)}, ${camera.position.z.toFixed(1)}`;
+}
+animate();
+</script>
+</body>
+</html>

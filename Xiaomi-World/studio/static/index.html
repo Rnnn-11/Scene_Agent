@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>XM-World Studio — 实验统筹画廊 & 实时 3D 推理测试台</title>
+<style>
+  :root {
+    --bg: #0b0f17; --surface: #131924; --surface2: #1a2232; --border: #2a3447;
+    --text: #e6edf3; --muted: #8b9bb4; --accent: #3b82f6; --accent2: #22d3ee;
+    --green: #10b981; --amber: #f59e0b; --red: #ef4444; --purple: #a855f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  a { color: var(--accent2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Header */
+  header {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(11, 15, 23, 0.92); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border); padding: 10px 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-logo {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, #2563eb, #06b6d4);
+    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 14px;
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand .sub { font-size: 11px; color: var(--muted); }
+  .nav-tabs { display: flex; gap: 6px; background: var(--surface); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .nav-tab {
+    border: none; background: transparent; color: var(--muted); padding: 7px 16px;
+    border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s;
+  }
+  .nav-tab:hover { color: #fff; }
+  .nav-tab.active { background: var(--accent); color: #fff; box-shadow: 0 2px 10px rgba(59,130,246,0.35); }
+  .host-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill-status {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--muted); font-family: ui-monospace, monospace;
+  }
+  .pill-status.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.1); }
+
+  main { max-width: 1680px; margin: 0 auto; padding: 18px 24px 48px; }
+  .view-section { display: none; }
+  .view-section.active { display: block; }
+
+  /* KPI Bar */
+  .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi .v { font-size: 22px; font-weight: 700; margin-top: 2px; font-family: ui-monospace, monospace; }
+
+  /* Toolbar */
+  .toolbar {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center;
+  }
+  .fgroup { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .flabel { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .chip {
+    background: var(--surface2); color: #cbd5e1; border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; transition: all 0.15s;
+  }
+  .chip:hover { border-color: var(--accent); color: #fff; }
+  .chip.active { background: var(--accent); border-color: #60a5fa; color: #fff; font-weight: 600; }
+  input.inp, select.inp, textarea.inp {
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px; font: inherit; font-size: 12.5px; outline: none;
+  }
+  input.inp:focus, select.inp:focus, textarea.inp:focus { border-color: var(--accent); }
+  .btn {
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.15s;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { border-color: var(--accent); color: #fff; }
+  .btn-primary { background: var(--accent); border-color: #60a5fa; color: #fff; }
+  .btn-primary:hover { background: #2563eb; }
+  .btn-green { background: #059669; border-color: #10b981; color: #fff; }
+  .btn-green:hover { background: #047857; }
+  .btn-danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* Cards Grid */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(390px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; display: flex; flex-direction: column; transition: border-color 0.15s, transform 0.15s;
+  }
+  .card:hover { border-color: #475569; transform: translateY(-1px); }
+  .card-media { position: relative; aspect-ratio: 16/9; background: #060910; overflow: hidden; }
+  .card-media.split { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; background: #1e293b; }
+  .card-media .split-pane { position: relative; width: 100%; height: 100%; overflow: hidden; background: #060910; }
+  .card-media .pane-tag {
+    position: absolute; bottom: 6px; left: 6px; padding: 2px 6px; border-radius: 4px;
+    font-size: 10px; font-weight: 700; background: rgba(11,15,23,0.82); color: #f8fafc;
+    border: 1px solid rgba(255,255,255,0.18); pointer-events: none;
+  }
+  .card-media video, .card-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .explore-split { display: grid; grid-template-columns: 1fr 380px; gap: 12px; align-items: start; }
+  .explore-split.full { grid-template-columns: 1fr; }
+  .ref-sidebar {
+    background: #0c111b; border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; max-height: 600px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+  }
+  .ref-sidebar img, .ref-sidebar video { width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; background: #000; }
+  .card-media .media-placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: var(--muted); font-size: 12px; }
+  .tier-badge {
+    position: absolute; top: 8px; left: 8px; padding: 2px 8px; border-radius: 6px;
+    font-size: 11px; font-weight: 700; backdrop-filter: blur(6px);
+  }
+  .tier-threejs { background: rgba(37,99,235,0.85); color: #fff; }
+  .tier-blender_mid { background: rgba(217,119,6,0.88); color: #fff; }
+  .tier-scene_anything { background: rgba(147,51,234,0.88); color: #fff; }
+  .status-dot {
+    position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 6px;
+    font-size: 10.5px; font-weight: 700; font-family: ui-monospace, monospace;
+  }
+  .status-ok { background: rgba(16,185,129,0.85); color: #022c22; }
+  .status-fail { background: rgba(239,68,68,0.88); color: #fff; }
+
+  .card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .card-hdr { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .card-title { font-weight: 700; font-size: 14px; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-sub { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, monospace; }
+  .card-prompt { font-size: 12px; color: #94a3b8; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .meta-grid { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 11.5px; color: #cbd5e1; font-family: ui-monospace, monospace; }
+  .card-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 6px; border-top: 1px solid rgba(42,52,71,0.6); flex-wrap: wrap; }
+
+  /* Modal / Detail Drawer */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 60; background: rgba(4, 7, 13, 0.82); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: min(1480px, 97vw); height: min(92vh, 960px);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 80px rgba(0,0,0,0.7);
+  }
+  .modal-hdr {
+    padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--surface2);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .modal-tabs { display: flex; gap: 6px; padding: 8px 18px; border-bottom: 1px solid var(--border); background: #101520; flex-wrap: wrap; }
+  .mtab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  .mtab.active { background: var(--surface2); border-color: var(--accent); color: #fff; }
+  .modal-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
+  .iframe-stage { width: 100%; height: 600px; border: 1px solid var(--border); border-radius: 10px; background: #05080f; }
+  .cond-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; }
+  .cond-tile { background: #0c111b; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .cond-tile .ct-hdr { padding: 6px 10px; font-size: 12px; font-weight: 600; color: #cbd5e1; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
+  .cond-tile video, .cond-tile img { width: 100%; display: block; background: #000; }
+  .prompt-box { background: #0c111b; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+  .code-viewer { display: grid; grid-template-columns: 240px 1fr; gap: 12px; height: 560px; }
+  .file-list { background: #0c111b; border: 1px solid var(--border); border-radius: 8px; overflow-y: auto; padding: 6px; }
+  .file-item { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-family: ui-monospace, monospace; font-size: 12px; color: #cbd5e1; }
+  .file-item:hover, .file-item.active { background: var(--surface2); color: var(--accent2); }
+  pre.code-pre {
+    margin: 0; background: #090d14; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #dbeafe;
+  }
+
+  /* Studio Tab (2-Column Split) */
+  .studio-grid { display: grid; grid-template-columns: 470px 1fr; gap: 18px; align-items: start; }
+  @media (max-width: 1120px) { .studio-grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .panel h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 5px; }
+  .field .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .mode-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .mode-card {
+    background: var(--surface2); border: 1.5px solid var(--border); border-radius: 9px;
+    padding: 9px 10px; cursor: pointer; transition: all 0.15s; text-align: left;
+  }
+  .mode-card:hover { border-color: #60a5fa; }
+  .mode-card.active { border-color: var(--accent2); background: rgba(59,130,246,0.14); }
+  .mode-card .mc-t { font-weight: 700; font-size: 12.5px; color: #f8fafc; }
+  .mode-card .mc-d { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .dropzone {
+    border: 1.5px dashed #3b4b66; border-radius: 8px; padding: 10px; text-align: center;
+    background: #0d131f; cursor: pointer; font-size: 12px; color: var(--muted);
+  }
+  .dropzone:hover { border-color: var(--accent2); color: #e2e8f0; }
+
+  /* Live Monitor */
+  .job-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 12px; }
+  .job-pill {
+    flex: 0 0 auto; background: var(--surface2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 11px; cursor: pointer; min-width: 190px;
+  }
+  .job-pill.active { border-color: var(--accent2); background: rgba(34,211,238,0.1); }
+  .pulse { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); animation: pulse 1.2s infinite; margin-right: 5px; }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+  .stage-bar { display: flex; gap: 6px; margin: 10px 0 14px; }
+  .stage-seg { flex: 1; height: 6px; border-radius: 4px; background: var(--surface2); overflow: hidden; }
+  .stage-seg.done { background: var(--green); }
+  .stage-seg.cur { background: linear-gradient(90deg, var(--accent), var(--accent2)); }
+  .live-log {
+    height: 230px; overflow-y: auto; background: #070a10; border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px; font: 11.5px/1.45 ui-monospace, monospace; color: #cbd5e1; white-space: pre-wrap;
+  }
+  .live-iframe { width: 100%; height: 420px; border: 1px solid var(--border); border-radius: 10px; background: #05080f; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="brand-logo">XM</div>
+    <div>
+      <h1>XM-World Studio</h1>
+      <div class="sub">实验结果统筹可视化 · 多模型 3D 场景实时推理测试平台</div>
+    </div>
+  </div>
+  <div class="nav-tabs">
+    <button class="nav-tab active" data-tab="gallery">📊 实验结果统筹画廊</button>
+    <button class="nav-tab" data-tab="studio">🚀 模型调用推理测试台</button>
+  </div>
+  <div class="host-pills" id="hostPills">
+    <span class="pill-status">检测环境中...</span>
+  </div>
+</header>
+
+<main>
+  <!-- ==================== TAB 1: EXPERIMENT GALLERY ==================== -->
+  <section id="tab-gallery" class="view-section active">
+    <div class="kpi-row" id="kpiRow"></div>
+
+    <div class="toolbar">
+      <div class="fgroup">
+        <span class="flabel">精度/引擎:</span>
+        <button class="chip active" data-tier="all">全部</button>
+        <button class="chip" data-tier="scene_anything">🎬 SceneVerse-SA 高模</button>
+        <button class="chip" data-tier="blender_mid">🧊 Blender 中模</button>
+        <button class="chip" data-tier="threejs">⚡ Three.js 轻量</button>
+      </div>
+      <div class="fgroup">
+        <span class="flabel">模型:</span>
+        <select class="inp" id="fModel"><option value="all">全部模型</option></select>
+      </div>
+      <div class="fgroup">
+        <span class="flabel">场景:</span>
+        <select class="inp" id="fCase"><option value="all">全部场景</option></select>
+      </div>
+      <div class="fgroup">
+        <span class="flabel">状态:</span>
+        <select class="inp" id="fValid">
+          <option value="all">全部</option>
+          <option value="1">仅通过 (VALID)</option>
+          <option value="0">仅失败</option>
+        </select>
+      </div>
+      <input class="inp" id="fSearch" placeholder="搜索 Prompt / 模型 / 场景..." style="min-width:210px;" />
+      <button class="btn" id="btnRefreshGallery" style="margin-left:auto;">🔄 重新扫描结果</button>
+      <span class="card-sub" id="galleryCount">0 / 0</span>
+    </div>
+
+    <div class="grid" id="galleryGrid"></div>
+  </section>
+
+  <!-- ==================== TAB 2: LIVE INFERENCE STUDIO ==================== -->
+  <section id="tab-studio" class="view-section">
+    <div class="studio-grid">
+      <!-- Left: Composer -->
+      <div class="panel">
+        <h2>
+          <span>⚙️ 配置推理任务</span>
+          <select class="inp" id="presetSelect" style="max-width:240px;font-weight:400;">
+            <option value="">✨ 快捷载入预设场景...</option>
+          </select>
+        </h2>
+
+        <div class="field">
+          <label>1. 选择生成模式与几何精度</label>
+          <div class="mode-cards">
+            <button type="button" class="mode-card active" data-mode="threejs">
+              <div class="mc-t">⚡ Three.js 轻量</div>
+              <div class="mc-d">纯程序化 WebGL + 原生 WASD + 5 通道 DiT 条件流</div>
+            </button>
+            <button type="button" class="mode-card" data-mode="blender_mid">
+              <div class="mc-t">🧊 Blender 中模</div>
+              <div class="mc-d">XM-World Blender 中模 + GLB 漫游 + 多 Condition</div>
+            </button>
+            <button type="button" class="mode-card" data-mode="scene_anything">
+              <div class="mc-t">🎬 SceneAnything 高模</div>
+              <div class="mc-d">Blender 5.2 多 Agent 百万面高模 + BVH + 多轮重检</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="row2">
+          <div class="field">
+            <label>2. 选择模型 (configs/models.yaml)</label>
+            <select class="inp" id="inModel" style="width:100%;"></select>
+          </div>
+          <div class="field">
+            <label>或手动覆盖 Model Slug</label>
+            <input class="inp" id="inCustomModel" placeholder="留空则用左侧下拉" style="width:100%;" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>3. 场景描述 Prompt</label>
+          <textarea class="inp" id="inPrompt" rows="4" style="width:100%;resize:vertical;" placeholder="描述你想构建的 3D 世界结构、动态智能体、视角与氛围..."></textarea>
+        </div>
+
+        <div class="row2">
+          <div class="field">
+            <label>参考图（可选：触发 I2C / 视觉重建）</label>
+            <div class="dropzone" id="imgDrop">
+              点击上传图片 (.png/.jpg)
+              <input type="file" id="imgFile" accept="image/*" style="display:none;" />
+            </div>
+            <div id="imgPreviewWrap" style="display:none;margin-top:6px;">
+              <img id="imgPreview" style="width:100%;max-height:110px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" />
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:3px;">
+                <span class="card-sub" id="imgPathLabel"></span>
+                <button type="button" class="btn" id="btnClearImg" style="padding:2px 6px;font-size:11px;">清除</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>参考视频（SceneAnything 视频重建）</label>
+            <div class="dropzone" id="vidDrop">
+              点击上传视频 (.mp4/.mov)
+              <input type="file" id="vidFile" accept="video/*" style="display:none;" />
+            </div>
+            <div id="vidPreviewWrap" style="display:none;margin-top:6px;">
+              <div class="card-sub" id="vidPathLabel" style="word-break:break-all;"></div>
+              <div class="row2" style="margin-top:6px;">
+                <input class="inp" id="inVidStart" type="number" step="0.5" placeholder="起始秒 (如 0)" />
+                <input class="inp" id="inVidEnd" type="number" step="0.5" placeholder="结束秒 (如 8)" />
+              </div>
+              <button type="button" class="btn" id="btnClearVid" style="margin-top:4px;padding:2px 6px;font-size:11px;">清除视频</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode-specific options: XM-World (threejs / blender_mid) -->
+        <div id="optsXm">
+          <div class="row2">
+            <div class="field">
+              <label>Agent 模式</label>
+              <select class="inp" id="inHarnessMode" style="width:100%;">
+                <option value="stirrup_fast">stirrup_fast (校验+自修复, 推荐)</option>
+                <option value="oneshot">oneshot (单轮极速基线)</option>
+                <option value="stirrup_thorough">stirrup_thorough (深度多轮修复)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>多 Condition 录制配置</label>
+              <select class="inp" id="inProfile" style="width:100%;">
+                <option value="720p_24fps">720p @ 24fps (标准)</option>
+                <option value="480p_16fps">480p @ 16fps (快速)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row2">
+            <div class="field">
+              <label>主控载体 Ego</label>
+              <select class="inp" id="inEgo" style="width:100%;">
+                <option value="person">person (行人漫游)</option>
+                <option value="car">car (车辆驾驶)</option>
+                <option value="boat">boat (船只)</option>
+                <option value="aircraft">aircraft (飞行器)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认相机视角</label>
+              <select class="inp" id="inCamera" style="width:100%;">
+                <option value="first_person">first_person</option>
+                <option value="third_person">third_person</option>
+                <option value="ego_hood">ego_hood</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="inSkipCapture" />
+              仅生成与验证（跳过 5 通道 MP4 录制，最快进入 WASD 探索）
+            </label>
+          </div>
+        </div>
+
+        <!-- Mode-specific options: SceneVerse-SA High-Poly -->
+        <div id="optsSa" style="display:none;">
+          <div class="row2">
+            <div class="field">
+              <label>几何先验后端 (Phase 2)</label>
+              <select class="inp" id="inGeomBackend" style="width:100%;">
+                <option value="none">none (无权重 / 关键帧启发式)</option>
+                <option value="vipe_da3">vipe_da3 (Lyra 2.0: ViPE + DA3)</option>
+                <option value="da3">da3 (纯 Depth Anything 3)</option>
+                <option value="vipe_dir">vipe_dir (读取已有 ViPE 输出)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>视觉重检精修轮数</label>
+              <select class="inp" id="inRefineRounds" style="width:100%;">
+                <option value="3">3 轮 (r01轮廓 → r02资产 → r03光影)</option>
+                <option value="2">2 轮</option>
+                <option value="1">1 轮 (快速验证)</option>
+                <option value="0">0 轮 (仅 r00)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>DA3 权重路径 / HF ID（选用 vipe_da3 或 da3 时填写）</label>
+            <input class="inp" id="inDa3Weights" style="width:100%;" placeholder="例如 /mnt/.../Agent_tryout/weights/DA3NESTED-GIANT-LARGE-1.1" />
+          </div>
+          <div class="row2">
+            <div class="field">
+              <label>评估渲染档位 / 成片档位</label>
+              <div style="display:flex;gap:6px;">
+                <select class="inp" id="inEvalPreset" style="flex:1;">
+                  <option value="draft">Eval: draft</option>
+                  <option value="judge">Eval: judge</option>
+                </select>
+                <select class="inp" id="inFinalPreset" style="flex:1;">
+                  <option value="judge">Final: judge</option>
+                  <option value="draft">Final: draft</option>
+                  <option value="final">Final: final</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label>并行 Author 数 / 重打光演示</label>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <select class="inp" id="inWorkers" style="width:85px;">
+                  <option value="2">2 路</option>
+                  <option value="3">3 路</option>
+                  <option value="1">1 路</option>
+                </select>
+                <label style="margin:0;display:flex;align-items:center;gap:5px;font-weight:400;">
+                  <input type="checkbox" id="inRelight" checked /> 生成重打光 Demo
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button class="btn btn-primary" id="btnLaunchJob" style="width:100%;justify-content:center;padding:10px;font-size:14px;margin-top:4px;">
+          🚀 确认输入并开始调用模型生成
+        </button>
+        <div id="launchMsg" class="hint" style="margin-top:8px;"></div>
+      </div>
+
+      <!-- Right: Live Progress & In-Progress 3D Explorer -->
+      <div class="panel">
+        <h2>
+          <span>📡 实时制作进展 & 在线 3D 探索</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn" id="btnRefreshJobs">🔄 刷新队列</button>
+            <button class="btn btn-danger" id="btnCancelJob" style="display:none;">⏹ 终止当前任务</button>
+          </div>
+        </h2>
+
+        <div class="job-strip" id="jobStrip">
+          <div class="card-sub">暂无推理任务，在左侧配置并点击「开始调用模型生成」。</div>
+        </div>
+
+        <div id="liveJobArea" style="display:none;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <div>
+              <strong id="liveTitle" style="font-size:15px;"></strong>
+              <span class="card-sub" id="liveMeta" style="margin-left:8px;"></span>
+            </div>
+            <span class="pill-status" id="liveStageBadge"></span>
+          </div>
+
+          <div class="stage-bar" id="liveStageBar"></div>
+
+          <!-- Live 3D Exploration Box (unlocks as soon as index.html or preview_scene.glb lands!) -->
+          <div style="margin-bottom:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+              <strong style="font-size:13px;">🎮 实时 3D 场景预览（制作中即可 WASD 进入探索）</strong>
+              <div style="display:flex;gap:6px;">
+                <button class="btn" id="btnReloadLive3d" style="display:none;">🔄 载入最新版本</button>
+                <a class="btn btn-green" id="btnOpenLive3dFull" target="_blank" style="display:none;">↗ 新窗口全屏 WASD</a>
+              </div>
+            </div>
+            <div id="live3dPlaceholder" style="padding:26px;text-align:center;background:#0a0e16;border:1px dashed var(--border);border-radius:10px;color:var(--muted);">
+              等待模型写出首个可执行 3D 场景（Three.js 写出 <code>index.html</code> 或 Blender 导出首轮 <code>preview_scene.glb</code> 后将自动在此解锁 WASD 实时漫游）...
+            </div>
+            <iframe id="live3dFrame" class="live-iframe" style="display:none;" allow="pointer-lock"></iframe>
+          </div>
+
+          <!-- Live authored files + milestone images/videos -->
+          <div id="liveFilesRow" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+          <div id="liveMediaRow" class="cond-grid" style="margin-bottom:12px;"></div>
+
+          <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">实时后端日志 (runner.log)</div>
+          <div class="live-log" id="liveLog"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ==================== EXPERIMENT DETAIL INSPECTOR MODAL ==================== -->
+<div class="modal-backdrop" id="detailModal">
+  <div class="modal">
+    <div class="modal-hdr">
+      <div>
+        <strong id="mTitle" style="font-size:15px;"></strong>
+        <span class="card-sub" id="mSub" style="margin-left:10px;"></span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <a class="btn btn-green" id="mOpenFull3d" target="_blank" style="display:none;">↗ 新窗口全屏 WASD</a>
+        <button class="btn" id="mClose">✕ 关闭</button>
+      </div>
+    </div>
+    <div class="modal-tabs" id="mTabs">
+      <button class="mtab active" data-mtab="explore">🎮 WASD 3D 探索</button>
+      <button class="mtab" data-mtab="conditions">🎬 多 Condition / 成片视频</button>
+      <button class="mtab" data-mtab="gallery">🖼️ 参考图 / 渲染与对齐诊断</button>
+      <button class="mtab" data-mtab="metrics">📊 Prompt 与详细生成指标</button>
+      <button class="mtab" data-mtab="code">💻 源码检查器</button>
+    </div>
+    <div class="modal-body" id="mBody"></div>
+  </div>
+</div>
+
+<script>
+const STATE = {
+  config: null,
+  experiments: [],
+  tierFilter: 'all',
+  selectedExp: null,
+  selectedMtab: 'explore',
+  studioMode: 'threejs',
+  uploadedImgPath: null,
+  uploadedVidPath: null,
+  jobs: [],
+  activeJobId: null,
+  lastLive3dSrc: '',
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+
+// Top-level Tab Switching
+document.querySelectorAll('.nav-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.view-section').forEach(s => s.classList.toggle('active', s.id === 'tab-' + btn.dataset.tab));
+    if (btn.dataset.tab === 'studio') loadJobs();
+  });
+});
+
+// 1. Load Config
+async function loadConfig() {
+  const res = await fetch('/api/config');
+  STATE.config = await res.json();
+  const c = STATE.config.capabilities || {};
+  const pills = [
+    `<span class="pill-status ok">Three.js Offline ✓</span>`,
+    `<span class="pill-status ${c.has_blender_mid ? 'ok' : ''}">Blender 中模 ${c.has_blender_mid ? '✓' : '—'}</span>`,
+    `<span class="pill-status ${c.has_scene_anything ? 'ok' : ''}">SceneAnything 5.2 ${c.has_scene_anything ? '✓' : '—'}</span>`,
+    `<span class="pill-status ${c.has_geom_venv ? 'ok' : ''}">ViPE+DA3 环境 ${c.has_geom_venv ? '✓' : '—'}</span>`,
+  ];
+  $('hostPills').innerHTML = pills.join('');
+
+  // Populate Model Dropdown
+  const models = STATE.config.models || [];
+  const enabled = models.filter(m => m.enabled);
+  const disabled = models.filter(m => !m.enabled);
+  $('inModel').innerHTML =
+    `<optgroup label="推荐已启用模型">` +
+    enabled.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.family)} · ${esc(m.tier)})</option>`).join('') +
+    `</optgroup><optgroup label="其他基准模型">` +
+    disabled.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.family)})</option>`).join('') +
+    `</optgroup>`;
+
+  // Populate Presets Dropdown
+  const presets = STATE.config.presets || [];
+  $('presetSelect').innerHTML = '<option value="">✨ 快捷载入预设场景...</option>' +
+    presets.map((p, idx) => `<option value="${idx}">[${esc(p.id)}] ${esc(p.title)}</option>`).join('');
+}
+
+// 2. Load & Render Experiments Gallery
+async function loadExperiments(force = false) {
+  const res = await fetch('/api/experiments' + (force ? '?refresh=1' : ''));
+  const data = await res.json();
+  STATE.experiments = data.experiments || [];
+
+  const saCount = STATE.experiments.filter(e => e.detail_tier === 'scene_anything').length;
+  const blCount = STATE.experiments.filter(e => e.detail_tier === 'blender_mid').length;
+  const tjCount = STATE.experiments.filter(e => e.detail_tier === 'threejs').length;
+  $('kpiRow').innerHTML = `
+    <div class="kpi"><div class="k">总实验记录</div><div class="v">${data.total}</div></div>
+    <div class="kpi"><div class="k">通过验证 (VALID)</div><div class="v" style="color:var(--green)">${data.valid_count}</div></div>
+    <div class="kpi"><div class="k">涵盖模型数</div><div class="v" style="color:var(--accent2)">${(data.models || []).length}</div></div>
+    <div class="kpi"><div class="k">🎬 SceneAnything 高模</div><div class="v" style="color:var(--purple)">${saCount}</div></div>
+    <div class="kpi"><div class="k">🧊 Blender 中模 / ⚡ Three.js</div><div class="v">${blCount} / ${tjCount}</div></div>
+  `;
+
+  const prevM = $('fModel').value || 'all';
+  const prevC = $('fCase').value || 'all';
+  $('fModel').innerHTML = '<option value="all">全部模型</option>' + (data.models || []).map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  $('fCase').innerHTML = '<option value="all">全部场景</option>' + (data.cases || []).map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  $('fModel').value = prevM;
+  $('fCase').value = prevC;
+  renderGallery();
+}
+
+function tierLabel(t) {
+  if (t === 'scene_anything') return ['🎬 SceneAnything 高模', 'tier-scene_anything'];
+  if (t === 'blender_mid') return ['🧊 Blender 中模', 'tier-blender_mid'];
+  return ['⚡ Three.js 轻量', 'tier-threejs'];
+}
+
+function getPlayUrl(exp) {
+  if (exp.playable_html) return exp.playable_html;
+  if (exp.explore_html) return exp.explore_html;
+  if (exp.glb_url) return `/viewer.html?glb=${encodeURIComponent(exp.glb_url)}&title=${encodeURIComponent(exp.title)}`;
+  return null;
+}
+
+function renderGallery() {
+  const mVal = $('fModel').value;
+  const cVal = $('fCase').value;
+  const vVal = $('fValid').value;
+  const q = $('fSearch').value.trim().toLowerCase();
+
+  const filtered = STATE.experiments.filter(e => {
+    if (STATE.tierFilter !== 'all' && e.detail_tier !== STATE.tierFilter) return false;
+    if (mVal !== 'all' && e.model_id !== mVal) return false;
+    if (cVal !== 'all' && e.case_id !== cVal) return false;
+    if (vVal !== 'all' && (e.valid ? '1' : '0') !== vVal) return false;
+    if (q) {
+      const hay = `${e.title} ${e.case_id} ${e.model_id} ${e.mode} ${e.prompt}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('galleryCount').textContent = `${filtered.length} / ${STATE.experiments.length}`;
+  const grid = $('galleryGrid');
+  if (!filtered.length) {
+    grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:48px;color:var(--muted);">没有符合筛选条件的实验结果。</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered.map(e => {
+    const [tLbl, tCls] = tierLabel(e.detail_tier);
+    const m = e.metrics || {};
+    const playUrl = getPlayUrl(e);
+    const canExport = !playUrl && Boolean(e.blend_path);
+    const mediaInner = e.primary_video
+      ? `<video controls loop muted playsinline preload="metadata" ${e.poster ? `poster="${esc(e.poster)}"` : ''} src="${esc(e.primary_video)}"></video>`
+      : (e.poster ? `<img src="${esc(e.poster)}" loading="lazy" />` : `<div class="media-placeholder">暂无预览视频/图片</div>`);
+    const hasRef = Boolean(e.reference_video || e.reference_image);
+    const refThumbHtml = e.reference_video
+      ? `<video controls loop muted playsinline preload="metadata" ${e.reference_image ? `poster="${esc(e.reference_image)}"` : ''} src="${esc(e.reference_video)}"></video>`
+      : (e.reference_image ? `<img src="${esc(e.reference_image)}" loading="lazy" />` : '');
+    const mediaHtml = hasRef
+      ? `<div class="card-media split">
+           <div class="split-pane">${refThumbHtml}<span class="pane-tag">📌 原始参考${e.reference_video ? '视频' : '图'}</span></div>
+           <div class="split-pane">${mediaInner}<span class="pane-tag">✨ 3D 生成结果</span></div>
+           <span class="tier-badge ${tCls}">${tLbl}</span>
+           <span class="status-dot ${e.valid ? 'status-ok' : 'status-fail'}">${e.valid ? 'VALID' : 'FAILED'}</span>
+         </div>`
+      : `<div class="card-media">
+           ${mediaInner}
+           <span class="tier-badge ${tCls}">${tLbl}</span>
+           <span class="status-dot ${e.valid ? 'status-ok' : 'status-fail'}">${e.valid ? 'VALID' : 'FAILED'}</span>
+         </div>`;
+    return `
+      <div class="card">
+        ${mediaHtml}
+        <div class="card-body">
+          <div class="card-hdr">
+            <span class="card-title" title="${esc(e.title)}">${esc(e.model_id)}</span>
+            <span class="card-sub">${esc(e.case_id)}</span>
+          </div>
+          <div class="card-sub">${esc(e.mode)} · ${esc(e.engine)}</div>
+          <div class="card-prompt" title="${esc(e.prompt)}">${esc(e.prompt || e.title)}</div>
+          <div class="meta-grid">
+            <span>⏱ ${m.wall_sec || 0}s</span>
+            ${m.tokens_new ? `<span>🪙 ${(m.tokens_new/1000).toFixed(1)}k tok</span>` : ''}
+            <span>🧊 ${(m.mesh_count || 0).toLocaleString()} meshes / ${(m.triangle_count || 0).toLocaleString()} tris</span>
+            ${m.i2c_score != null ? `<span>🎯 I2C ${m.i2c_score}</span>` : ''}
+          </div>
+          <div class="card-actions">
+            ${playUrl
+              ? `<button class="btn btn-green" onclick="openExperiment('${esc(e.id)}','explore')">▶ WASD 3D 探索</button>`
+              : (canExport ? `<button class="btn btn-primary" onclick="openExperiment('${esc(e.id)}','explore')">⚡ 导出 GLB 并探索</button>` : '')
+            }
+            <button class="btn" onclick="openExperiment('${esc(e.id)}','conditions')">🎬 多Condition (${Object.keys(e.conditions || {}).length})</button>
+            <button class="btn" onclick="openExperiment('${esc(e.id)}','metrics')">🔍 详情/Prompt</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+document.querySelectorAll('[data-tier]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    STATE.tierFilter = btn.dataset.tier;
+    document.querySelectorAll('[data-tier]').forEach(b => b.classList.toggle('active', b === btn));
+    renderGallery();
+  });
+});
+['fModel', 'fCase', 'fValid'].forEach(id => $(id).addEventListener('change', renderGallery));
+$('fSearch').addEventListener('input', renderGallery);
+$('btnRefreshGallery').addEventListener('click', () => loadExperiments(true));
+
+// 3. Detail Modal
+window.openExperiment = function(expId, tab = 'explore') {
+  const exp = STATE.experiments.find(x => x.id === expId);
+  if (!exp) return;
+  STATE.selectedExp = exp;
+  STATE.selectedMtab = tab;
+  $('mTitle').textContent = `${exp.model_id} — ${exp.title}`;
+  $('mSub').textContent = `${exp.case_id} · ${exp.mode} · ${exp.engine}`;
+  const playUrl = getPlayUrl(exp);
+  if (playUrl) {
+    $('mOpenFull3d').href = playUrl;
+    $('mOpenFull3d').style.display = 'inline-flex';
+  } else {
+    $('mOpenFull3d').style.display = 'none';
+  }
+  $('detailModal').classList.add('open');
+  renderModalTab();
+};
+
+$('mClose').addEventListener('click', () => {
+  $('detailModal').classList.remove('open');
+  $('mBody').innerHTML = '';
+});
+$('detailModal').addEventListener('click', (e) => {
+  if (e.target === $('detailModal')) $('mClose').click();
+});
+document.querySelectorAll('#mTabs .mtab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    STATE.selectedMtab = btn.dataset.mtab;
+    renderModalTab();
+  });
+});
+
+async function triggerOnDemandExport(blendPath) {
+  const statusEl = $('exportStatus');
+  if (statusEl) statusEl.textContent = '⏳ 正在调用 Blender 后台导出 WebGL .glb（约 5–15 秒，请稍候）...';
+  const res = await fetch('/api/export-glb', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ blend_path: blendPath }),
+  });
+  const data = await res.json();
+  if (data.ok && data.glb_url) {
+    STATE.selectedExp.glb_url = data.glb_url;
+    $('mOpenFull3d').href = `/viewer.html?glb=${encodeURIComponent(data.glb_url)}&title=${encodeURIComponent(STATE.selectedExp.title)}`;
+    $('mOpenFull3d').style.display = 'inline-flex';
+    renderModalTab();
+  } else if (statusEl) {
+    statusEl.textContent = '❌ 导出失败: ' + (data.error || 'unknown error');
+  }
+}
+window.triggerOnDemandExport = triggerOnDemandExport;
+
+function renderModalTab() {
+  const exp = STATE.selectedExp;
+  if (!exp) return;
+  document.querySelectorAll('#mTabs .mtab').forEach(b => b.classList.toggle('active', b.dataset.mtab === STATE.selectedMtab));
+  const body = $('mBody');
+
+  if (STATE.selectedMtab === 'explore') {
+    const playUrl = getPlayUrl(exp);
+    const plyBtn = exp.ply_url
+      ? `<a class="btn" href="/viewer.html?ply=${encodeURIComponent(exp.ply_url)}&title=${encodeURIComponent(exp.title + ' (PointCloud Prior)')}" target="_blank">☁️ 查看 3D 点云先验 (.ply)</a>`
+      : '';
+    const refImgs = (exp.reference_images && exp.reference_images.length)
+      ? exp.reference_images
+      : (exp.reference_image ? [{ label: '原始参考图', url: exp.reference_image }] : []);
+    const hasRefSide = Boolean(exp.reference_video || refImgs.length);
+    const refSideHtml = hasRefSide ? `
+      <div class="ref-sidebar">
+        <div style="font-size:12px;font-weight:700;color:var(--accent2);">📌 原始参考对照（边探索边对比）</div>
+        ${exp.reference_video ? `<div><div class="card-sub" style="margin-bottom:4px;">原始参考视频</div><video controls loop muted playsinline src="${esc(exp.reference_video)}"></video></div>` : ''}
+        ${refImgs.map(im => `<div><div class="card-sub" style="margin-bottom:4px;">${esc(im.label)}</div><a href="${esc(im.url)}" target="_blank"><img src="${esc(im.url)}" /></a></div>`).join('')}
+        ${exp.prompt ? `<div class="card-sub" style="border-top:1px solid var(--border);padding-top:8px;"><b>Prompt:</b><br/>${esc(exp.prompt)}</div>` : ''}
+      </div>
+    ` : '';
+
+    let stageHtml = '';
+    if (playUrl) {
+      stageHtml = `<iframe class="iframe-stage" src="${esc(playUrl)}" allow="pointer-lock"></iframe>`;
+    } else if (exp.blend_path) {
+      stageHtml = `
+        <div style="padding:48px;text-align:center;background:#0a0f18;border:1px solid var(--border);border-radius:12px;">
+          <h3 style="margin-top:0;">该 Blender 高模场景尚未导出 WebGL 预览文件 (.glb)</h3>
+          <p class="card-sub" style="margin-bottom:16px;">源文件：${esc(exp.blend_path)}</p>
+          <button class="btn btn-primary" onclick="triggerOnDemandExport('${esc(exp.blend_path)}')">⚡ 立即一键导出 .glb 并进入 WASD 探索</button>
+          <div id="exportStatus" class="card-sub" style="margin-top:12px;"></div>
+        </div>
+      `;
+    } else if (exp.primary_video) {
+      stageHtml = `<div class="cond-tile"><div class="ct-hdr"><span>✨ 3D 渲染成片（此展示包未含本地 .blend/.glb，在 GPU 节点运行后支持直接 WASD 探索）</span></div><video controls loop muted playsinline src="${esc(exp.primary_video)}" style="max-height:560px;"></video></div>`;
+    } else {
+      stageHtml = `<div style="padding:48px;text-align:center;color:var(--muted);">该记录仅保留静态图产物，无可交互 3D 场景文件。</div>`;
+    }
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+        <span class="card-sub">提示：点击下方 3D 视口即可使用 <b>WASD / 鼠标拖拽</b> 漫游探索（Blender 场景支持 1/2/3/4 切换 Shaded / Clay / Normal / Wireframe）</span>
+        <div style="display:flex;gap:8px;">${plyBtn}</div>
+      </div>
+      <div class="explore-split ${hasRefSide ? '' : 'full'}">
+        <div>${stageHtml}</div>
+        ${refSideHtml}
+      </div>
+    `;
+    return;
+  }
+
+  if (STATE.selectedMtab === 'conditions') {
+    const conds = exp.conditions || {};
+    const keys = Object.keys(conds);
+    const refImgs = (exp.reference_images && exp.reference_images.length)
+      ? exp.reference_images
+      : (exp.reference_image ? [{ label: '原始参考图', url: exp.reference_image }] : []);
+    if (!keys.length && !exp.reference_video && !refImgs.length) {
+      body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted);">暂无多条件或成片视频。</div>';
+      return;
+    }
+    const labels = {
+      preview_grid: '多条件合成网格 (Preview Grid)',
+      shaded_rgb: 'Shaded RGB (着色彩色)',
+      clay_greybox: 'Clay Greybox (白模灰盒)',
+      depth: 'Depth (深度图)',
+      normal: 'Normal (世界法线)',
+      semantic_ade20k: 'ADE20K Semantic (语义分割)',
+      side_by_side: '原片 vs 3D 重建左右分屏对比',
+      final_film: '最终电影级渲染成片',
+    };
+    const refTiles = [
+      ...(exp.reference_video ? [`<div class="cond-tile" style="border-color:var(--accent2);"><div class="ct-hdr"><span style="color:var(--accent2);">📌 原始输入参考视频 (Original Source)</span><a href="${esc(exp.reference_video)}" target="_blank">原窗</a></div><video class="sync-vid" controls loop muted playsinline src="${esc(exp.reference_video)}"></video></div>`] : []),
+      ...refImgs.map(im => `<div class="cond-tile" style="border-color:var(--accent2);"><div class="ct-hdr"><span style="color:var(--accent2);">📌 ${esc(im.label)}</span><a href="${esc(im.url)}" target="_blank">原图</a></div><a href="${esc(im.url)}" target="_blank"><img src="${esc(im.url)}" /></a></div>`),
+    ].join('');
+    body.innerHTML = `
+      <div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;">
+        <button class="btn btn-primary" onclick="syncVideos('play')">▶ 全部同步播放（含原参考视频）</button>
+        <button class="btn" onclick="syncVideos('pause')">⏸ 全部暂停</button>
+        <button class="btn" onclick="syncVideos('restart')">↺ 全部归零重播</button>
+      </div>
+      <div class="cond-grid">
+        ${refTiles}
+        ${keys.map(k => `
+          <div class="cond-tile">
+            <div class="ct-hdr"><span>✨ ${esc(labels[k] || k)}</span><a href="${esc(conds[k])}" target="_blank">下载/原窗</a></div>
+            <video class="sync-vid" controls loop muted playsinline src="${esc(conds[k])}"></video>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    return;
+  }
+
+  if (STATE.selectedMtab === 'gallery') {
+    const imgs = [];
+    const refImgs = (exp.reference_images && exp.reference_images.length)
+      ? exp.reference_images
+      : (exp.reference_image ? [{ label: '原始参考图 (Reference)', url: exp.reference_image }] : []);
+    refImgs.forEach(i => imgs.push({ label: '📌 ' + i.label, url: i.url }));
+    (exp.diagnostic_images || []).forEach(i => imgs.push(i));
+    let refVidHtml = exp.reference_video
+      ? `<div class="cond-tile" style="margin-bottom:12px;border-color:var(--accent2);"><div class="ct-hdr"><span style="color:var(--accent2);">📌 原始输入参考视频</span></div><video controls muted src="${esc(exp.reference_video)}" style="max-height:360px;"></video></div>`
+      : '';
+    body.innerHTML = refVidHtml + (imgs.length ? `
+      <div class="cond-grid">
+        ${imgs.map(im => `
+          <div class="cond-tile">
+            <div class="ct-hdr"><span>${esc(im.label)}</span><a href="${esc(im.url)}" target="_blank">查看原图</a></div>
+            <a href="${esc(im.url)}" target="_blank"><img src="${esc(im.url)}" loading="lazy" /></a>
+          </div>
+        `).join('')}
+      </div>
+    ` : '<div style="padding:40px;text-align:center;color:var(--muted);">暂无参考图或诊断渲染图。</div>');
+    return;
+  }
+
+  if (STATE.selectedMtab === 'metrics') {
+    const m = exp.metrics || {};
+    body.innerHTML = `
+      <div class="prompt-box">
+        <div class="flabel" style="margin-bottom:4px;">用户输入 Prompt</div>
+        <div style="white-space:pre-wrap;color:#f1f5f9;">${esc(exp.prompt || '(无)')}</div>
+        ${exp.dit_prompt ? `<div class="flabel" style="margin:10px 0 4px;">DiT 外观 Prompt / Lighting Plan</div><div style="white-space:pre-wrap;color:#cbd5e1;">${esc(exp.dit_prompt)}</div>` : ''}
+      </div>
+      <div class="kpi-row">
+        <div class="kpi"><div class="k">总耗时</div><div class="v">${m.wall_sec || 0}s</div></div>
+        <div class="kpi"><div class="k">新 Token / 总 Token</div><div class="v">${(m.tokens_new || 0).toLocaleString()} / ${(m.tokens_total || 0).toLocaleString()}</div></div>
+        <div class="kpi"><div class="k">网格 / 三角面</div><div class="v">${(m.mesh_count || 0).toLocaleString()} / ${(m.triangle_count || 0).toLocaleString()}</div></div>
+        <div class="kpi"><div class="k">代码行数 / 修复轮数</div><div class="v">${m.code_lines || 0} LOC / ${m.repair_cycles || 0}</div></div>
+      </div>
+      ${exp.fatal_error ? `<div class="prompt-box" style="border-color:var(--red);color:#fca5a5;"><b>错误日志：</b>${esc(exp.fatal_error)}</div>` : ''}
+      <div class="prompt-box">
+        <div class="flabel" style="margin-bottom:6px;">完整结构化指标与修订记录 (JSON)</div>
+        <pre class="code-pre" style="max-height:360px;">${esc(JSON.stringify({ metrics: m, revisions: exp.revisions || [] }, null, 2))}</pre>
+      </div>
+    `;
+    return;
+  }
+
+  if (STATE.selectedMtab === 'code') {
+    const files = exp.code_files || [];
+    if (!files.length) {
+      body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted);">未发现可检查的源码文件。</div>';
+      return;
+    }
+    body.innerHTML = `
+      <div class="code-viewer">
+        <div class="file-list" id="codeFileList">
+          ${files.map((f, idx) => `<div class="file-item ${idx===0?'active':''}" onclick="loadCodeFile('${esc(f.path)}', this)">${esc(f.name)}</div>`).join('')}
+        </div>
+        <pre class="code-pre" id="codePre">加载源码中...</pre>
+      </div>
+    `;
+    loadCodeFile(files[0].path);
+  }
+}
+
+window.syncVideos = function(act) {
+  document.querySelectorAll('#mBody .sync-vid').forEach(v => {
+    if (act === 'restart') { v.currentTime = 0; v.play(); }
+    else if (act === 'play') v.play();
+    else v.pause();
+  });
+};
+
+window.loadCodeFile = async function(path, el) {
+  if (el) {
+    document.querySelectorAll('#codeFileList .file-item').forEach(x => x.classList.remove('active'));
+    el.classList.add('active');
+  }
+  const pre = $('codePre');
+  if (pre) pre.textContent = '加载中...';
+  const res = await fetch('/api/file-text?path=' + encodeURIComponent(path));
+  const data = await res.json();
+  if (pre) pre.textContent = data.content || data.error || '(empty)';
+};
+
+// 4. Studio Tab: Mode Cards, Presets, Uploads
+document.querySelectorAll('.mode-card').forEach(btn => {
+  btn.addEventListener('click', () => {
+    STATE.studioMode = btn.dataset.mode;
+    document.querySelectorAll('.mode-card').forEach(b => b.classList.toggle('active', b === btn));
+    $('optsXm').style.display = STATE.studioMode === 'scene_anything' ? 'none' : 'block';
+    $('optsSa').style.display = STATE.studioMode === 'scene_anything' ? 'block' : 'none';
+  });
+});
+
+$('presetSelect').addEventListener('change', () => {
+  const idx = $('presetSelect').value;
+  if (idx === '') return;
+  const p = (STATE.config.presets || [])[parseInt(idx, 10)];
+  if (!p) return;
+  $('inPrompt').value = p.prompt || '';
+  if (p.ego_type) $('inEgo').value = p.ego_type;
+  if (p.camera_mode) $('inCamera').value = p.camera_mode;
+  if (p.domain === 'cinema_highpoly') {
+    document.querySelector('.mode-card[data-mode="scene_anything"]').click();
+  }
+  if (p.reference_path) {
+    STATE.uploadedImgPath = p.reference_path;
+    $('imgPreview').src = p.reference_url;
+    $('imgPathLabel').textContent = p.id + ' (预设参考图)';
+    $('imgPreviewWrap').style.display = 'block';
+  }
+  if (p.reference_video_path) {
+    STATE.uploadedVidPath = p.reference_video_path;
+    $('vidPathLabel').textContent = '预设视频: ' + p.reference_video_path;
+    if (p.video_start_s != null) $('inVidStart').value = p.video_start_s;
+    if (p.video_end_s != null) $('inVidEnd').value = p.video_end_s;
+    $('vidPreviewWrap').style.display = 'block';
+  }
+});
+
+async function uploadBinary(file) {
+  const res = await fetch('/api/upload?filename=' + encodeURIComponent(file.name), {
+    method: 'POST',
+    body: file,
+  });
+  return await res.json();
+}
+
+$('imgDrop').addEventListener('click', () => $('imgFile').click());
+$('imgFile').addEventListener('change', async () => {
+  const f = $('imgFile').files[0];
+  if (!f) return;
+  $('imgDrop').textContent = '上传中...';
+  const r = await uploadBinary(f);
+  $('imgDrop').textContent = '点击更换参考图 (.png/.jpg)';
+  if (r.ok) {
+    STATE.uploadedImgPath = r.path;
+    $('imgPreview').src = r.url;
+    $('imgPathLabel').textContent = r.filename;
+    $('imgPreviewWrap').style.display = 'block';
+  }
+});
+$('btnClearImg').addEventListener('click', () => {
+  STATE.uploadedImgPath = null;
+  $('imgPreviewWrap').style.display = 'none';
+  $('imgFile').value = '';
+});
+
+$('vidDrop').addEventListener('click', () => $('vidFile').click());
+$('vidFile').addEventListener('change', async () => {
+  const f = $('vidFile').files[0];
+  if (!f) return;
+  $('vidDrop').textContent = '上传视频中...';
+  const r = await uploadBinary(f);
+  $('vidDrop').textContent = '点击更换参考视频 (.mp4/.mov)';
+  if (r.ok) {
+    STATE.uploadedVidPath = r.path;
+    $('vidPathLabel').textContent = `已上传: ${r.filename} (${(r.size_bytes/1048576).toFixed(1)} MB)`;
+    $('vidPreviewWrap').style.display = 'block';
+  }
+});
+$('btnClearVid').addEventListener('click', () => {
+  STATE.uploadedVidPath = null;
+  $('vidPreviewWrap').style.display = 'none';
+  $('vidFile').value = '';
+});
+
+// 5. Submit Job & Live Polling
+$('btnLaunchJob').addEventListener('click', async () => {
+  const prompt = $('inPrompt').value.trim();
+  if (!prompt) { $('launchMsg').textContent = '请先输入场景 Prompt。'; return; }
+  const model_id = $('inCustomModel').value.trim() || $('inModel').value;
+  const payload = {
+    mode: STATE.studioMode,
+    model_id,
+    prompt,
+    title: prompt.slice(0, 48),
+    reference_image_path: STATE.uploadedImgPath,
+    reference_video_path: STATE.uploadedVidPath,
+    video_start_s: $('inVidStart').value !== '' ? parseFloat($('inVidStart').value) : null,
+    video_end_s: $('inVidEnd').value !== '' ? parseFloat($('inVidEnd').value) : null,
+    // XM options
+    harness_mode: $('inHarnessMode').value,
+    profile: $('inProfile').value,
+    ego: $('inEgo').value,
+    camera: $('inCamera').value,
+    skip_capture: $('inSkipCapture').checked,
+    // SA options
+    geom_backend: $('inGeomBackend').value,
+    da3_weights: $('inDa3Weights').value.trim() || null,
+    refine_rounds: parseInt($('inRefineRounds').value, 10),
+    eval_preset: $('inEvalPreset').value,
+    final_preset: $('inFinalPreset').value,
+    max_workers: parseInt($('inWorkers').value, 10),
+    relight_demo: $('inRelight').checked,
+  };
+
+  $('btnLaunchJob').disabled = true;
+  $('launchMsg').textContent = '正在提交任务到后端...';
+  try {
+    const res = await fetch('/api/jobs', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      $('launchMsg').textContent = '❌ 提交失败: ' + (data.error || 'unknown');
+    } else {
+      $('launchMsg').textContent = '✅ 已启动任务: ' + data.job.job_id;
+      STATE.activeJobId = data.job.job_id;
+      STATE.lastLive3dSrc = '';
+      await loadJobs();
+      await pollActiveJob();
+    }
+  } finally {
+    $('btnLaunchJob').disabled = false;
+  }
+});
+
+async function loadJobs() {
+  const res = await fetch('/api/jobs');
+  const data = await res.json();
+  STATE.jobs = data.jobs || [];
+  const strip = $('jobStrip');
+  if (!STATE.jobs.length) {
+    strip.innerHTML = '<div class="card-sub">暂无推理任务，在左侧配置并点击「开始调用模型生成」。</div>';
+    $('liveJobArea').style.display = 'none';
+    return;
+  }
+  if (!STATE.activeJobId) STATE.activeJobId = STATE.jobs[0].job_id;
+  strip.innerHTML = STATE.jobs.map(j => {
+    const isRun = j.status === 'running' || j.status === 'queued';
+    return `
+      <div class="job-pill ${j.job_id === STATE.activeJobId ? 'active' : ''}" onclick="selectJob('${esc(j.job_id)}')">
+        <div style="font-weight:700;font-size:12px;display:flex;align-items:center;">
+          ${isRun ? '<span class="pulse"></span>' : ''}
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;">${esc(j.title)}</span>
+        </div>
+        <div class="card-sub">${esc(j.mode)} · ${esc(j.model_id)} · ${esc(j.status)}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+window.selectJob = function(jobId) {
+  STATE.activeJobId = jobId;
+  STATE.lastLive3dSrc = '';
+  loadJobs();
+  pollActiveJob();
+};
+
+$('btnRefreshJobs').addEventListener('click', () => { loadJobs(); pollActiveJob(); });
+$('btnCancelJob').addEventListener('click', async () => {
+  if (!STATE.activeJobId) return;
+  await fetch(`/api/jobs/${encodeURIComponent(STATE.activeJobId)}/cancel`, { method: 'POST' });
+  loadJobs();
+  pollActiveJob();
+});
+$('btnReloadLive3d').addEventListener('click', () => {
+  const f = $('live3dFrame');
+  if (f.src) f.src = f.src;
+});
+
+async function pollActiveJob() {
+  if (!STATE.activeJobId) return;
+  const res = await fetch('/api/jobs/' + encodeURIComponent(STATE.activeJobId));
+  if (!res.ok) return;
+  const j = await res.json();
+  $('liveJobArea').style.display = 'block';
+  $('liveTitle').textContent = j.title;
+  const elapsed = j.started_at ? Math.round(((j.finished_at || (Date.now()/1000)) - j.started_at)) : 0;
+  $('liveMeta').textContent = `${j.job_id} · ${j.mode} · ${j.model_id} · ${elapsed}s`;
+  $('liveStageBadge').textContent = `${j.status.toUpperCase()} · ${j.stage}`;
+  $('liveStageBadge').className = 'pill-status ' + (j.status === 'completed' || j.status === 'running' ? 'ok' : '');
+  $('btnCancelJob').style.display = (j.status === 'running' || j.status === 'queued') ? 'inline-flex' : 'none';
+
+  // Stage progress bar
+  const tot = Math.max(1, j.stage_total || 4);
+  let barHtml = '';
+  for (let i = 0; i < tot; i++) {
+    const cls = i < j.stage_idx ? 'done' : (i === j.stage_idx && j.status === 'running' ? 'cur' : '');
+    barHtml += `<div class="stage-seg ${cls}"></div>`;
+  }
+  $('liveStageBar').innerHTML = barHtml;
+
+  // Live 3D URL detection
+  const lp = j.live_preview || {};
+  const live3dUrl = lp.playable_html || lp.explore_html ||
+    (lp.glb_url ? `/viewer.html?glb=${encodeURIComponent(lp.glb_url)}&title=${encodeURIComponent(j.title + ' (Live)')}` : '');
+  if (live3dUrl) {
+    $('live3dPlaceholder').style.display = 'none';
+    $('live3dFrame').style.display = 'block';
+    $('btnReloadLive3d').style.display = 'inline-flex';
+    $('btnOpenLive3dFull').style.display = 'inline-flex';
+    $('btnOpenLive3dFull').href = live3dUrl;
+    if (STATE.lastLive3dSrc !== live3dUrl) {
+      STATE.lastLive3dSrc = live3dUrl;
+      $('live3dFrame').src = live3dUrl;
+    }
+  } else {
+    $('live3dPlaceholder').style.display = 'block';
+    $('live3dFrame').style.display = 'none';
+    $('btnReloadLive3d').style.display = 'none';
+    $('btnOpenLive3dFull').style.display = 'none';
+  }
+
+  // Live authored files pills
+  $('liveFilesRow').innerHTML = (lp.files || []).map(f =>
+    `<span class="pill-status ok">📄 ${esc(f.name)} (${f.lines} LOC)</span>`
+  ).join('');
+
+  // Live renders & videos
+  const mediaHtml = [
+    ...(lp.videos || []).map(v => `<div class="cond-tile"><div class="ct-hdr"><span>🎬 ${esc(v.label)}</span></div><video controls loop muted src="${esc(v.url)}"></video></div>`),
+    ...(lp.images || []).map(im => `<div class="cond-tile"><div class="ct-hdr"><span>🖼️ ${esc(im.label)}</span><a href="${esc(im.url)}" target="_blank">原图</a></div><a href="${esc(im.url)}" target="_blank"><img src="${esc(im.url)}" /></a></div>`),
+  ].join('');
+  $('liveMediaRow').innerHTML = mediaHtml;
+
+  // Live log tail
+  const logEl = $('liveLog');
+  const atBottom = (logEl.scrollTop + logEl.clientHeight + 40) >= logEl.scrollHeight;
+  logEl.textContent = j.log_tail || (j.error ? `ERROR: ${j.error}` : '等待日志输出...');
+  if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+}
+
+// Auto-poll active running job every 3s
+setInterval(() => {
+  const studioActive = $('tab-studio').classList.contains('active');
+  const hasRunning = STATE.jobs.some(j => j.status === 'running' || j.status === 'queued');
+  if (studioActive && (hasRunning || STATE.activeJobId)) {
+    loadJobs();
+    pollActiveJob();
+  }
+}, 3000);
+
+// Boot
+(async () => {
+  await loadConfig();
+  await loadExperiments(false);
+  await loadJobs();
+})();
+</script>
+</body>
+</html>

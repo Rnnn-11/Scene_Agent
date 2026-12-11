@@ -1,0 +1,253 @@
+# Model registry for XM-World Batch API Evaluation (Mify Aggregated Gateway: /anthropic & /v1).
+# Supports both Default-Reasoning baselines and Explicit High / XHigh Thinking profiles.
+
+gateway:
+  protocol: "anthropic"
+  base_url_env: "XM_API_BASE_URL"
+  api_key_env: "XM_API_KEY"
+  default_base_url: "http://model.mify.ai.srv/anthropic"
+  timeout_sec: 360
+  max_retries: 4
+
+modes:
+  oneshot:
+    max_turns: 1
+    max_repair_cycles: 0
+    enable_browser_verify: false
+  stirrup_fast:
+    max_turns: 14
+    max_repair_cycles: 2
+    enable_browser_verify: true
+  stirrup_thorough:
+    max_turns: 18
+    max_repair_cycles: 4
+    enable_browser_verify: true
+
+models:
+  # =========================================================================
+  # EXPLICIT HIGH / XHIGH THINKING PROFILES (Claude 5.5 & GPT-6 Series)
+  # =========================================================================
+  - id: "claude-opus-5-5-high"
+    model_slug: "nxai/claude-opus-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-opus-5-5"]
+    protocol: "anthropic"
+    extra_kwargs:
+      thinking:
+        type: "adaptive"
+      output_config:
+        effort: "high"
+    family: "claude"
+    tier: "flagship-thinking"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: true
+
+  - id: "claude-sonnet-5-5-high"
+    model_slug: "nxai/claude-sonnet-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-sonnet-5-5"]
+    protocol: "anthropic"
+    extra_kwargs:
+      thinking:
+        type: "adaptive"
+      output_config:
+        effort: "high"
+    family: "claude"
+    tier: "efficient-thinking"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: true
+
+  - id: "claude-haiku-5-5-high"
+    model_slug: "nxai/claude-haiku-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-haiku-5-5"]
+    protocol: "anthropic"
+    extra_kwargs:
+      thinking:
+        type: "enabled"
+        budget_tokens: 32000
+    family: "claude"
+    tier: "flash-thinking"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: true
+
+  - id: "gpt-6.2-astra-high"
+    model_slug: "nxai/gpt-6.2-astra"
+    fallback_slugs: ["hippo/gpt-6-astra"]
+    protocol: "openai"
+    extra_kwargs:
+      reasoning_effort: "high"
+    family: "gpt"
+    tier: "flagship-thinking"
+    max_tokens: 64000
+    context_window_tokens: 400000
+    enabled: true
+
+  - id: "gpt-6.2-astra-xhigh"
+    model_slug: "nxai/gpt-6.2-astra"
+    fallback_slugs: ["hippo/gpt-6-astra"]
+    protocol: "openai"
+    extra_kwargs:
+      reasoning_effort: "xhigh"
+    family: "gpt"
+    tier: "flagship-xhigh"
+    max_tokens: 64000
+    context_window_tokens: 400000
+    enabled: true
+
+  - id: "gpt-6-astra-high"
+    model_slug: "hippo/gpt-6-astra"
+    fallback_slugs: []
+    protocol: "openai"
+    extra_kwargs:
+      reasoning_effort: "high"
+    family: "gpt"
+    tier: "flagship-thinking"
+    max_tokens: 64000
+    context_window_tokens: 400000
+    enabled: true
+
+  - id: "gpt-6-sol-high"
+    model_slug: "nxai/gpt-6-sol"
+    fallback_slugs: []
+    protocol: "openai"
+    extra_kwargs:
+      reasoning_effort: "high"
+    family: "gpt"
+    tier: "efficient-thinking"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: true
+
+  - id: "gpt-6-sol-xhigh"
+    model_slug: "nxai/gpt-6-sol"
+    fallback_slugs: []
+    protocol: "openai"
+    extra_kwargs:
+      reasoning_effort: "xhigh"
+    family: "gpt"
+    tier: "efficient-xhigh"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: true
+
+  # =========================================================================
+  # GATEWAY DEFAULT PROFILES (Already Completed on R3, D2, G1)
+  # =========================================================================
+  - id: "claude-opus-5-5"
+    model_slug: "nxai/claude-opus-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-opus-5-5"]
+    family: "claude"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: false
+
+  - id: "claude-sonnet-5-5"
+    model_slug: "nxai/claude-sonnet-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-sonnet-5-5"]
+    family: "claude"
+    tier: "efficient"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: false
+
+  - id: "claude-haiku-5-5"
+    model_slug: "nxai/claude-haiku-5-5"
+    fallback_slugs: ["ppio/anthropic/claude-haiku-5-5"]
+    family: "claude"
+    tier: "flash"
+    max_tokens: 64000
+    context_window_tokens: 200000
+    enabled: false
+
+  - id: "gpt-6.2-astra"
+    model_slug: "nxai/gpt-6.2-astra"
+    fallback_slugs: ["hippo/gpt-6-astra"]
+    family: "gpt"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 400000
+    enabled: false
+
+  - id: "gpt-6-astra"
+    model_slug: "hippo/gpt-6-astra"
+    fallback_slugs: []
+    family: "gpt"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 400000
+    enabled: false
+
+  - id: "gpt-6-sol"
+    model_slug: "nxai/gpt-6-sol"
+    fallback_slugs: ["hippo/gpt-6.1-sol"]
+    family: "gpt"
+    tier: "efficient"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: false
+
+  - id: "gemini-4-argon"
+    model_slug: "vertex_ai/gemini-4-argon"
+    fallback_slugs: []
+    family: "gemini"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 1000000
+    enabled: false
+
+  - id: "qwen4-max"
+    model_slug: "tongyi/qwen4-max"
+    fallback_slugs: []
+    family: "qwen"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: false
+
+  - id: "qwen3.8-flash"
+    model_slug: "tongyi/qwen3.8-flash"
+    fallback_slugs: []
+    family: "qwen"
+    tier: "flash"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: false
+
+  - id: "deepseek-v4-pro"
+    model_slug: "volcengine_maas/deepseek-v4-pro"
+    fallback_slugs: ["tongyi/deepseek-v4-pro-0813"]
+    family: "deepseek"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 128000
+    enabled: false
+
+  - id: "deepseek-v4.1-flash"
+    model_slug: "volcengine_maas/deepseek-v4.1-flash"
+    fallback_slugs: ["tongyi/deepseek-v4.1-flash"]
+    family: "deepseek"
+    tier: "flash"
+    max_tokens: 64000
+    context_window_tokens: 128000
+    enabled: false
+
+  - id: "kimi-k3.1-pro"
+    model_slug: "moonshot/kimi-k3.1-pro"
+    fallback_slugs: ["moonshot/kimi-k3"]
+    family: "kimi"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: false
+
+  - id: "minimax-m4"
+    model_slug: "minimax/MiniMax-M4"
+    fallback_slugs: []
+    protocol: "openai"
+    family: "minimax"
+    tier: "flagship"
+    max_tokens: 64000
+    context_window_tokens: 256000
+    enabled: true

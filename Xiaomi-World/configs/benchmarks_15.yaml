@@ -1,0 +1,224 @@
+# XM-Bench-15: 3 Domains x 5 Representative Cases for XM-World CWM Evaluation
+# Pure Intent Prompts (Zero prefab/factory bias — every Coding Agent builds 3D geometry & motion freely!)
+# Scope: General 3D scenes + 1 Ego controller (person/vehicle) + 2-8 rigid/hierarchical moving agents.
+
+defaults:
+  duration_sec: 5.0
+  warmup_frames: 5
+
+cases:
+  # ============================================================================
+  # Domain 1: General Indoor/Outdoor Roaming (roaming) — 4 Outdoor + 1 Indoor
+  # ============================================================================
+  - id: R1_coastal_promenade
+    domain: roaming
+    setting: outdoor
+    title: "滨海步道与灯塔广场 (Coastal Promenade & Lighthouse Plaza)"
+    ego_type: person
+    camera_mode: first_person
+    dit_prompt: "Photorealistic sunny coastal boardwalk promenade by a calm blue ocean, tall white-and-red lighthouse on a rocky headland, benches, lamps, strolling pedestrians, boats sailing on the sea, crisp sunlight and shadows."
+    prompt: |
+      Build an interactive 3D coastal promenade and lighthouse plaza scene (`index.html`).
+      - Environment: A wide waterfront boardwalk/promenade (`y = 0`) bordered by a seawall and railing on the ocean side overlooking calm sea water (`y = -1.5`), a grassy coastal slope and waterfront shops/cafes with outdoor seating on the landward side, and a tall cylindrical white-and-red striped lighthouse with a gallery deck and lantern room standing on a rocky headland plaza ahead, backed by distant coastal hills. Include benches, street lamps, and coastal trees.
+      - Ego (Main Controller): First-person walking pedestrian (`eyeHeight = 1.65m`), supporting live WASD + mouse/arrow look, and an `autopilot` path strolling steadily (`1.8 m/s`) along the seaside promenade toward the lighthouse plaza with gentle scenic head turns overlooking both the boats at sea and the lighthouse.
+      - Dynamic Agents: 4 articulated pedestrians strolling in both directions along the promenade with natural walking limb swing, plus 2 sailboats/cruisers moving smoothly across the offshore sea surface.
+
+  - id: R2_oriental_courtyard
+    domain: roaming
+    setting: outdoor
+    title: "传统东方园林庭院 (Classical Oriental Courtyard Garden)"
+    ego_type: person
+    camera_mode: first_person
+    dit_prompt: "Photorealistic classical Chinese courtyard garden, tranquil lotus pond, zigzag wooden bridge, traditional pavilion with curved upturned eaves, white walls with dark grey tiles, rocks and willow trees, visitors strolling peacefully."
+    prompt: |
+      Build an interactive 3D classical Oriental courtyard garden scene (`index.html`).
+      - Environment: Enclosed serene courtyard surrounded by white perimeter walls topped with dark grey tiled copings and a circular moon-gate entrance, a central reflection pond with lotus pads, a three-segment zigzag timber/stone footbridge crossing the water to a traditional pavilion with columns and curved upturned eaves, ornamental scholar's rockeries, covered perimeter corridors, and weeping willow / maple trees.
+      - Ego (Main Controller): First-person walker (`eyeHeight = 1.65m`), supporting WASD + look, with `autopilot` walking through the circular moon-gate, stepping onto the zigzag bridge across the pond toward the central pavilion (`1.6 m/s`).
+      - Dynamic Agents: 3 visitors strolling smoothly along the perimeter corridor and garden walkways, plus gentle koi fish or water ripples in the pond.
+
+  - id: R3_alpine_village
+    domain: roaming
+    setting: outdoor
+    title: "山地木屋村落与溪谷坡道 (Alpine Chalet Village & Valley Path)"
+    ego_type: person
+    camera_mode: third_person
+    dit_prompt: "Photorealistic Alpine mountain village in golden morning light, rolling green valley slopes, wooden chalets with gabled roofs and chimneys, dirt lane crossing a timber bridge over a stream, pine forest and distant snow peaks."
+    i2c_prompt: |
+      Reconstruct the 3D world depicted in the attached Frame-0 reference image (`reference_frame.png`) into an interactive pure-procedural Three.js scene (`index.html`).
+      - Visual & Spatial Reconstruction: Infer ALL terrain topology, water/paths, structures, fences/props, vegetation, distant horizon backdrop, materials, and lighting directly from `reference_frame.png` so **Frame 0 (`t = 0.0s`)** matches the reference camera framing and left/right spatial layout, and extrapolate coherent 3D geometry forward along the path.
+      - Ego & Motion Mechanics: Third-person controllable character matching the foreground person in the image (`WASD` + turn), with `autopilot` walking forward (`2.0 m/s`) along the path ahead; animate any vehicles (with rotating wheels) and pedestrians visible in the scene along natural trajectories.
+    prompt: |
+      Build an interactive 3D Alpine valley chalet village scene (`index.html`).
+      - Environment: Rolling valley terrain defined by a smooth heightfield `getGroundHeight(x, z)` with a flattened winding village lane, a clear valley stream crossed by an arched timber bridge, 6–8 sloped-roof wooden chalets and barns with porches/chimneys seated cleanly on the sloped ground, conifer forests on the hillsides, wooden fences, and snow-capped mountain peaks on the horizon.
+      - Ego (Main Controller): Third-person hiker with chase camera behind and slightly above, supporting WASD + turn, with `autopilot` walking uphill (`2.0 m/s`) along the village lane and across the wooden stream bridge.
+      - Dynamic Agents: 1 slow-moving pickup truck with rotating wheels following the winding village road, and 2 villagers walking along the roadside.
+
+  - id: R4_campus_boulevard
+    domain: roaming
+    setting: outdoor
+    title: "现代大学校园林荫大道 (University Campus Tree-Lined Boulevard)"
+    ego_type: person
+    camera_mode: first_person
+    dit_prompt: "Photorealistic modern university campus boulevard in afternoon sunlight, tree-lined walkway, contemporary glass-and-concrete academic buildings, central lawn with geometric sculpture, students walking and cycling."
+    prompt: |
+      Build an interactive 3D modern university campus boulevard scene (`index.html`).
+      - Environment: A broad central pedestrian and cycle boulevard flanked by double rows of leafy shade trees, raised manicured lawns with low stone seating walls, 5–6 multi-story contemporary academic buildings (featuring cantilevered overhangs, colonnades, and courtyard massing), lamp posts, and an open central quad ahead with an abstract architectural sculpture monument.
+      - Ego (Main Controller): First-person walker (`eyeHeight = 1.65m`), supporting WASD + look, with `autopilot` walking down the tree-lined boulevard into the central quad (`1.9 m/s`).
+      - Dynamic Agents: 4 students walking along the walkways and 2 cyclists/scooter riders gliding smoothly along the dedicated side bike lane.
+
+  - id: R5_modern_art_museum
+    domain: roaming
+    setting: indoor
+    title: "现代美术馆双层挑高展厅 (Two-Story Modern Art Museum Atrium)"
+    ego_type: person
+    camera_mode: first_person
+    dit_prompt: "Photorealistic spacious modern art museum interior, double-height white atrium with skylight sunbeams, wide architectural ramp leading to mezzanine gallery, minimalist pedestals with sculptures, visitors viewing exhibits."
+    prompt: |
+      Build an interactive 3D indoor two-story modern art museum atrium scene (`index.html`).
+      - Environment: Enclosed spacious architectural interior (`40m x 50m`, `height = 12m`) with smooth gallery flooring, clean perimeter exhibition walls with framed large-scale geometric relief artworks, a coffered skylight ceiling casting directional daylight beams into the hall, a wide architectural ramp ascending smoothly from the ground floor (`y = 0`) to an upper mezzanine balcony (`y = 4.2m`) with glass/metal balustrades, columns, and 6–8 pedestals displaying distinct modern sculptures.
+      - Ego (Main Controller): First-person visitor (`eyeHeight = 1.65m`), supporting WASD + look (clamped within room walls), with `autopilot` walking across the ground atrium and ascending up the architectural ramp while overlooking the sculptures below.
+      - Dynamic Agents: 4 museum visitors strolling calmly along gallery viewing loops on both the ground level and the upper mezzanine.
+
+  # ============================================================================
+  # Domain 2: Autonomous Driving Street Scenes (driving) — 5 Traffic Scenarios
+  # ============================================================================
+  - id: D1_urban_intersection
+    domain: driving
+    setting: outdoor
+    title: "城市标准十字路口 (Four-Way Signalized Urban Intersection)"
+    ego_type: car
+    camera_mode: ego_hood
+    dit_prompt: "Photorealistic dashcam view driving through a busy modern city four-way intersection, multi-lane asphalt road with white lane markings and zebra crosswalks, traffic light gantries, skyscrapers, oncoming cars and crossing pedestrians."
+    prompt: |
+      Build an interactive 3D autonomous driving urban 4-way signalized intersection scene (`index.html`).
+      - Environment: Two perpendicular 4-lane avenues (`laneWidth = 3.5m`) meeting at `(0, 0)` with raised sidewalks (`y = 0.15m`), double yellow center dividers, dashed lane lines, stop lines, zebra crosswalks (`y = 0.02m`), overhead traffic-light gantries at all 4 corners, street lamps, sidewalk trees, and varied urban buildings (ground-floor shopfronts, mid-rise offices, and setback high-rises).
+      - Ego (Main Controller): Ego passenger car with forward windshield/hood dashcam view (clear of cabin roof occlusion, plus optional toggleable chase view), supporting WASD throttle/steer, with `autopilot` approaching the intersection at `9 m/s` and executing a smooth left-turn arc onto the cross avenue.
+      - Dynamic Agents: 3 oncoming sedans/SUVs with rotating wheels in opposing lanes, 2 cross-street vehicles (including a city bus or box truck), and 3 pedestrians walking across a far zebra crosswalk clear of collision with the ego car.
+
+  - id: D2_elevated_highway
+    domain: driving
+    setting: outdoor
+    title: "多车道城市高架高速 (Multi-Lane Elevated Urban Highway)"
+    ego_type: car
+    camera_mode: ego_hood
+    dit_prompt: "Photorealistic highway dashcam view on a curved multi-lane elevated urban expressway, concrete jersey barriers, overhead green highway sign gantry, city skyline in background, surrounding sedans and box trucks."
+    i2c_prompt: |
+      Reconstruct the 3D world depicted in the attached Frame-0 reference image (`reference_frame.png`) into an interactive pure-procedural Three.js driving scene (`index.html`).
+      - Visual & Spatial Reconstruction: Infer ALL roadway lanes/markings/barriers, streetlamps, overhead structures/signage text, surrounding architecture, lighting, and vehicle placements directly from `reference_frame.png` so **Frame 0 (`t = 0.0s`)** matches the reference dashcam framing (including the visible ego car hood edge along the bottom), and extrapolate the 3D roadway corridor forward (`200m+`).
+      - Ego & Motion Mechanics: Ego car forward dashcam controller (`WASD` throttle/steer), with `autopilot` cruising forward at `15 m/s` and smoothly overtaking slower traffic ahead; animate all visible traffic vehicles cruising forward along their lanes at realistic speeds (`11–17 m/s`) with rotating wheels.
+    prompt: |
+      Build an interactive 3D multi-lane elevated urban expressway driving scene (`index.html`).
+      - Environment: A sweeping curved 3-lane elevated highway viaduct (`y = 8m`, extruded smoothly along a `CatmullRomCurve3`, total width `12m`) with concrete side barriers, curved highway light poles, overhead highway directional signboard gantries, concrete support piers below, and a surrounding city skyline of mid-rise and tall skyscrapers rising from ground level.
+      - Ego (Main Controller): Ego vehicle (`dashcam height = 1.45m` above deck) supporting WASD driving, with `autopilot` cruising at `15 m/s` in the middle lane and performing a smooth lane-change into the left passing lane to overtake a slower cargo truck.
+      - Dynamic Agents: 4 sedans/SUVs and 1 cargo box truck cruising smoothly along adjacent curved lanes at distinct constant speeds (`11–17 m/s`).
+
+  - id: D3_narrow_old_town_street
+    domain: driving
+    setting: outdoor
+    title: "老城区窄巷商业街 (Narrow Old-Town Commercial Street)"
+    ego_type: car
+    camera_mode: ego_hood
+    dit_prompt: "Photorealistic dashcam driving slowly down a narrow lively old-town shopping street, two-story shophouses with awnings, parked cars along the curb, oncoming taxi passing by, pedestrians walking on narrow sidewalks."
+    prompt: |
+      Build an interactive 3D narrow two-way old-town commercial street driving scene (`index.html`).
+      - Environment: A charming two-way single-lane-per-direction commercial street (`road width = 7.5m`) flanked by sidewalks (`width = 2.5m`), continuous rows of 2-to-4 story historic shophouses and townhouses with balconies, pitched roofs, overhanging shop canopies, hanging signboards, street lamps, 3 static curb-parked cars/vans, and sidewalk planters.
+      - Ego (Main Controller): Ego car (`dashcam height = 1.45m`) supporting WASD driving, with `autopilot` cruising cautiously at `6.5 m/s` down the right lane while smoothly guiding past a curb-parked delivery van.
+      - Dynamic Agents: 1 oncoming taxi passing in the opposite lane, and 5 pedestrians walking along both sidewalks.
+
+  - id: D4_mountain_highway_tunnel
+    domain: driving
+    setting: outdoor
+    title: "盘山公路与穿山隧道 (Winding Mountain Road & Rock Tunnel)"
+    ego_type: car
+    camera_mode: ego_hood
+    dit_prompt: "Photorealistic dashcam driving along a scenic winding mountain highway entering a concrete rock tunnel with warm ceiling lights, steep rocky cliffs, guardrails, pine trees, lead car ahead."
+    prompt: |
+      Build an interactive 3D winding mountain highway and tunnel entrance/exit driving scene (`index.html`).
+      - Environment: A curving two-lane mountain highway (`CatmullRomCurve3`) bordered by steep faceted rock cliffs on the upslope side and metal valley guardrails + conifer trees overlooking distant mountains on the downslope side, passing directly through a 45-meter arched concrete rock tunnel lined with warm ceiling light strips (`PointLight` + emissive fixtures) so illumination transitions naturally from bright mountain daylight into the tunnel interior and back out.
+      - Ego (Main Controller): Ego car (`dashcam height = 1.45m`), supporting WASD, with `autopilot` driving at `12 m/s` from the sunlit mountain curve into and through the lit tunnel.
+      - Dynamic Agents: 1 lead SUV cruising 18m ahead in the same lane, and 2 oncoming cars emerging from the tunnel in the opposite lane.
+
+  - id: D5_cbd_roundabout
+    domain: driving
+    setting: outdoor
+    title: "现代 CBD 环岛路口 (Modern CBD Landscaped Roundabout)"
+    ego_type: car
+    camera_mode: ego_hood
+    dit_prompt: "Photorealistic dashcam navigating a large modern CBD landscaped roundabout with central monument fountain and trees, glass skyscrapers surrounding the plaza, circulating cars and buses."
+    prompt: |
+      Build an interactive 3D modern CBD multi-lane roundabout driving scene (`index.html`).
+      - Environment: A grand circular two-lane roundabout (`inner island radius = 14m`, `outer road radius = 22m`) with 4 radial avenue approaches (`N, S, E, W`), yield markings, crosswalks, a landscaped central island featuring stepped stone tiers, trees, and a tall sculptural obelisk/fountain centerpiece, encircled by sleek high-rise CBD towers.
+      - Ego (Main Controller): Ego car (`dashcam height = 1.45m`), supporting WASD, with `autopilot` approaching from the South avenue, merging smoothly into the roundabout ring at `8.5 m/s`, circulating half-way around the central monument, and exiting onto the North avenue.
+      - Dynamic Agents: 3 vehicles (including a city bus and 2 sedans) circulating smoothly around the roundabout ring, plus 3 pedestrians walking along the outer circular plaza sidewalk.
+
+  # ============================================================================
+  # Domain 3: Open-World Gameplay (open_game) — 5 Stylized & Expansive Worlds
+  # ============================================================================
+  - id: G1_cyberpunk_megacity
+    domain: open_game
+    setting: outdoor
+    title: "赛博朋克多层立体街区 (Cyberpunk Multi-Level Neon Megacity)"
+    ego_type: person
+    camera_mode: third_person
+    dit_prompt: "Cyberpunk futuristic multi-level megacity street at dusk, towering brutalist megastructures, glowing neon holographic billboards, elevated skybridges, flying spinner vehicles overhead, androids and pedestrians on wet asphalt."
+    i2c_prompt: |
+      Reconstruct the 3D world depicted in the attached Frame-0 reference image (`reference_frame.png`) into an interactive pure-procedural Three.js open-world scene (`index.html`).
+      - Visual & Spatial Reconstruction: Infer ALL street layout, left/right building architecture, overhead structures/stairs, signage/booths, wet surface reflections, lighting palette, and actor placements directly from `reference_frame.png` so **Frame 0 (`t = 0.0s`)** matches the reference camera framing and spatial composition, and extrapolate the 3D street corridor forward.
+      - Ego & Motion Mechanics: Third-person controllable character matching the foreground figure in the image (`WASD` + look), with `autopilot` jogging forward (`3.2 m/s`) down the avenue; animate the pedestrians, ground vehicles, and airborne vehicles visible in the scene along smooth paths.
+    prompt: |
+      Build an interactive 3D open-world Cyberpunk multi-level street district (`index.html`).
+      - Environment: Moody dusk/night atmosphere (deep indigo sky, atmospheric fog, cyan/magenta/amber accent lights + cool directional rim shadows), towering terraced megastructures, overhead elevated skybridges spanning the street canyon, glowing emissive vertical and horizontal neon signboards on facades, street-level vendor booths, and road barriers.
+      - Ego (Main Controller): Third-person futuristic runner character with smooth chase camera, supporting WASD + look, with `autopilot` jogging (`3.2 m/s`) down the neon-lit street canyon beneath the skybridges.
+      - Dynamic Agents: 3 ground pedestrians/cyber-guards walking along sidewalks, 1 sleek ground coupe cruising the street, and 3 futuristic airborne spinner vehicles cruising smoothly along elevated air-corridors between the skyscrapers.
+
+  - id: G2_medieval_castle_bridge
+    domain: open_game
+    setting: outdoor
+    title: "中世纪城堡石桥与外城集市 (Medieval Castle Stone Bridge & Outer Market)"
+    ego_type: person
+    camera_mode: third_person
+    dit_prompt: "Epic medieval fantasy castle gatehouse, wide stone arch bridge spanning a water moat, bustling outer market square with colorful timber stalls and banners, patrolling guards and horse-drawn cart, warm afternoon sun."
+    prompt: |
+      Build an interactive 3D medieval fantasy castle bridge and outer market scene (`index.html`).
+      - Environment: An outer cobble market square lined with half-timbered pitched-roof cottages and colorful market tent stalls with banners, leading onto a grand battlemented multi-arch stone bridge spanning a wide water moat, culminating in an imposing twin-tower castle gatehouse with crenellated Curtain walls and an open portcullis archway revealing the inner bailey.
+      - Ego (Main Controller): Third-person armored adventurer character with chase camera, supporting WASD + turn, with `autopilot` running (`3.0 m/s`) from the outer market square across the stone moat bridge and through the castle gatehouse.
+      - Dynamic Agents: 2 guards patrolling near the bridge and gate, 2 townsfolk walking in the market, and 1 horse-drawn wooden cart moving steadily along the market road.
+
+  - id: G3_wasteland_canyon_rally
+    domain: open_game
+    setting: outdoor
+    title: "废土红岩大峡谷越野赛道 (Wasteland Red-Rock Canyon Off-Road Rally)"
+    ego_type: car
+    camera_mode: third_person
+    dit_prompt: "Cinematic wasteland red-rock desert canyon off-road rally, rugged dirt track winding between towering mesas and natural rock arches, scrap metal watchtowers, off-road rally trucks racing through warm sunset light."
+    prompt: |
+      Build an interactive 3D open-world wasteland red-rock canyon off-road driving scene (`index.html`).
+      - Environment: Warm golden-hour terracotta canyon palette, a wide winding sandy rally track carved between towering stepped red-rock mesas, cliffs, and a dramatic natural stone arch spanning overhead, accompanied by scrap-metal outpost watchtowers, stacked cargo containers, and sparse desert cacti/scrub.
+      - Ego (Main Controller): Rugged off-road rally truck (with spare tire / rollbar silhouette and spinning wheels) with dynamic third-person chase camera (`distance = 8.5m, height = 3.2m`), supporting WASD driving, with `autopilot` sweeping (`14 m/s`) around the scenic S-curves of the canyon floor beneath the rock arch.
+      - Dynamic Agents: 3 rival off-road vehicles (buggies/pickups/motorcycles with rotating wheels) racing smoothly along offset lines through the canyon ahead and alongside the ego truck.
+
+  - id: G4_alien_lunar_outpost
+    domain: open_game
+    setting: outdoor
+    title: "外星低重科研基地 (Sci-Fi Extraterrestrial Research Outpost)"
+    ego_type: car
+    camera_mode: third_person
+    dit_prompt: "Hard sci-fi extraterrestrial planetary research outpost on cratered regolith terrain under a dark starry sky, modular white habitat domes, solar panel arrays, six-wheeled rover driving past low-flying scout drones."
+    prompt: |
+      Build an interactive 3D sci-fi extraterrestrial research outpost scene (`index.html`).
+      - Environment: Undulating cratered regolith terrain (`getGroundHeight(x, z)` with raised crater rims and boulder fields) under a deep starry space sky with low-angle crisp sunlight casting long shadows; modular geodesic/hemispherical white habitat domes linked by pressurized cylindrical tunnels, a tall communications dish tower, beacon lights along a haul road, and rows of angled solar panel arrays.
+      - Ego (Main Controller): Six-wheeled planetary exploration rover with third-person chase camera, supporting WASD driving, with `autopilot` traversing (`7.5 m/s`) along the beacon-lit regolith road past the central habitat complex.
+      - Dynamic Agents: 1 heavy cargo transport rover moving along an intersecting outpost path, 2 spacesuited astronauts walking between habitat airlocks, and 2 quad-rotor/winged scout drones orbiting low above the outpost perimeter.
+
+  - id: G5_pirate_harbor_docks
+    domain: open_game
+    setting: outdoor
+    title: "海盗港湾木栈码头 (Pirate Cove Timber Docks & Tall Ships)"
+    ego_type: person
+    camera_mode: third_person
+    dit_prompt: "Vibrant Caribbean pirate harbor town, curved sandy bay, weathered timber tavern houses on stilts, long wooden pier walkways jutting into turquoise water, tall sailing ships cruising in the cove, sunlit tropical cliffs."
+    prompt: |
+      Build an interactive 3D open-world tropical pirate harbor & timber docks scene (`index.html`).
+      - Environment: A curved tropical cove with a sandy beach sloping into turquoise sea water (`y = -1.2m`), weathered gable-roofed timber taverns and stilt houses clustered along the waterfront backed by palm trees and dramatic coastal cliffs, and a network of elevated wooden plank piers on timber pilings extending into the bay with stacked barrels, crates, and hanging lanterns.
+      - Ego (Main Controller): Third-person adventurer character with chase camera, supporting WASD + look, with `autopilot` running (`2.8 m/s`) from the waterfront tavern lane out along the main wooden harbor pier toward the bay.
+      - Dynamic Agents: 3 sailors/dockworkers walking along the piers and shoreline, 2 seabirds wheeling overhead with flapping wings, and 2 multi-masted tall sailing ships (with hulls, masts, bowsprits, and billowing sails) gliding smoothly across the harbor channel.

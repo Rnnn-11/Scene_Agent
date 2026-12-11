@@ -1,0 +1,11 @@
+.venv/
+.bin/
+.env
+api/
+.stirrup_cache/
+__pycache__/
+*.pyc
+outputs/
+third_party/
+vendor/
+*.tar.gz

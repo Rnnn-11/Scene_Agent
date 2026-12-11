@@ -1,0 +1,54 @@
+# Multi-condition & multi-resolution capture profiles for downstream DiT conditioning.
+# Every profile runs deterministically via `window.__WORLD__.step(1 / fps, { autopilot: true })`
+# and captures pixel-aligned streams from the exact same camera & world state at each frame!
+
+default_profile: "720p_24fps"
+
+profiles:
+  720p_24fps:
+    width: 1280
+    height: 720
+    fps: 24
+    duration_sec: 5.0
+    near_clip: 0.25
+    far_depth_meters: 150.0
+    channels:
+      shaded_rgb: true        # Native lit & shadowed Three.js scene render
+      clay_greybox: true      # Uniform neutral matte greybox with directional shadows (EdenLive style)
+      depth: true             # Normalized disparity/inverse-linear depth (closer = brighter, ControlNet/DepthAnything style)
+      normal: true            # OpenGL View-Space normal map via THREE.MeshNormalMaterial ([128,128,255] = +Z)
+      semantic_ade20k: true   # Unlit, non-antialiased ADE20K Color150 standard semantic map
+      preview_grid: true      # 2x2 synchronized quad view (RGB | Clay / Depth | Semantic) for human inspection
+      camera_poses: true      # Per-frame 4x4 camera-to-world extrinsics & intrinsics JSON
+
+  480p_16fps:
+    width: 832
+    height: 480
+    fps: 16
+    duration_sec: 5.0
+    near_clip: 0.25
+    far_depth_meters: 150.0
+    channels:
+      shaded_rgb: true
+      clay_greybox: true
+      depth: true
+      normal: true
+      semantic_ade20k: true
+      preview_grid: true
+      camera_poses: true
+
+  eden_704p_24fps:
+    width: 1280
+    height: 704
+    fps: 24
+    duration_sec: 5.0
+    near_clip: 0.25
+    far_depth_meters: 150.0
+    channels:
+      shaded_rgb: true
+      clay_greybox: true
+      depth: true
+      normal: true
+      semantic_ade20k: true
+      preview_grid: true
+      camera_poses: true

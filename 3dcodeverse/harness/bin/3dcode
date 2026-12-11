@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+export C3D_PYTHON="${C3D_PYTHON:-$ROOT/.venv/bin/python}"
+export C3D_BINARIES__BLENDER="${C3D_BINARIES__BLENDER:-$ROOT/.bin/blender52/blender}"
+export C3D_BINARIES__NODE="${C3D_BINARIES__NODE:-/mnt/images-ks3-hd/workspace/chenkaijin/Agent_tryout/Xiaomi-World/.bin/node/bin/node}"
+export C3D_CACHE_DIR="${C3D_CACHE_DIR:-$ROOT/.cache/codeverse3d}"
+export C3D_RAY_ENGINE="${C3D_RAY_ENGINE:-numpy}"
+export C3D_RENDER_GPU="${C3D_RENDER_GPU:-off}"
+export PUPPETEER_CACHE_DIR="${PUPPETEER_CACHE_DIR:-$ROOT/.cache/puppeteer}"
+unset TMPDIR
+mkdir -p "$ROOT/.tmp" "$C3D_CACHE_DIR"
+export PATH="/mnt/images-ks3-hd/workspace/chenkaijin/Agent_tryout/Xiaomi-World/.bin/node/bin:$ROOT/.bin/blender52:$ROOT/.venv/bin:$PATH"
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+  export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$ROOT/.bin/chrome_libs"
+else
+  export LD_LIBRARY_PATH="$ROOT/.bin/chrome_libs"
+fi
+export PYTHONPATH="$ROOT/.venv/pure_deps.zip:$HERE${PYTHONPATH:+:$PYTHONPATH}"
+exec "$C3D_PYTHON" -P -m codeverse3d.cli "$@"

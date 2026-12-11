@@ -1,0 +1,27 @@
+# 虚拟环境（所有子目录）
+**/.venv/
+**/.venv_geom/
+
+# 临时、缓存
+**/.tmp/
+**/.cache/
+**/.nv/
+**/__pycache__/
+*.pyc
+*.log
+
+# 输出、运行目录
+**/runs/
+**/outputs/
+**/.bin/
+**/.bin_archives/
+*.so
+
+# 密钥、本地配置
+.env
+*.local.yaml
+.vscode/
+
+# JS 依赖（按需保留）
+**/node_modules/
+

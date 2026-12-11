@@ -1,0 +1,2 @@
+[console_scripts]
+3dcode = codeverse3d.cli:main

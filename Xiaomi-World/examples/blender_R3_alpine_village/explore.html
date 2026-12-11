@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>blender_R3_alpine_village — XM-World Blender WASD Explorer</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #101622; font-family: system-ui, -apple-system, sans-serif; }
+    #app { position: absolute; inset: 0; }
+    #app canvas { display: block; width: 100%; height: 100%; }
+    #hud {
+      position: absolute; left: 14px; bottom: 14px; z-index: 10;
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 8px 12px; border-radius: 10px;
+      background: rgba(13, 17, 23, 0.78); color: #e6edf3;
+      border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(8px);
+      font-size: 12px; user-select: none;
+    }
+    #hud button {
+      background: #1f6feb; color: #fff; border: none; border-radius: 6px;
+      padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    #hud button.secondary { background: #30363d; }
+    #hud kbd {
+      background: rgba(255,255,255,0.12); padding: 1px 5px; border-radius: 4px;
+      font-family: ui-monospace, monospace; font-size: 11px;
+    }
+    #status {
+      position: absolute; top: 14px; left: 14px; z-index: 10;
+      padding: 6px 12px; border-radius: 8px;
+      background: rgba(13, 17, 23, 0.72); color: #9ecbff;
+      font-size: 12px; border: 1px solid rgba(255,255,255,0.1);
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.module.js",
+      "three/addons/": "/vendor/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="status">Loading Blender scene.glb ...</div>
+  <div id="hud">
+    <button id="btnMode">Mode: WASD Free Roam (V)</button>
+    <button id="btnAnim" class="secondary">Anim: Playing (P)</button>
+    <button id="btnReset" class="secondary">Reset Spawn (R)</button>
+    <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move · <kbd>Q</kbd>/<kbd>E</kbd> Down/Up · <kbd>Shift</kbd> Fast · Drag or Click Canvas to Look</span>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    const container = document.getElementById('app');
+    const statusEl = document.getElementById('status');
+    const btnMode = document.getElementById('btnMode');
+    const btnAnim = document.getElementById('btnAnim');
+    const btnReset = document.getElementById('btnReset');
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.92;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x88b4e3);
+    scene.fog = new THREE.FogExp2(0x9ec0e4, 0.0022);
+
+    // Balanced ambient + sun fallback (scaled down automatically when Blender lights exist)
+    const hemi = new THREE.HemisphereLight(0xd6e8ff, 0x3f4a36, 0.65);
+    scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xfff0d4, 1.45);
+    sun.position.set(45, 65, 35);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 260;
+    const d = 85;
+    sun.shadow.camera.left = -d; sun.shadow.camera.right = d;
+    sun.shadow.camera.top = d; sun.shadow.camera.bottom = -d;
+    scene.add(sun);
+
+    const freeCam = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.1, 1500);
+    freeCam.position.set(0, 3, 10);
+
+    let blenderCam = null;
+    let useBlenderCam = false;
+    let mixer = null;
+    let animPaused = false;
+    let spawnPos = new THREE.Vector3(0, 3, 10);
+    let spawnYaw = 0;
+    let spawnPitch = -0.1;
+
+    const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    let yaw = 0, pitch = -0.1;
+    const keys = new Set();
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+
+    function applyFreeCamPose() {
+      euler.set(pitch, yaw, 0, 'YXZ');
+      freeCam.quaternion.setFromEuler(euler);
+    }
+
+    function syncFromBlenderCam() {
+      if (!blenderCam) return;
+      blenderCam.updateMatrixWorld(true);
+      const wp = new THREE.Vector3();
+      const wq = new THREE.Quaternion();
+      blenderCam.getWorldPosition(wp);
+      blenderCam.getWorldQuaternion(wq);
+      freeCam.position.copy(wp);
+      const e = new THREE.Euler().setFromQuaternion(wq, 'YXZ');
+      yaw = e.y;
+      pitch = Math.max(-1.45, Math.min(1.45, e.x));
+      spawnPos.copy(wp);
+      spawnYaw = yaw;
+      spawnPitch = pitch;
+      applyFreeCamPose();
+    }
+
+    function setMode(trackMode) {
+      useBlenderCam = Boolean(trackMode && blenderCam);
+      btnMode.textContent = useBlenderCam ? 'Mode: Blender Camera Track (V)' : 'Mode: WASD Free Roam (V)';
+    }
+
+    btnMode.addEventListener('click', () => setMode(!useBlenderCam));
+    btnAnim.addEventListener('click', () => {
+      animPaused = !animPaused;
+      btnAnim.textContent = animPaused ? 'Anim: Paused (P)' : 'Anim: Playing (P)';
+    });
+    btnReset.addEventListener('click', () => {
+      freeCam.position.copy(spawnPos);
+      yaw = spawnYaw;
+      pitch = spawnPitch;
+      applyFreeCamPose();
+      setMode(false);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      keys.add(e.code);
+      if (e.code === 'KeyV') setMode(!useBlenderCam);
+      if (e.code === 'KeyP') btnAnim.click();
+      if (e.code === 'KeyR') btnReset.click();
+    });
+    window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+    renderer.domElement.addEventListener('mousedown', (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    window.addEventListener('mouseup', () => { dragging = false; });
+    window.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement === renderer.domElement) {
+        if (useBlenderCam) setMode(false);
+        yaw -= e.movementX * 0.0024;
+        pitch = Math.max(-1.45, Math.min(1.45, pitch - e.movementY * 0.0024));
+        applyFreeCamPose();
+      } else if (dragging) {
+        if (useBlenderCam) setMode(false);
+        yaw -= (e.clientX - lastX) * 0.004;
+        pitch = Math.max(-1.45, Math.min(1.45, pitch - (e.clientY - lastY) * 0.004));
+        lastX = e.clientX;
+        lastY = e.clientY;
+        applyFreeCamPose();
+      }
+    });
+    renderer.domElement.addEventListener('dblclick', () => {
+      renderer.domElement.requestPointerLock?.();
+    });
+
+    window.addEventListener('resize', () => {
+      const aspect = window.innerWidth / window.innerHeight;
+      freeCam.aspect = aspect;
+      freeCam.updateProjectionMatrix();
+      if (blenderCam && blenderCam.isPerspectiveCamera) {
+        blenderCam.aspect = aspect;
+        blenderCam.updateProjectionMatrix();
+      }
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const loader = new GLTFLoader();
+    loader.load(
+      './scene.glb',
+      (gltf) => {
+        let meshCount = 0;
+        let hasLights = false;
+        gltf.scene.traverse((obj) => {
+          if (obj.isMesh) {
+            meshCount++;
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+          if (obj.isLight) {
+            hasLights = true;
+            if (obj.isDirectionalLight) {
+              obj.intensity = Math.min(obj.intensity, 2.0);
+              obj.castShadow = true;
+            } else if (obj.intensity > 12) {
+              obj.intensity = Math.min(obj.intensity * 0.03, 4.0);
+            }
+          }
+        });
+        if (hasLights) {
+          sun.intensity = 0.25;
+          hemi.intensity = 0.5;
+        }
+        scene.add(gltf.scene);
+
+        if (gltf.animations && gltf.animations.length > 0) {
+          mixer = new THREE.AnimationMixer(gltf.scene);
+          for (const clip of gltf.animations) {
+            mixer.clipAction(clip).play();
+          }
+          mixer.update(0.01);
+        }
+
+        if (gltf.cameras && gltf.cameras.length > 0) {
+          blenderCam = gltf.cameras[0];
+          if (blenderCam.isPerspectiveCamera) {
+            blenderCam.aspect = window.innerWidth / window.innerHeight;
+            blenderCam.near = Math.max(0.05, blenderCam.near || 0.1);
+            blenderCam.far = Math.max(1000, blenderCam.far || 1000);
+            blenderCam.updateProjectionMatrix();
+            freeCam.fov = Math.max(35, Math.min(75, blenderCam.fov || 50));
+            freeCam.updateProjectionMatrix();
+          }
+          syncFromBlenderCam();
+        } else {
+          const box = new THREE.Box3().setFromObject(gltf.scene);
+          const center = box.getCenter(new THREE.Vector3());
+          const size = box.getSize(new THREE.Vector3()).length();
+          freeCam.position.set(center.x, center.y + Math.max(3, size * 0.15), center.z + Math.max(8, size * 0.35));
+          freeCam.lookAt(center);
+          const e = new THREE.Euler().setFromQuaternion(freeCam.quaternion, 'YXZ');
+          yaw = e.y; pitch = e.x;
+          spawnPos.copy(freeCam.position); spawnYaw = yaw; spawnPitch = pitch;
+        }
+        statusEl.textContent = `Blender Scene Ready · ${meshCount} meshes · ${gltf.animations.length} animation track(s) · WASD Free Roam`;
+      },
+      undefined,
+      (err) => {
+        statusEl.style.color = '#ff7b72';
+        statusEl.textContent = 'Failed to load scene.glb: ' + String(err);
+      }
+    );
+
+    const clock = new THREE.Clock();
+    const fwd = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      if (mixer && !animPaused) mixer.update(dt);
+
+      if (!useBlenderCam) {
+        const moveW = keys.has('KeyW') || keys.has('ArrowUp');
+        const moveS = keys.has('KeyS') || keys.has('ArrowDown');
+        const moveA = keys.has('KeyA') || keys.has('ArrowLeft');
+        const moveD = keys.has('KeyD') || keys.has('ArrowRight');
+        const moveUp = keys.has('KeyE') || keys.has('Space');
+        const moveDn = keys.has('KeyQ') || keys.has('KeyC');
+        const speed = (keys.has('ShiftLeft') || keys.has('ShiftRight')) ? 18.0 : 6.5;
+
+        freeCam.getWorldDirection(fwd);
+        fwd.normalize();
+        right.crossVectors(fwd, up).normalize();
+
+        if (moveW) freeCam.position.addScaledVector(fwd, speed * dt);
+        if (moveS) freeCam.position.addScaledVector(fwd, -speed * dt);
+        if (moveD) freeCam.position.addScaledVector(right, speed * dt);
+        if (moveA) freeCam.position.addScaledVector(right, -speed * dt);
+        if (moveUp) freeCam.position.y += speed * dt;
+        if (moveDn) freeCam.position.y -= speed * dt;
+      }
+
+      const activeCam = (useBlenderCam && blenderCam) ? blenderCam : freeCam;
+      renderer.render(scene, activeCam);
+    }
+    animate();
+  </script>
+</body>
+</html>

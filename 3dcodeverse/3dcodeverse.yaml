@@ -1,0 +1,12 @@
+cache_dir: /mnt/images-ks3-hd/workspace/chenkaijin/Agent_tryout/3dcodeverse/.cache/codeverse3d
+ray_engine: numpy
+binaries:
+  blender: /mnt/images-ks3-hd/workspace/chenkaijin/Agent_tryout/3dcodeverse/.bin/blender52/blender
+  node: /mnt/images-ks3-hd/workspace/chenkaijin/Agent_tryout/Xiaomi-World/.bin/node/bin/node
+render:
+  gpu: "off"
+  blender_device: gpu
+  blender_samples: 32
+  blender_frame_time_limit_s: 30.0
+limits:
+  render_timeout_s: 600
