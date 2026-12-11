@@ -7,13 +7,16 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from coworld.adapters.flux import LocalFlux
+from coworld.adapters.wan import WanVace
 from coworld.case_import import load_case
-from coworld.workspace import config, filehash, write
+from coworld.workspace import Failure, config, filehash, write
 
 
 NATIVE = "42677226a856f645304439f7f28a0529cfa028f5"
 RENDERER = "55d00d059d6d57a71eae9b73eccb910e773d6166"
 MODEL = "nxai/gpt-6.2-astra"
+WAN_SOURCE = "11d35765586ea69455b97a0df07cc7bd116b2586951ba71472e7a19b3258739f"
 
 
 def git(path, *args):
@@ -29,12 +32,47 @@ def pinned(path, expected=None):
     return commit
 
 
+def configure_local_media(cfg, media_python, media_weights, wan_dependencies):
+    if not os.access(media_python, os.X_OK):
+        raise SystemExit(f"Media Python is unavailable at {media_python}; pass --media-python.")
+    for executable in ("ffmpeg", "ffprobe"):
+        if not shutil.which(executable):
+            raise SystemExit(f"{executable} is required for the local video pipeline.")
+    weights = media_weights.resolve()
+    cfg["flux"].update(python=str(media_python.absolute()), weights=str(weights / "flux2-klein-4b"))
+    cfg["wan"].update(python=str(media_python.absolute()), weights=str(weights / "wan21-vace-1.3b"),
+                      repo="third_party/wan2.1",
+                      dependencies=str(wan_dependencies.resolve()) if wan_dependencies else None)
+    flux, wan = LocalFlux(cfg["flux"]), WanVace(cfg)
+    try:
+        provenance = {"flux": flux.preflight(), "wan": wan.preflight()}
+    except (Failure, OSError) as exc:
+        raise SystemExit(f"Local media preflight failed: {exc}") from exc
+    if provenance["wan"]["upstream_code_sha256"] != WAN_SOURCE:
+        raise SystemExit("Vendored Wan code does not match the pilot's source fingerprint.")
+
+    offline = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    wan_env = {**offline, "PYTHONPATH": os.pathsep.join(map(str, (*wan.dependencies, wan.repo)))}
+    for name, adapter, env in (("FLUX", flux, offline), ("Wan", wan, wan_env)):
+        try:
+            probe = subprocess.run([adapter.python, adapter.worker, "--help"], env=env, capture_output=True,
+                                   text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(f"{name} runtime import failed: {exc}") from exc
+        if probe.returncode:
+            raise SystemExit(f"{name} runtime import failed:\n{probe.stderr[-2000:]}")
+    return provenance
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, required=True, help="Pinned native 3DCodeVerse checkout")
     parser.add_argument("--native-python", type=Path, required=True, help="Its installed Python executable")
     parser.add_argument("--run", required=True, help="Name of a new run folder")
     parser.add_argument("--local-media", action="store_true", help="Enable the locked local FLUX and Wan adapters")
+    parser.add_argument("--media-python", type=Path, default=Path(".venv-media/bin/python"))
+    parser.add_argument("--media-weights", type=Path, default=Path("vendor/weights"))
+    parser.add_argument("--wan-dependencies", type=Path, help="Optional extra Wan package directory")
     args = parser.parse_args()
     if args.run in ("", ".", "..") or Path(args.run).name != args.run:
         raise SystemExit("--run must be a single run-directory name")
@@ -76,9 +114,13 @@ def main():
     cfg["budgets"].update(tokens=2**62, model_calls=20)
     cfg["whole_scene_repairs"] = 1
     cfg["review_layout_media"] = args.local_media
-    if not args.local_media:
+    if args.local_media:
+        media_provenance = configure_local_media(cfg, args.media_python, args.media_weights, args.wan_dependencies)
+    else:
         cfg["layout_proposals"] = []
-    inputs = sorted(p for area in ("src/coworld", "runtime", "configs") for p in Path(area).rglob("*")
+        media_provenance = None
+    inputs = sorted(p for area in ("src/coworld", "runtime", "configs", "third_party/wan2.1")
+                    for p in Path(area).rglob("*")
                     if p.is_file() and "__pycache__" not in p.parts)
     protocol.update(status="frozen", scope="preliminary", groups=1, configuration=cfg,
                     implementation={str(p): filehash(p) for p in inputs},
@@ -96,6 +138,7 @@ def main():
         "gateway_base_url": os.environ.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/"),
         "wrapper_sha256": filehash(wrapper),
         "local_media_enabled": args.local_media,
+        "local_media_provenance": media_provenance,
     }
     run.mkdir(parents=True, exist_ok=False)
     write(run / "frozen.json", protocol)

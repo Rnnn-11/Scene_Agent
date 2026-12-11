@@ -17,7 +17,8 @@ class WanVace:
         self.repo = Path(self.p["repo"]).resolve()
         self.worker = Path("runtime/wan/coastal_smoke.py").resolve()
         self.python = Path(self.p["python"]).absolute()
-        self.dependencies = Path(self.p["dependencies"]).resolve()
+        extra = self.p.get("dependencies")
+        self.dependencies = (Path(extra).resolve(),) if extra else ()
         self.verified = None
 
     def gpu(self):
@@ -59,7 +60,7 @@ class WanVace:
         if not (
             self.python.is_file()
             and (self.repo / "wan/vace.py").is_file()
-            and self.dependencies.is_dir()
+            and all(path.is_dir() for path in self.dependencies)
         ):
             raise Failure("blocked_live", "Wan local runtime is incomplete")
         pin = read(self.pin)
@@ -142,7 +143,7 @@ class WanVace:
                 "OMP_NUM_THREADS": "8",
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                 "HF_HUB_OFFLINE": "1",
-                "PYTHONPATH": os.pathsep.join(map(str, (self.dependencies, self.repo))),
+                "PYTHONPATH": os.pathsep.join(map(str, (*self.dependencies, self.repo))),
             }
             args = [
                 self.python,
