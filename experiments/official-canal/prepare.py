@@ -117,7 +117,7 @@ def configure_local_media(
     for name, adapter, env in (("FLUX", flux, offline), ("Wan", wan, wan_env)):
         try:
             probe = subprocess.run([adapter.python, adapter.worker, "--help"], env=env, capture_output=True,
-                                   text=True, timeout=120)
+                                   text=True, timeout=360)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SystemExit(f"{name} runtime import failed: {exc}") from exc
         if probe.returncode:

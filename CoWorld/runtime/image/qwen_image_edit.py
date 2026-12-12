@@ -3,8 +3,14 @@
 import argparse
 import inspect
 import json
+import sys
 import time
 from pathlib import Path
+
+# Keep remote/FUSE mount paths behind local site-packages so heavy imports avoid FUSE stat storms.
+sys.path[:] = [p for p in sys.path if not p.startswith("/mnt/")] + [
+    p for p in sys.path if p.startswith("/mnt/")
+]
 
 import diffusers
 import torch

@@ -3,11 +3,17 @@
 import argparse
 import json
 import logging
+import sys
 import time
 from copy import copy
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+
+# Keep remote/FUSE mount paths behind local site-packages so heavy imports avoid FUSE stat storms.
+sys.path[:] = [p for p in sys.path if not p.startswith("/mnt/")] + [
+    p for p in sys.path if p.startswith("/mnt/")
+]
 
 import torch
 
