@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from coworld.adapters.wan import WanVace
+from coworld.adapters.wan import WanText2Video, WanVace
 from coworld.workspace import Failure
 
 
@@ -110,3 +110,38 @@ def test_wan_verifies_shared_weight_symlink(tmp_path):
     with pytest.raises(Failure) as failure:
         WanVace({"wan": adapter.p}).preflight()
     assert failure.value.code == "weight_hash"
+
+
+def test_wan_t2v_preflight_requires_text2video_and_verifies_hash(tmp_path):
+    from coworld.workspace import filehash, write
+
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    model = weights / "diffusion_pytorch_model.safetensors"
+    model.write_bytes(b"wan-t2v-weights")
+    lock = tmp_path / "lock.json"
+    write(
+        lock,
+        {
+            "files": {"diffusion_pytorch_model.safetensors": filehash(model)},
+            "revision": "t2v-rev",
+            "repo": "Wan-AI/Wan2.1-T2V-1.3B",
+        },
+    )
+    repo = tmp_path / "repo"
+    (repo / "wan").mkdir(parents=True)
+    (repo / "wan/text2video.py").write_text("# pinned t2v")
+    adapter = WanText2Video(
+        {
+            "wan": {
+                "weights": str(weights),
+                "lock": str(lock),
+                "repo": str(repo),
+                "python": sys.executable,
+                "dependencies": str(tmp_path),
+            }
+        }
+    )
+    assert adapter.profile_name == "wan21-t2v-1.3b"
+    assert adapter.worker.name == "t2v_worker.py"
+    assert adapter.preflight()["revision"] == "t2v-rev"

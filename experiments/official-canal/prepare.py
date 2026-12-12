@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 from coworld.adapters.flux import LocalFlux
-from coworld.adapters.wan import WanVace
+from coworld.adapters.wan import WanText2Video, WanVace
 from coworld.case_import import load_case
 from coworld.workspace import Failure, config, filehash, write
 
@@ -32,13 +32,42 @@ def pinned(path, expected=None):
     return commit
 
 
-def configure_local_media(cfg, media_python, media_weights, wan_dependencies):
+def configure_local_media(cfg, media_python, media_weights, wan_dependencies, media_profile="flux-wan-vace"):
     if not os.access(media_python, os.X_OK):
         raise SystemExit(f"Media Python is unavailable at {media_python}; pass --media-python.")
     for executable in ("ffmpeg", "ffprobe"):
         if not shutil.which(executable):
             raise SystemExit(f"{executable} is required for the local video pipeline.")
     weights = media_weights.resolve()
+    offline = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    if media_profile == "wan-t2v":
+        t2v_weights = weights if (weights / "diffusion_pytorch_model.safetensors").is_file() else weights / "wan21-t2v-1.3b"
+        cfg["video"] = {"backend": "wan_t2v"}
+        cfg["layout_proposals"] = ["video"]
+        cfg["wan"].update(
+            python=str(media_python.absolute()),
+            weights=str(t2v_weights),
+            lock="configs/wan21-t2v-1.3b.lock.json",
+            repo="third_party/wan2.1",
+            dependencies=str(wan_dependencies.resolve()) if wan_dependencies else None,
+        )
+        wan = WanText2Video(cfg)
+        try:
+            wan_prov = wan.preflight()
+        except (Failure, OSError) as exc:
+            raise SystemExit(f"Local media preflight failed: {exc}") from exc
+        if wan_prov["upstream_code_sha256"] != WAN_SOURCE:
+            raise SystemExit("Vendored Wan code does not match the pilot's source fingerprint.")
+        wan_env = {**offline, "PYTHONPATH": os.pathsep.join(map(str, (*wan.dependencies, wan.repo)))}
+        try:
+            probe = subprocess.run([wan.python, wan.worker, "--help"], env=wan_env, capture_output=True,
+                                   text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(f"Wan T2V runtime import failed: {exc}") from exc
+        if probe.returncode:
+            raise SystemExit(f"Wan T2V runtime import failed:\n{probe.stderr[-2000:]}")
+        return {"wan_t2v": wan_prov}
+
     cfg["flux"].update(python=str(media_python.absolute()), weights=str(weights / "flux2-klein-4b"))
     cfg["wan"].update(python=str(media_python.absolute()), weights=str(weights / "wan21-vace-1.3b"),
                       repo="third_party/wan2.1",
@@ -51,7 +80,6 @@ def configure_local_media(cfg, media_python, media_weights, wan_dependencies):
     if provenance["wan"]["upstream_code_sha256"] != WAN_SOURCE:
         raise SystemExit("Vendored Wan code does not match the pilot's source fingerprint.")
 
-    offline = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
     wan_env = {**offline, "PYTHONPATH": os.pathsep.join(map(str, (*wan.dependencies, wan.repo)))}
     for name, adapter, env in (("FLUX", flux, offline), ("Wan", wan, wan_env)):
         try:
@@ -69,7 +97,9 @@ def main():
     parser.add_argument("--native", type=Path, required=True, help="Pinned native 3DCodeVerse checkout")
     parser.add_argument("--native-python", type=Path, required=True, help="Its installed Python executable")
     parser.add_argument("--run", required=True, help="Name of a new run folder")
-    parser.add_argument("--local-media", action="store_true", help="Enable the locked local FLUX and Wan adapters")
+    parser.add_argument("--local-media", action="store_true", help="Enable the locked local media adapters")
+    parser.add_argument("--media-profile", choices=("flux-wan-vace", "wan-t2v"), default="flux-wan-vace",
+                        help="Select which locked local media stack to freeze")
     parser.add_argument("--media-python", type=Path, default=Path(".venv-media/bin/python"))
     parser.add_argument("--media-weights", type=Path, default=Path("vendor/weights"))
     parser.add_argument("--wan-dependencies", type=Path, help="Optional extra Wan package directory")
@@ -115,7 +145,9 @@ def main():
     cfg["whole_scene_repairs"] = 1
     cfg["review_layout_media"] = args.local_media
     if args.local_media:
-        media_provenance = configure_local_media(cfg, args.media_python, args.media_weights, args.wan_dependencies)
+        media_provenance = configure_local_media(
+            cfg, args.media_python, args.media_weights, args.wan_dependencies, args.media_profile
+        )
     else:
         cfg["layout_proposals"] = []
         media_provenance = None
@@ -138,6 +170,7 @@ def main():
         "gateway_base_url": os.environ.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/"),
         "wrapper_sha256": filehash(wrapper),
         "local_media_enabled": args.local_media,
+        "local_media_profile": args.media_profile if args.local_media else None,
         "local_media_provenance": media_provenance,
     }
     run.mkdir(parents=True, exist_ok=False)

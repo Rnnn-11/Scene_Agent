@@ -9,13 +9,15 @@ from ..workspace import Failure, canonical, digest, filehash, lock, read
 
 class WanVace:
     profile_name = "wan21-vace-1.3b"
+    required_entry = "wan/vace.py"
+    worker_rel = "runtime/wan/coastal_smoke.py"
 
     def __init__(self, cfg):
         self.p = cfg["wan"]
         self.weights = Path(self.p["weights"]).resolve()
         self.pin = Path(self.p["lock"])
         self.repo = Path(self.p["repo"]).resolve()
-        self.worker = Path("runtime/wan/coastal_smoke.py").resolve()
+        self.worker = Path(self.worker_rel).resolve()
         self.python = Path(self.p["python"]).absolute()
         extra = self.p.get("dependencies")
         self.dependencies = (Path(extra).resolve(),) if extra else ()
@@ -59,7 +61,7 @@ class WanVace:
             return self.verified
         if not (
             self.python.is_file()
-            and (self.repo / "wan/vace.py").is_file()
+            and (self.repo / self.required_entry).is_file()
             and all(path.is_dir() for path in self.dependencies)
         ):
             raise Failure("blocked_live", "Wan local runtime is incomplete")
@@ -180,4 +182,63 @@ class WanVace:
             "elapsed_s": metrics["wall_s"],
             "condition_sha256": filehash(condition),
             "source_frame_indices": source_indices,
+        }
+
+
+class WanText2Video(WanVace):
+    profile_name = "wan21-t2v-1.3b"
+    required_entry = "wan/text2video.py"
+    worker_rel = "runtime/wan/t2v_worker.py"
+
+    def generate(self, frame, prompt, output, first, seed, source_frames):
+        verified = self.preflight()
+        prompt_file = output.with_name("input-prompt.txt")
+        prompt_file.write_text(prompt, encoding="utf-8")
+        with lock(Path("runs/.wan.lock")), output.with_suffix(".log").open("w") as log:
+            env = {
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": self.gpu(),
+                "OMP_NUM_THREADS": "8",
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "PYTHONPATH": os.pathsep.join(map(str, (*self.dependencies, self.repo))),
+            }
+            args = [
+                self.python,
+                "-u",
+                self.worker,
+                "--weights",
+                self.weights,
+                "--out",
+                output,
+                "--prompt",
+                prompt_file,
+                "--width",
+                str(self.p["width"]),
+                "--height",
+                str(self.p["height"]),
+                "--frames",
+                str(self.p["frames"]),
+                "--fps",
+                str(self.p.get("fps", 16)),
+                "--steps",
+                str(self.p["steps"]),
+                "--seed",
+                str(seed),
+            ]
+            subprocess.run(
+                args,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=self.p["timeout_s"],
+                check=True,
+            )
+        metrics = read(output.with_name("metrics.json"))
+        return {
+            **metrics,
+            "model_revision": verified["revision"],
+            "seed_used": metrics["seed"],
+            "elapsed_s": metrics["wall_s"],
         }

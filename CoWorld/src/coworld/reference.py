@@ -11,7 +11,7 @@ from .adapters.codex import CodexAgent
 from .adapters.flux import LocalFlux
 from .adapters.image_api import ImageAPI
 from .adapters.solar import Solar
-from .adapters.wan import WanVace
+from .adapters.wan import WanText2Video, WanVace
 from .capture import media_ref, video_probe
 from .contracts import ReferenceResult
 from .evidence import anchor_alignment, contact_sheet
@@ -56,6 +56,8 @@ def sample_video(clip, folder, frames):
 
 
 def video_adapter(cfg, backend="live-stack"):
+    if backend == "live-stack" and cfg.get("video", {}).get("backend") == "wan_t2v":
+        return WanText2Video(cfg), "wan"
     if backend == "live-stack" and cfg.get("video", {}).get("backend") == "wan":
         return WanVace(cfg), "wan"
     return Solar(cfg), "solar_profile"
