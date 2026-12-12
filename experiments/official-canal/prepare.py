@@ -57,6 +57,7 @@ def configure_local_media(
             lock="configs/wan21-t2v-1.3b.lock.json",
             repo="third_party/wan2.1",
             dependencies=str(wan_dependencies.resolve()) if wan_dependencies else None,
+            timeout_s=900,
         )
         wan = WanText2Video(cfg)
         probes = [("Wan T2V", wan, {**offline, "PYTHONPATH": os.pathsep.join(map(str, (*wan.dependencies, wan.repo)))})]
@@ -94,7 +95,7 @@ def configure_local_media(
         for name, adapter, env in probes:
             try:
                 probe = subprocess.run([adapter.python, adapter.worker, "--help"], env=env, capture_output=True,
-                                       text=True, timeout=120)
+                                       text=True, timeout=480)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise SystemExit(f"{name} runtime import failed: {exc}") from exc
             if probe.returncode:
