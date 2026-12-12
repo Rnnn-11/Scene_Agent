@@ -78,3 +78,27 @@ Path(a.metrics).write_text(json.dumps({"seed_used": int(a.seed), "device": a.dev
         "charged_usd": 0,
         "geometry_eligible": False,
     }
+
+
+def test_qwen_image_edit_preflight_verifies_components(tmp_path):
+    from coworld.adapters.qwen_image import LocalQwenImageEdit
+    from coworld.workspace import write
+
+    weights = tmp_path / "Qwen-Image-Edit"
+    weights.mkdir()
+    write(weights / "model_index.json", {"_class_name": "QwenImageEditPipeline"})
+    for comp in ("processor", "scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+        cdir = weights / comp
+        cdir.mkdir()
+        write(cdir / "config.json", {"component": comp})
+    adapter = LocalQwenImageEdit(
+        {
+            "python": sys.executable,
+            "weights": str(weights),
+            "timeout_s": 900,
+        }
+    )
+    prov = adapter.preflight()
+    assert prov["class_name"] == "QwenImageEditPipeline"
+    assert prov["repo"] == "Qwen/Qwen-Image-Edit"
+    assert len(prov["manifest_sha256"]) == 64

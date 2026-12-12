@@ -10,6 +10,7 @@ from PIL import Image, ImageEnhance
 from .adapters.codex import CodexAgent
 from .adapters.flux import LocalFlux
 from .adapters.image_api import ImageAPI
+from .adapters.qwen_image import LocalQwenImageEdit
 from .adapters.solar import Solar
 from .adapters.wan import WanText2Video, WanVace
 from .capture import media_ref, video_probe
@@ -81,22 +82,36 @@ def generate(run, decision, arm, capdir, out, cfg, backend, live=False):
                 backend == "flux"
                 or (backend == "live-stack" and cfg["image"].get("backend") == "flux")
             )
-            no_provider_charge = backend == "fixture" or local_flux or not is_image
+            local_qwen_image = is_image and (
+                backend == "live-stack"
+                and cfg["image"].get("backend") == "qwen_image_edit"
+            )
+            no_provider_charge = (
+                backend == "fixture" or local_flux or local_qwen_image or not is_image
+            )
             video, video_config = video_adapter(cfg, backend)
             adapter = (
-                LocalFlux(cfg["flux"])
-                if local_flux
-                else (ImageAPI(cfg["image"]) if is_image else video)
+                LocalQwenImageEdit(cfg["qwen_image"])
+                if local_qwen_image
+                else (
+                    LocalFlux(cfg["flux"])
+                    if local_flux
+                    else (ImageAPI(cfg["image"]) if is_image else video)
+                )
             )
             profile = (
                 "fixture-" + mode
                 if backend == "fixture"
                 else (
-                    "flux-klein-local"
-                    if local_flux
-                    else cfg["image"]["profile"]
-                    if is_image
-                    else adapter.profile_name
+                    "qwen-image-edit-local"
+                    if local_qwen_image
+                    else (
+                        "flux-klein-local"
+                        if local_flux
+                        else cfg["image"]["profile"]
+                        if is_image
+                        else adapter.profile_name
+                    )
                 )
             )
             ref = cap["passes"][q.views[0] if is_image else "structure.mp4"]

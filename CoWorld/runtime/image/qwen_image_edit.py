@@ -1,0 +1,95 @@
+"""Isolated CUDA worker for local Qwen-Image-Edit concept generation."""
+
+import argparse
+import inspect
+import json
+import time
+from pathlib import Path
+
+import diffusers
+import torch
+import transformers
+from diffusers import QwenImageEditPipeline
+from PIL import Image
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for name in ("weights", "image", "prompt", "out", "metrics"):
+        p.add_argument(f"--{name}", type=Path, required=True)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--steps", type=int, default=28)
+    p.add_argument("--seed", type=int, default=0)
+    args = p.parse_args()
+    began = time.monotonic()
+    if args.device == "auto":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable")
+        best = max(
+            range(torch.cuda.device_count()),
+            key=lambda i: torch.cuda.mem_get_info(i)[0],
+        )
+        device = torch.device(f"cuda:{best}")
+    else:
+        device = torch.device(args.device)
+    torch.cuda.set_device(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    with Image.open(args.image) as source:
+        image = source.convert("RGB")
+    pipe = QwenImageEditPipeline.from_pretrained(
+        args.weights,
+        torch_dtype=torch.bfloat16,
+        local_files_only=True,
+    )
+    if hasattr(pipe, "enable_model_cpu_offload"):
+        pipe.enable_model_cpu_offload(gpu_id=device.index or 0)
+    else:
+        pipe.to(device)
+    loaded = time.monotonic()
+
+    call_params = inspect.signature(pipe.__call__).parameters
+    kwargs = {
+        "image": image,
+        "prompt": args.prompt.read_text(encoding="utf-8").strip(),
+        "num_inference_steps": args.steps,
+        "generator": torch.Generator("cpu").manual_seed(args.seed),
+    }
+    if "negative_prompt" in call_params:
+        kwargs["negative_prompt"] = " "
+    if "true_cfg_scale" in call_params:
+        kwargs["true_cfg_scale"] = 4.0
+    elif "guidance_scale" in call_params:
+        kwargs["guidance_scale"] = 4.0
+    if "height" in call_params and "width" in call_params:
+        kwargs["height"] = image.height
+        kwargs["width"] = image.width
+
+    with torch.inference_mode():
+        result = pipe(**kwargs).images[0].convert("RGB")
+    if result.size != image.size:
+        result = result.resize(image.size, Image.Resampling.LANCZOS)
+    result.save(args.out)
+    args.metrics.write_text(
+        json.dumps(
+            {
+                "torch": torch.__version__,
+                "diffusers": diffusers.__version__,
+                "transformers": transformers.__version__,
+                "seed_used": args.seed,
+                "size": list(result.size),
+                "steps": args.steps,
+                "gpu": torch.cuda.get_device_name(device),
+                "peak_allocated_mib": torch.cuda.max_memory_allocated(device) / 2**20,
+                "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 2**20,
+                "load_s": loaded - began,
+                "inference_s": time.monotonic() - loaded,
+                "elapsed_s": time.monotonic() - began,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    main()
