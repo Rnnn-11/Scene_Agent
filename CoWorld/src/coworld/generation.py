@@ -1,5 +1,6 @@
 """Resumable free-prompt construction using existing native probes and snapshots."""
 import shutil
+import subprocess
 from pathlib import Path
 
 from .adapters.codex import CodexAgent
@@ -183,11 +184,13 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                 try:
                     agent.invoke('scene_build' if not attempt or alternative else 'scene_repair', ws,
                                  run / f'calls/build-{attempt}', payload, images=reference_images, edit=True)
-                except Failure as exc:
-                    if exc.code != 'budget_exceeded' or not state.candidates:
+                except (Failure, subprocess.TimeoutExpired) as exc:
+                    budget_stop = isinstance(exc, Failure) and exc.code == 'budget_exceeded' and bool(state.candidates)
+                    alt_stop = alternative and bool(eligible)
+                    if not (budget_stop or alt_stop):
                         raise
                     write(search_stop, {
-                        'code': exc.code, 'detail': str(exc), 'stage': build_stage,
+                        'code': getattr(exc, 'code', type(exc).__name__), 'detail': str(exc), 'stage': build_stage,
                         'validated_revisions': state.candidates, 'eligible_revisions': list(eligible),
                     })
                     complete(stop_stage, [search_stop])
