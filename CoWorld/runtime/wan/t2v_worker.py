@@ -50,6 +50,8 @@ def main():
         raise ValueError(f"Wan T2V requires 4n+1 frames >= 5, got {args.frames}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     torch.cuda.set_device(0)
+    # Some container cuDNN builds fail conv3d initialization (CUDNN_STATUS_NOT_INITIALIZED).
+    torch.backends.cudnn.enabled = False
     torch.cuda.reset_peak_memory_stats()
     started = time.monotonic()
     free_mib = torch.cuda.mem_get_info()[0] / 2**20

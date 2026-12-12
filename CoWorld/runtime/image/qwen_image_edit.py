@@ -39,7 +39,11 @@ def main():
     else:
         device = torch.device(args.device)
     torch.cuda.set_device(device)
+    # Some container cuDNN builds fail conv initialization (CUDNN_STATUS_NOT_INITIALIZED).
+    torch.backends.cudnn.enabled = False
     torch.cuda.reset_peak_memory_stats(device)
+    free_mib = torch.cuda.mem_get_info(device)[0] / 2**20
+    print(f"[qwen-image-edit] device={device} free_mib={free_mib:.0f}", flush=True)
     with Image.open(args.image) as source:
         image = source.convert("RGB")
     pipe = QwenImageEditPipeline.from_pretrained(
@@ -47,11 +51,17 @@ def main():
         torch_dtype=torch.bfloat16,
         local_files_only=True,
     )
-    if hasattr(pipe, "enable_model_cpu_offload"):
-        pipe.enable_model_cpu_offload(gpu_id=device.index or 0)
-    else:
+    if free_mib >= 62000 or not hasattr(pipe, "enable_model_cpu_offload"):
         pipe.to(device)
+        offload_mode = "gpu"
+    else:
+        pipe.enable_model_cpu_offload(gpu_id=device.index or 0)
+        offload_mode = "cpu_offload"
     loaded = time.monotonic()
+    print(
+        f"[qwen-image-edit] loaded in {loaded - began:.1f}s ({offload_mode}), starting {args.steps} steps",
+        flush=True,
+    )
 
     call_params = inspect.signature(pipe.__call__).parameters
     kwargs = {
