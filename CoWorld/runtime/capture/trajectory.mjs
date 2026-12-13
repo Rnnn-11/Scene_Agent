@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {launchCaptureBrowser} from './browser.mjs';
 
 const [workspace, defaultRuntime, output, probeFile] = process.argv.slice(2);
 const runtime = process.env.C3D_RUNTIME_JS || defaultRuntime;
@@ -24,7 +25,7 @@ const host = await serveDirs({
 let browser;
 let page;
 try {
-  browser = await launchBrowser();
+  browser = await launchCaptureBrowser(launchBrowser, runtime);
   page = await browser.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request', request => request.url().startsWith(host.base + '/') ||

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {launchCaptureBrowser} from './browser.mjs';
 const [ws,out,defaultRuntime,planPath]=process.argv.slice(2);
 const rt=process.env.C3D_RUNTIME_JS || defaultRuntime;
 const plan=JSON.parse(await fs.readFile(planPath));
@@ -10,7 +11,7 @@ const host=await serveDirs({mounts:{'/src/':path.join(ws,'src'),'/assets/':path.
   routes:{'/host':{body:html,type:'text/html'},'/capture.mjs':{body:await fs.readFile(new URL('./frame_host.mjs',import.meta.url)),type:'text/javascript'}}});
 let runner,page;
 try {
-  runner=await launchBrowser(); page=await runner.browser.newPage();
+  runner=await launchCaptureBrowser(launchBrowser, rt); page=await runner.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request',req=>req.url().startsWith(host.base+'/') || req.url().startsWith('data:') ? req.continue() : req.abort());
   await page.goto(host.base+'/host');

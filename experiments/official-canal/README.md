@@ -68,3 +68,12 @@ RUN=official-canal-xiaomi-media-01
 ```
 
 如果 Wan 的部分 Python 包安装在独立目录，追加 `--wan-dependencies /actual/path/to/packages`。冻结时会校验两份权重清单中的每个文件、Wan 源码哈希和两个工作脚本的依赖导入。冻结成功后，使用上一节的两条运行命令和汇总命令，并令 `PROTOCOL="runs/$RUN/frozen.json"`。
+
+## 恢复期间检查 Chrome
+
+在 `CoWorld/` 下设置庭园测试使用的 `C3D_RUNTIME_JS` 和 `C3D_PYTHON`。单独运行
+`bash ../experiments/official-canal/recover.sh --browser-check` 可检查浏览器启动、WebGL2 绘制和像素读回，无需模型凭据，也不读写实验状态。
+
+`recover.sh --live` 会先执行同一检查。出现 `BROWSER CHECK OK` 后才进入恢复流程。若 Puppeteer 缓存在 `/mnt/` 下且使用默认的 Linux Chrome 安装结构，脚本会将选定版本和可用的依赖库临时复制到本机 `/tmp`，退出时清理这份副本。已指定的 `PUPPETEER_EXECUTABLE_PATH` 优先，脚本不会替换它。
+
+恢复时，CoWorld 采集和轨迹记录的 Chrome 启动等待默认为 120 秒。可通过 `COWORLD_CHROME_TIMEOUT_MS` 调整，取值范围为 1 到 180000 毫秒。原生上游的超时参数、评分条件和模型预算保持原值。
