@@ -50,11 +50,11 @@ prepare_browser() {
 }
 
 for arg in "$@"; do
-  if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check || "$arg" == --native-clean ]]; then
+  if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check || "$arg" == --native-clean || "$arg" == --resume-judge ]]; then
     legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
     export MIFY_CODEX_BIN="${MIFY_CODEX_BIN:-$legacy/Xiaomi-World/.bin/node/bin/codex}"
     export PATH="$tools_dir/bin:$(dirname "$MIFY_CODEX_BIN"):$PATH"
-    if [[ "$arg" != --native-check && "$*" != --native-clean ]]; then prepare_browser; fi
+    if [[ "$arg" != --native-check && "$*" != --native-clean && "$*" != --resume-judge ]]; then prepare_browser; fi
     if [[ "$arg" == --browser-check ]]; then exit 0; fi
     export MIFY_RESPONSES_BASE_URL="${MIFY_RESPONSES_BASE_URL:-http://model.mify.ai.srv/v1}"
     if [[ -z ${XM_API_KEY:-} ]]; then
@@ -73,14 +73,19 @@ for arg in "$@"; do
 done
 
 case "$*" in
-  "--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live"|"--native-clean --pair --live"|"--evidence-pair --live"|"--evidence-repair --live")
+  "--resume-judge"|"--resume-judge --live"|"--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live"|"--native-clean --pair --live"|"--evidence-pair --live"|"--evidence-repair --live")
     stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
     echo "Frozen checkout $stage"
     git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
     ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
     ln -s "$PWD/runs" "$stage/CoWorld/runs"
-    if [[ "$1" == --native-clean || "$1" == --evidence-* ]]; then
+    if [[ "$1" == --native-clean || "$1" == --evidence-* || "$1" == --resume-judge ]]; then
       export CANAL_ADAPTER_COMMIT="$(git -C .. rev-parse HEAD)"
+      if [[ "$1" == --resume-judge ]]; then
+        # Keep the exact code that produced the submitted scene and rating packet.
+        export CANAL_ADAPTER_COMMIT=3c3a7e484665eb585b8509bda14c2d19c31114ee
+        git -C .. archive HEAD -- experiments/official-canal/resume_judge.py | tar -x -C "$stage"
+      fi
       git -C .. archive "$CANAL_ADAPTER_COMMIT" -- \
         CoWorld/runtime/benchmark/native_runner.py CoWorld/src/coworld/comparison_run.py \
         CoWorld/src/coworld/temporal.py CoWorld/runtime/capture/{browser,trajectory}.mjs \
@@ -98,7 +103,10 @@ case "$*" in
     fi
     cd "$stage/CoWorld"
     export PYTHONPATH="$PWD/src"
-    if [[ "$1" == --native-clean || "$1" == --evidence-* ]]; then
+    if [[ "$1" == --resume-judge ]]; then
+      shift
+      "$C3D_PYTHON" -u "$tools_dir/resume_judge.py" "$@"
+    elif [[ "$1" == --native-clean || "$1" == --evidence-* ]]; then
       "$C3D_PYTHON" -u "$tools_dir/clean_native.py" "$@"
     elif [[ "$1" == --followup ]]; then
       "$C3D_PYTHON" -u "$tools_dir/followup.py" --live

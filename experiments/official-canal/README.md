@@ -114,3 +114,16 @@ RUN=official-canal-xiaomi-media-01
 新命令会等待原 followup 和 repair 的运行锁。布局请求在子进程超时计时前排队。串行入口在同一主机、同一用户的 /tmp 中加锁，每次只放行一个 Codex 会话，两次启动至少间隔 5 秒。原生 ChatModel 报 429 时冷却 60 秒，不额外重放请求。仍受上游总时间预算和共享网关限额影响。其他容器、旧版入口和 CLI 内部请求不受该会话锁控制。
 
 两侧均保留原图和 0–1.5 秒、60 Hz 的相机测试。近裁剪面另测 3×3 射线。新增河道俯视、两岸各四段、桥洞固定机位八个时刻（0 至 6 秒）。辅助镜头只用于检查内容和船的运动，相机和构图仍看原始镜头。按 Z 轴河道、接近零水位取景，计划包围盒仅指引用途。船体名称可能漏检，向上射线可能碰到其他几何体，离散采样也不能保证连续无穿模。缺证时保留未验证结果。每侧 timing/evidence.json 保存图片顺序、源文件哈希、轨迹摘要与附件清单。
+
+### 恢复 clean-01 的独立评分超时
+
+在 CoWorld 目录使用原来的 C3D_PYTHON、C3D_RUNTIME_JS 和 Mify 环境。适用于 3c3a7e4 的 clean-01 已选版、重开成功，且独立评委在写出终分前出现 TimeoutExpired 的情况。
+
+```bash
+bash ../experiments/official-canal/recover.sh --resume-judge
+bash ../experiments/official-canal/recover.sh --resume-judge --live
+```
+
+第一条只预检。第二条也会先核对原始协议、源码、提示词与各张图片的哈希。若原生评委已经输出答案，先用锁定的原生评分器处理该答案。否则原样提交已归档的评审包一次，再为已选定的 CoWorld 快照采集同协议证据、独立评审一次。两侧串行，新增调用的等待上限为每次 1200 秒。超时请求可能已计费，服务端计费信息未取得。已有有效评分会复用，新的未决调用不会静默重试。
+
+诊断结果写入 `runs/canal-native180-clean-01-judge-resume/diagnostic.json`。原始记录和内部选版均保留。此流程不会重新生成场景或重评原生 R01。
