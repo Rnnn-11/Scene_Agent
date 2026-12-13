@@ -89,3 +89,18 @@ RUN=official-canal-xiaomi-media-01
 会在 runs/canal-native180-repair-20261213-001750 下单独保存已组装源码、运行原生构建与修复、重开并独立评价。修复次数不超过凭据失败次数、原始修复预算和 3 次三者的最小值。构建和静态检查已通过时跳过编辑。独立评价最多调用一次。已有诊断目录会阻止重复执行。结果仅用于诊断，不替换原实验的提交或分数。
 
 新冻结的 Mify 原生运行会验证适配器哈希和网关地址。已运行或从旧提交启动的进程保持原有行为。原生生成、修复与渲染仍使用各自的环境变量过滤规则，只有经核对的模型适配器获得 Mify 凭据。
+
+## 从空目录重新运行小米 180 分钟原生诊断
+
+在 CoWorld 目录沿用上一次修复的 Python、浏览器和 Mify 环境。可先用
+`bash ../experiments/official-canal/recover.sh --native-clean`
+核对原题、冻结文件、原生版本和凭据传递。预检仅使用本机程序，不向网关发送请求。
+
+执行 `bash ../experiments/official-canal/recover.sh --native-clean --live` 会进行浏览器和上述预检，然后调用模型。
+入口从 `runs/canal-native180-20261213-001750` 读取原协议，在 8539e34 的基础上仅替换 5fbd670 的两份传输适配代码。
+3DCodeVerse 从空工作区生成一次运河小镇，原生预算为 180 分钟、最多两轮，随后独立评分。
+该命令不重跑 CoWorld。并行运行旧任务可能触发网关限流。
+
+结果位于 `runs/canal-native180-clean-01/diagnostic.json`。完整日志见同目录的
+`group-01/native/engine/native.log`。目标目录存在时拒绝再次启动，保留所有历史记录。
+本次只运行单侧，因此配对报告仍显示 incomplete，不能据此声明通过三组验收。

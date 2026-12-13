@@ -50,11 +50,11 @@ prepare_browser() {
 }
 
 for arg in "$@"; do
-  if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check ]]; then
+  if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check || "$arg" == --native-clean ]]; then
     legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
     export MIFY_CODEX_BIN="${MIFY_CODEX_BIN:-$legacy/Xiaomi-World/.bin/node/bin/codex}"
     export PATH="$tools_dir/bin:$(dirname "$MIFY_CODEX_BIN"):$PATH"
-    if [[ "$arg" != --native-check ]]; then prepare_browser; fi
+    if [[ "$arg" != --native-check && "$*" != --native-clean ]]; then prepare_browser; fi
     if [[ "$arg" == --browser-check ]]; then exit 0; fi
     export MIFY_RESPONSES_BASE_URL="${MIFY_RESPONSES_BASE_URL:-http://model.mify.ai.srv/v1}"
     if [[ -z ${XM_API_KEY:-} ]]; then
@@ -73,13 +73,17 @@ for arg in "$@"; do
 done
 
 case "$*" in
-  "--followup --live"|"--native-check"|"--native-repair --live")
+  "--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live")
     stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
     echo "Frozen checkout $stage"
     git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
     ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
     ln -s "$PWD/runs" "$stage/CoWorld/runs"
-    if [[ "$1" != --followup ]]; then
+    if [[ "$1" == --native-clean ]]; then
+      git -C .. archive 5fbd670d4cc6f2478ce19b9e1dfc51f9df87fe9f -- \
+        CoWorld/runtime/benchmark/native_runner.py CoWorld/src/coworld/comparison_run.py \
+        | tar -x -C "$stage"
+    elif [[ "$1" != --followup ]]; then
       # Use the same evaluator as the original pilot. Only the diagnostic
       # launcher and its credential adapter come from the updated checkout.
       for item in runtime/benchmark/{native_runner,repair_workspace}.py src/coworld/comparison_run.py; do
@@ -88,7 +92,10 @@ case "$*" in
     fi
     cd "$stage/CoWorld"
     export PYTHONPATH="$PWD/src"
-    if [[ "$1" == --followup ]]; then
+    if [[ "$1" == --native-clean ]]; then
+      shift
+      "$C3D_PYTHON" -u "$tools_dir/clean_native.py" "$@"
+    elif [[ "$1" == --followup ]]; then
       "$C3D_PYTHON" -u "$tools_dir/followup.py" --live
     else
       shift
