@@ -110,6 +110,54 @@ def test_model_timeout_durable_no_automatic_retry(tmp_path, cfg, monkeypatch):
     assert len(calls) == 1
 
 
+def test_timeout_recovery_binds_media_and_preserves_uncertain_charge(tmp_path, cfg, monkeypatch):
+    import sqlite3
+    import subprocess
+    from coworld.adapters.codex import CodexAgent
+    from coworld.generation import _timed_out_edit
+
+    write(tmp_path / 'case.json', {})
+    image = tmp_path / 'sample-000.png'
+    image.write_bytes(b'fixture')
+    log = tmp_path / 'calls/build-0'
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: 'test-cli')
+
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 1200)
+
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        CodexAgent(cfg, True).invoke('scene_build', tmp_path, log, {}, images=[image], edit=True)
+    assert _timed_out_edit(log, 'scene_build', [image], cfg)
+    with sqlite3.connect(tmp_path / 'ledger.sqlite') as db:
+        assert db.execute('SELECT status, tokens FROM agent_calls').fetchall() == [('uncertain', None)]
+    image.write_bytes(b'changed')
+    with pytest.raises(Failure, match='inputs changed'):
+        _timed_out_edit(log, 'scene_build', [image], cfg)
+    write(log / 'invocation.json', {'status': 'uncertain', 'error_type': 'KeyboardInterrupt'})
+    assert not _timed_out_edit(log, 'scene_build', [image], cfg)
+
+
+def test_timeout_isolation_rejects_missing_entry_and_modified_plan(tmp_path):
+    from coworld.generation import _isolate_timeout
+
+    plan = tmp_path / 'planning/workspace'
+    dest = tmp_path / 'candidates/c000'
+    ws = dest / 'workspace'
+    log = tmp_path / 'calls/build-0'
+    for name in ('spec.json', 'plan.json', 'scene-plan.json'):
+        write(ws / name, {})
+        write((tmp_path if name == 'scene-plan.json' else plan) / name, {})
+    with pytest.raises(Failure, match='no scene entry'):
+        _isolate_timeout(tmp_path, dest, log, plan)
+    (ws / 'src').mkdir()
+    (ws / 'src/scene.js').write_text('export function createScene() {}')
+    write(ws / 'plan.json', {'changed': True})
+    with pytest.raises(Failure, match='changed plan.json'):
+        _isolate_timeout(tmp_path, dest, log, plan)
+    assert not (dest / 'timeout.json').exists()
+
+
 def test_registered_case_bound_to_exact_prompt_and_requirements(tmp_path, cfg):
     run = tmp_path / 'registered'
     generate_scene(run, None, cfg, case_id='scn_hard_canal_town', prepare_only=True)

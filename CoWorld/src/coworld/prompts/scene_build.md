@@ -1,3 +1,5 @@
 Build the supplied free-text scene from spec.json, plan.json and scene-plan.json. Follow the supplied native Three.js contract. All scene objects must belong to the planned regions with stable unique userData.coworldId. Set userData.editPaths to dedicated source modules. Preserve both plans and spec.json. Deterministic animation and geometry. Honor purpose, edit granularity and all prompt requirements, not only aesthetics. Do not touch parent directories. Finish after writing the scene modules.
 
 Write a runnable scene entrypoint and minimal geometry for every required zone first. Confirm all required files are present before spending time on asset detailing. Prefer a small complete blockout to a partially written detailed scene.
+
+This is a source-writing call. The harness runs all checks and renders after you return. Do not start a browser, preview server, Puppeteer, WebGL/EGL probe, 3dcode, or any renderer. Do not search for installed tools or dependencies. Use only workspace file operations and brief static checks. Use snake_case asset filenames and export the planned build<PascalName> factories. Return immediately when the source is saved.
