@@ -77,3 +77,15 @@ RUN=official-canal-xiaomi-media-01
 `recover.sh --live` 会先执行同一检查。出现 `BROWSER CHECK OK` 后才进入恢复流程。若 Puppeteer 缓存在 `/mnt/` 下且使用默认的 Linux Chrome 安装结构，脚本会将选定版本和可用的依赖库临时复制到本机 `/tmp`，退出时清理这份副本。已指定的 `PUPPETEER_EXECUTABLE_PATH` 优先，脚本不会替换它。
 
 恢复时，CoWorld 采集和轨迹记录的 Chrome 启动等待默认为 120 秒。可通过 `COWORLD_CHROME_TIMEOUT_MS` 调整，取值范围为 1 到 180000 毫秒。原生上游的超时参数、评分条件和模型预算保持原值。
+
+## 小米原生修复调用失败后的诊断
+
+在 CoWorld 目录下使用原实验的 C3D_PYTHON、C3D_RUNTIME_JS 和 Mify 环境。运行
+`bash ../experiments/official-canal/recover.sh --native-check`
+检查本次 180 分钟实验的原生修复进程能否获得凭据，并输出 build.done 记录。该检查不调用模型，不测试网关余额或服务连通性。
+
+原生 benchmark/results.json 写出后，若原日志中确有 XM_API_KEY 导致的修复失败，
+`bash ../experiments/official-canal/recover.sh --native-repair --live`
+会在 runs/canal-native180-repair-20261213-001750 下单独保存已组装源码、运行原生构建与修复、重开并独立评价。修复次数不超过凭据失败次数、原始修复预算和 3 次三者的最小值。构建和静态检查已通过时跳过编辑。独立评价最多调用一次。已有诊断目录会阻止重复执行。结果仅用于诊断，不替换原实验的提交或分数。
+
+新冻结的 Mify 原生运行会验证适配器哈希和网关地址。已运行或从旧提交启动的进程保持原有行为。原生生成、修复与渲染仍使用各自的环境变量过滤规则，只有经核对的模型适配器获得 Mify 凭据。

@@ -5,9 +5,11 @@ The native stage graph, prompts, selection, and scorer are supplied by upstream.
 """
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -143,7 +145,50 @@ class CodexCLITransport:
             )
 
 
+def install_mify_agent():
+    """Give only the pinned Codex agent transport its provider credential.
+
+    Other launchers and generated scene processes retain upstream scrubbing.
+    """
+    expected = os.environ.get("COWORLD_MIFY_WRAPPER_SHA256")
+    if not expected:
+        return
+    from codeverse3d.agents import backends
+
+    wrapper = shutil.which("codex")
+    if not wrapper or hashlib.sha256(Path(wrapper).read_bytes()).hexdigest() != expected:
+        raise RuntimeError("Mify wrapper differs from frozen wrapper")
+    if not os.environ.get("XM_API_KEY", "").strip():
+        raise RuntimeError("Missing Mify credential in native parent")
+
+    if not Path(os.environ.get("MIFY_CODEX_BIN", "")).is_absolute():
+        raise RuntimeError("Missing absolute path to Mify Codex")
+
+    class MifyAgent(backends.CodexAgent):
+        def build_env(self, session):
+            env = super().build_env(session)
+            if not Path(self.binary).is_absolute() or Path(self.binary).resolve() != Path(wrapper).resolve():
+                raise RuntimeError("Unverified Mify agent executable")
+            for key in ("MIFY_CODEX_BIN", "MIFY_RESPONSES_BASE_URL", "XM_API_KEY"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+                else:
+                    env.pop(key, None)
+            env.pop("OPENAI_API_KEY", None)
+            env.pop("CODEX_API_KEY", None)
+            return env
+
+        def __init__(self, model, binary=None, reasoning_effort=None):
+            if binary and Path(binary).resolve() != Path(wrapper).resolve():
+                raise RuntimeError("Unexpected native agent override")
+            super().__init__(model, binary=str(Path(wrapper).resolve()), reasoning_effort=reasoning_effort)
+
+    # The pinned registry constructs its agent lazily from this module.
+    backends.CodexAgent = MifyAgent
+
+
 def install_transport():
+    install_mify_agent()
     original = registry.build_chat_model
 
     def build(model_id, **kwargs):

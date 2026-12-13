@@ -50,11 +50,11 @@ prepare_browser() {
 }
 
 for arg in "$@"; do
-  if [[ "$arg" == --live || "$arg" == --browser-check ]]; then
+  if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check ]]; then
     legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
     export MIFY_CODEX_BIN="${MIFY_CODEX_BIN:-$legacy/Xiaomi-World/.bin/node/bin/codex}"
     export PATH="$tools_dir/bin:$(dirname "$MIFY_CODEX_BIN"):$PATH"
-    prepare_browser
+    if [[ "$arg" != --native-check ]]; then prepare_browser; fi
     if [[ "$arg" == --browser-check ]]; then exit 0; fi
     export MIFY_RESPONSES_BASE_URL="${MIFY_RESPONSES_BASE_URL:-http://model.mify.ai.srv/v1}"
     if [[ -z ${XM_API_KEY:-} ]]; then
@@ -72,15 +72,28 @@ for arg in "$@"; do
   fi
 done
 
-if [[ "$*" == "--followup --live" ]]; then
-  stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
-  echo "Frozen checkout $stage"
-  git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
-  ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
-  ln -s "$PWD/runs" "$stage/CoWorld/runs"
-  cd "$stage/CoWorld"
-  export PYTHONPATH="$PWD/src"
-  "$C3D_PYTHON" -u "$tools_dir/followup.py" --live
-else
-  "$C3D_PYTHON" -u "$tools_dir/recover_timeout.py" "$@"
-fi
+case "$*" in
+  "--followup --live"|"--native-check"|"--native-repair --live")
+    stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
+    echo "Frozen checkout $stage"
+    git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
+    ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
+    ln -s "$PWD/runs" "$stage/CoWorld/runs"
+    if [[ "$1" != --followup ]]; then
+      # Use the same evaluator as the original pilot. Only the diagnostic
+      # launcher and its credential adapter come from the updated checkout.
+      for item in runtime/benchmark/{native_runner,repair_workspace}.py src/coworld/comparison_run.py; do
+        cp "$item" "$stage/CoWorld/$item"
+      done
+    fi
+    cd "$stage/CoWorld"
+    export PYTHONPATH="$PWD/src"
+    if [[ "$1" == --followup ]]; then
+      "$C3D_PYTHON" -u "$tools_dir/followup.py" --live
+    else
+      shift
+      "$C3D_PYTHON" -u "$tools_dir/repair_native.py" "$@"
+    fi
+    ;;
+  *) "$C3D_PYTHON" -u "$tools_dir/recover_timeout.py" "$@" ;;
+esac
