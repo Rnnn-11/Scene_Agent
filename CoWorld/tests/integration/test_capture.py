@@ -77,6 +77,38 @@ def test_fixed_depth_and_left_right(tmp_path, cfg):
     assert int(depth[0, 0]) == 0
 
 
+def test_survey_keeps_scene_identity_outside_zones(tmp_path, cfg, monkeypatch, capfd):
+    workspace = tmp_path / "town"
+    (workspace / "src").mkdir(parents=True)
+    entry = workspace / "src/scene.js"
+    fixture = Path("tests/fixtures/media/projection.js").read_text()
+    source = fixture.replace("const zone=", """
+      scene.userData.coworldId = 'last-light';
+      scene.userData.editPaths = ['src/scene.js'];
+      const zone=""").replace("mesh.name=id;", "mesh.name=id; mesh.userData.editPaths=['src/quay.js'];")
+    entry.write_text(source)
+    profile = dict(mode="survey", width=320, height=180, fps=24, frames=2)
+    monkeypatch.setenv("C3D_RUNTIME_JS", str((Path(cfg["verse"]) / "harness/runtime_js").resolve()))
+    capture = Capture({**cfg, "verse": str(tmp_path / "unused")})
+    output = tmp_path / "survey"
+    capture.export(workspace, output, "town", profile)
+    data = read(output / "registry.json")
+    assert data["environment"]["scene_id"] == "last-light"
+    assert data["target"] == "left"
+    assert [(row["object_id"], row["zone_id"], row["parent_id"]) for row in data["registry"]] == [
+        ("left", "Calibration", None), ("right", "Calibration", None)
+    ]
+    assert entry.read_text() == source
+    for label, broken, reason in [
+        ("duplicate", source.replace("'last-light'", "'left'"), "duplicate object ID left"),
+        ("orphan", source.replace("zone.add(mesh)", "scene.add(mesh)"), "missing zone left"),
+    ]:
+        entry.write_text(broken)
+        with pytest.raises(subprocess.CalledProcessError):
+            capture.export(workspace, tmp_path / label, label, profile)
+        assert reason in capfd.readouterr().err
+
+
 def test_survey_uses_authored_views_and_whole_scene_coverage(tmp_path, cfg):
     import shutil
 

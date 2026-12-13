@@ -43,6 +43,11 @@ export async function boot(plan) {
   update?.(0,0); scene.updateMatrixWorld(true);
   const rows=[], meshes=[], owners=new Map(), ids=new Map(), classes=new Map(), regions=new Map();
   const environment={object_id:'__environment__',parts:[],materials:[],triangles:0};
+  // The scene can carry its own stable ID above every zone. Keep that identity
+  // with the protected environment, outside the editable object and mask tables.
+  if(scene.userData.coworldId && !scene.userData.c3d_zone) {
+    environment.scene_id=scene.userData.coworldId;
+  }
   const geoCache=new Map(),matCache=new Map();
   const shapes=plan.measure_mesh_shape ? new Map() : null;
   const shapeCache=new Map();
@@ -57,9 +62,9 @@ export async function boot(plan) {
   }
   async function visit(n,owner,zone) {
     zone=n.userData.c3d_zone || zone;
-    if(n.userData.coworldId) {
+    if(n.userData.coworldId && !(n===scene && environment.scene_id)) {
       const id=n.userData.coworldId;
-      if(ids.has(id)) throw Error('duplicate object ID '+id);
+      if(ids.has(id) || id===environment.scene_id) throw Error('duplicate object ID '+id);
       if(!zone) throw Error('missing zone '+id);
       if(!regions.has(zone)) regions.set(zone,regions.size+1);
       if(!classes.has(n.name)) classes.set(n.name,classes.size+1);

@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-const [workspace, runtime, output, probeFile] = process.argv.slice(2);
+const [workspace, defaultRuntime, output, probeFile] = process.argv.slice(2);
+const runtime = process.env.C3D_RUNTIME_JS || defaultRuntime;
 if (!workspace || !runtime || !output) {
   throw new Error('usage: node trajectory.mjs WORKSPACE UPSTREAM_RUNTIME OUTPUT [PROBE_JSON]');
 }
@@ -23,7 +24,7 @@ const host = await serveDirs({
 let browser;
 let page;
 try {
-  browser = await launchBrowser({gpu: 'auto'});
+  browser = await launchBrowser();
   page = await browser.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request', request => request.url().startsWith(host.base + '/') ||
