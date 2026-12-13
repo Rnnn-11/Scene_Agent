@@ -68,3 +68,62 @@ RUN=official-canal-xiaomi-media-01
 ```
 
 如果 Wan 的部分 Python 包安装在独立目录，追加 `--wan-dependencies /actual/path/to/packages`。冻结时会校验两份权重清单中的每个文件、Wan 源码哈希和两个工作脚本的依赖导入。冻结成功后，使用上一节的两条运行命令和汇总命令，并令 `PROTOCOL="runs/$RUN/frozen.json"`。
+
+## 恢复期间检查 Chrome
+
+在 `CoWorld/` 下设置庭园测试使用的 `C3D_RUNTIME_JS` 和 `C3D_PYTHON`。单独运行
+`bash ../experiments/official-canal/recover.sh --browser-check` 可检查浏览器启动、WebGL2 绘制和像素读回，无需模型凭据，也不读写实验状态。
+
+`recover.sh --live` 会先执行同一检查。出现 `BROWSER CHECK OK` 后才进入恢复流程。若 Puppeteer 缓存在 `/mnt/` 下且使用默认的 Linux Chrome 安装结构，脚本会将选定版本和可用的依赖库临时复制到本机 `/tmp`，退出时清理这份副本。已指定的 `PUPPETEER_EXECUTABLE_PATH` 优先，脚本不会替换它。
+
+恢复时，CoWorld 采集和轨迹记录的 Chrome 启动等待默认为 120 秒。可通过 `COWORLD_CHROME_TIMEOUT_MS` 调整，取值范围为 1 到 180000 毫秒。原生上游的超时参数、评分条件和模型预算保持原值。
+
+## 小米原生修复调用失败后的诊断
+
+在 CoWorld 目录下使用原实验的 C3D_PYTHON、C3D_RUNTIME_JS 和 Mify 环境。运行
+`bash ../experiments/official-canal/recover.sh --native-check`
+检查本次 180 分钟实验的原生修复进程能否获得凭据，并输出 build.done 记录。该检查不调用模型，不测试网关余额或服务连通性。
+
+原生 benchmark/results.json 写出后，若原日志中确有 XM_API_KEY 导致的修复失败，
+`bash ../experiments/official-canal/recover.sh --native-repair --live`
+会在 runs/canal-native180-repair-20261213-001750 下单独保存已组装源码、运行原生构建与修复、重开并独立评价。修复次数不超过凭据失败次数、原始修复预算和 3 次三者的最小值。构建和静态检查已通过时跳过编辑。独立评价最多调用一次。已有诊断目录会阻止重复执行。结果仅用于诊断，不替换原实验的提交或分数。
+
+新冻结的 Mify 原生运行会验证适配器哈希和网关地址。已运行或从旧提交启动的进程保持原有行为。原生生成、修复与渲染仍使用各自的环境变量过滤规则，只有经核对的模型适配器获得 Mify 凭据。
+
+## 从空目录重新运行小米 180 分钟原生诊断
+
+在 CoWorld 目录沿用上一次修复的 Python、浏览器和 Mify 环境。可先用
+`bash ../experiments/official-canal/recover.sh --native-clean`
+核对原题、冻结文件、原生版本和凭据传递。预检仅使用本机程序，不向网关发送请求。
+
+执行 `bash ../experiments/official-canal/recover.sh --native-clean --live` 会进行浏览器和上述预检，然后调用模型。
+入口读取 `runs/canal-native180-20261213-001750` 的原始协议，以 8539e34 为基础，从当前提交提取凭据适配、串行队列和取证代码。实际文件哈希、版本和采样规则保存在新运行的 frozen.json。原生预算为 180 分钟、最多两轮，随后独立评分。结果位于 `runs/canal-native180-clean-01/diagnostic.json`，建模日志位于同目录的 `group-01/native/engine/native.log`。
+
+### 串行运行和补充证据
+
+在 CoWorld 目录按当前状态选一条命令。所有带 --live 的命令均可能产生模型费用。
+
+| 运行状态 | 命令 |
+| --- | --- |
+| 尚未启动新原生组，串行完成生成、终评和 CoWorld 补评 | `bash ../experiments/official-canal/recover.sh --native-clean --pair --live` |
+| 已有完成的 clean-01，仅做配对评审 | `bash ../experiments/official-canal/recover.sh --evidence-pair --live` |
+| 只对已修复的旧 180 分钟副本和 CoWorld 补评 | `bash ../experiments/official-canal/recover.sh --evidence-repair --live` |
+
+配对时 CoWorld 使用已选定的 4a8daeb6 快照。若 clean-01 已按相同协议取得终评，核验附件后直接复用该分数。否则按同一新版规则每侧最多调用一次独立评委。新结果保存到对应原生目录名加 `-evidence-v2/diagnostic.json`，列出 12 项验收结果和未四舍五入的分差。单侧生成目录中的 comparison-report.json 仍为 incomplete。原始结果不覆盖，已有目标目录会阻止重复启动。全部对照均为诊断用途。
+
+新命令会等待原 followup 和 repair 的运行锁。布局请求在子进程超时计时前排队。串行入口在同一主机、同一用户的 /tmp 中加锁，每次只放行一个 Codex 会话，两次启动至少间隔 5 秒。原生 ChatModel 报 429 时冷却 60 秒，不额外重放请求。仍受上游总时间预算和共享网关限额影响。其他容器、旧版入口和 CLI 内部请求不受该会话锁控制。
+
+两侧均保留原图和 0–1.5 秒、60 Hz 的相机测试。近裁剪面另测 3×3 射线。新增河道俯视、两岸各四段、桥洞固定机位八个时刻（0 至 6 秒）。辅助镜头只用于检查内容和船的运动，相机和构图仍看原始镜头。按 Z 轴河道、接近零水位取景，计划包围盒仅指引用途。船体名称可能漏检，向上射线可能碰到其他几何体，离散采样也不能保证连续无穿模。缺证时保留未验证结果。每侧 timing/evidence.json 保存图片顺序、源文件哈希、轨迹摘要与附件清单。
+
+### 恢复 clean-01 的独立评分超时
+
+在 CoWorld 目录使用原来的 C3D_PYTHON、C3D_RUNTIME_JS 和 Mify 环境。适用于 3c3a7e4 的 clean-01 已选版、重开成功，且独立评委在写出终分前出现 TimeoutExpired 的情况。
+
+```bash
+bash ../experiments/official-canal/recover.sh --resume-judge
+bash ../experiments/official-canal/recover.sh --resume-judge --live
+```
+
+第一条只预检。第二条也会先核对原始协议、源码、提示词与各张图片的哈希。若原生评委已经输出答案，先用锁定的原生评分器处理该答案。否则原样提交已归档的评审包一次，再为已选定的 CoWorld 快照采集同协议证据、独立评审一次。两侧串行，新增调用的等待上限为每次 1200 秒。超时请求可能已计费，服务端计费信息未取得。已有有效评分会复用，新的未决调用不会静默重试。
+
+诊断结果写入 `runs/canal-native180-clean-01-judge-resume/diagnostic.json`。原始记录和内部选版均保留。此流程不会重新生成场景或重评原生 R01。

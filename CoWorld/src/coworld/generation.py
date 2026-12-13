@@ -1,5 +1,7 @@
 """Resumable free-prompt construction using existing native probes and snapshots."""
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 from .adapters.codex import CodexAgent
@@ -9,8 +11,59 @@ from .scene_layout import propose_layouts
 from .scene_records import (BlockoutReview, DeliveryManifest, Finding, LayoutProposal,
     RunState, SceneCandidate, SceneIntent, ScenePlan, SceneValidationReport,
     artifact, handoff, verify_artifact, verify_handoffs)
-from .workspace import (Failure, canonical, copy_source, digest, filehash,
+from .workspace import (Failure, canonical, copy_source, describe, digest, filehash,
     lock, read, snapshot, verified, write)
+
+
+def _timed_out_edit(log, stage, images, cfg):
+    """A timeout may leave source, but never a successful model receipt."""
+    if not (log / 'pending.json').is_file() or (log / 'receipt.json').exists():
+        return False
+    if not (log / 'invocation.json').is_file():
+        return False
+    invocation = read(log / 'invocation.json')
+    if (invocation.get('status'), invocation.get('error_type')) != ('uncertain', 'TimeoutExpired'):
+        return False
+    if read(log / 'pending.json').get('status') != 'pending':
+        raise Failure('reconcile_required', f'Unexpected reservation state: {log}')
+    expected = {
+        'stage': stage, 'model': cfg['codex']['model'], 'effort': cfg['codex']['effort'],
+        'prompt_sha256': filehash(log / 'prompt.txt'),
+        'images': [image.name for image in images],
+        'image_sha256': [filehash(image) for image in images],
+    }
+    if any(invocation.get(k) != value for k, value in expected.items()):
+        raise Failure('stale_revision', f'Timed-out call inputs changed: {log}')
+    return True
+
+
+def _isolate_timeout(run, dest, log, plan_ws):
+    ws = dest / 'workspace'
+    protected = {'spec.json': plan_ws / 'spec.json', 'plan.json': plan_ws / 'plan.json',
+                 'scene-plan.json': run / 'scene-plan.json'}
+    for name, original in protected.items():
+        if not (ws / name).is_file() or filehash(ws / name) != filehash(original):
+            raise Failure('protected_change', f'Timed-out edit changed {name}')
+    entry = ws / 'src/scene.js'
+    if not entry.is_file() or not entry.read_bytes().strip():
+        raise Failure('reconcile_required', f'Timed-out call has no scene entry: {log}')
+    hashes = describe(ws)
+    recovered = dest / 'timeout-source'
+    if not recovered.exists():
+        with tempfile.TemporaryDirectory(dir=dest) as folder:
+            copy = Path(folder) / 'workspace'
+            copy_source(ws, copy)
+            if describe(copy) != hashes:
+                raise Failure('stale_revision', 'Timed-out source changed during isolation')
+            copy.rename(recovered)
+    elif describe(recovered) != hashes:
+        raise Failure('stale_revision', 'Timed-out source differs from isolated copy')
+    write(dest / 'timeout.json', {
+        'status': 'uncertain', 'action': 'validate_isolated_source', 'source': hashes,
+        'invocation': artifact(run, log / 'invocation.json').model_dump(),
+        'pending': artifact(run, log / 'pending.json').model_dump(),
+    })
+    return recovered
 
 
 def generate_scene(run, prompt, cfg, *, live=False, resume=False, prepare_only=False, case_id=None):
@@ -21,6 +74,7 @@ def generate_scene(run, prompt, cfg, *, live=False, resume=False, prepare_only=F
 
 def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
     state_path = run / 'generation-state.json'
+    checkpoints = {}
     if state_path.exists():
         if not resume:
             raise Failure('run_exists', 'use generate --resume')
@@ -40,8 +94,8 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
             raise Failure('stale_revision', 'prompt or generation configuration changed')
         verify_handoffs(run)
         for stage in state.completed:
-            for ref in read(run / 'checkpoints' / (stage + '.json')):
-                verify_artifact(run, ref)
+            refs = read(run / 'checkpoints' / (stage + '.json'))
+            checkpoints[stage] = [verify_artifact(run, ref) for ref in refs]
     else:
         if resume:
             raise Failure('missing_run', str(run))
@@ -143,9 +197,13 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
             layout_pending = 'prebuild-layout' not in state.completed
             if layout_pending:
                 begin('prebuild-layout')
-            proposals, reference_images = propose_layouts(run, plan, prompt, cfg)
-            if layout_pending:
+                proposals, reference_images = propose_layouts(run, plan, prompt, cfg)
                 complete('prebuild-layout', [*proposals, *reference_images])
+            else:
+                # Reuse the exact admitted inputs, even when a recovery copy has new paths.
+                paths = checkpoints['prebuild-layout']
+                proposals = [path for path in paths if path.suffix == '.json']
+                reference_images = [path for path in paths if path.suffix != '.json']
         selected = None
         eligible = {}
         search_stop = run / 'candidate-search-stop.json'
@@ -161,7 +219,8 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
             if build_stage not in state.completed:
                 begin(build_stage)
                 if not ws.exists():
-                    source = plan_ws if not attempt or alternative else run / f'candidates/c{attempt-1:03}/workspace'
+                    source = plan_ws if not attempt or alternative else verified(
+                        run, read(run / f'candidates/c{attempt-1:03}/snapshot.json'))
                     copy_source(source, ws)
                     shutil.copyfile(run / 'scene-plan.json', ws / 'scene-plan.json')
                 protected = {p: filehash(ws / p) for p in ('spec.json', 'plan.json', 'scene-plan.json')}
@@ -180,25 +239,43 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                     )
                 elif attempt:
                     payload['failures'] = read(run / f'candidates/c{attempt-1:03}/validation/gates.json')
+                stage = 'scene_build' if not attempt or alternative else 'scene_repair'
+                log = run / 'calls' / build_stage
+                timed_out = not alternative and _timed_out_edit(log, stage, reference_images, cfg)
                 try:
-                    agent.invoke('scene_build' if not attempt or alternative else 'scene_repair', ws,
-                                 run / f'calls/build-{attempt}', payload, images=reference_images, edit=True)
-                except Failure as exc:
-                    if exc.code != 'budget_exceeded' or not state.candidates:
+                    if not timed_out:
+                        agent.invoke(stage, ws, log, payload, images=reference_images, edit=True)
+                except (Failure, subprocess.TimeoutExpired) as exc:
+                    budget_stop = isinstance(exc, Failure) and exc.code == 'budget_exceeded' and bool(state.candidates)
+                    alt_stop = alternative and bool(eligible)
+                    if budget_stop or alt_stop:
+                        write(search_stop, {
+                            'code': getattr(exc, 'code', type(exc).__name__), 'detail': str(exc), 'stage': build_stage,
+                            'validated_revisions': state.candidates, 'eligible_revisions': list(eligible),
+                        })
+                        complete(stop_stage, [search_stop])
+                        break
+                    if not isinstance(exc, subprocess.TimeoutExpired) or not _timed_out_edit(log, stage, reference_images, cfg):
                         raise
-                    write(search_stop, {
-                        'code': exc.code, 'detail': str(exc), 'stage': build_stage,
-                        'validated_revisions': state.candidates, 'eligible_revisions': list(eligible),
-                    })
-                    complete(stop_stage, [search_stop])
-                    break
+                    timed_out = True
                 if any(filehash(ws / p) != h for p, h in protected.items()):
                     raise Failure('protected_change', 'builder changed plan or spec')
-                complete(build_stage, [p for p in ws.rglob('*') if p.is_file() and 'lib' not in p.parts])
+                if timed_out:
+                    ws = _isolate_timeout(run, dest, log, plan_ws)
+                    records = [dest / 'timeout.json', log / 'invocation.json', log / 'pending.json', log / 'prompt.txt']
+                    complete(build_stage, records + [p for p in ws.rglob('*') if p.is_file()])
+                else:
+                    complete(build_stage, [p for p in ws.rglob('*') if p.is_file() and 'lib' not in p.parts])
             validation_stage = f'validate-{attempt}'
             if validation_stage not in state.completed:
+                if (dest / 'timeout.json').is_file():
+                    ws = dest / 'timeout-source'
+                    if describe(ws) != read(dest / 'timeout.json')['source']:
+                        raise Failure('corrupt_snapshot', str(ws))
                 begin(validation_stage)
                 gates = adapter.validate(ws, dest / 'validation')
+                if (dest / 'timeout.json').is_file() and describe(ws) != read(dest / 'timeout.json')['source']:
+                    raise Failure('stale_revision', 'Isolated source changed during validation')
                 parent = None
                 if attempt and not alternative:
                     parent = read(run / f'candidates/c{attempt-1:03}/snapshot.json')['revision']

@@ -2,8 +2,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {launchCaptureBrowser} from './browser.mjs';
 
-const [workspace, runtime, output, probeFile] = process.argv.slice(2);
+const [workspace, defaultRuntime, output, probeFile] = process.argv.slice(2);
+const runtime = process.env.C3D_RUNTIME_JS || defaultRuntime;
 if (!workspace || !runtime || !output) {
   throw new Error('usage: node trajectory.mjs WORKSPACE UPSTREAM_RUNTIME OUTPUT [PROBE_JSON]');
 }
@@ -23,7 +25,7 @@ const host = await serveDirs({
 let browser;
 let page;
 try {
-  browser = await launchBrowser({gpu: 'auto'});
+  browser = await launchCaptureBrowser(launchBrowser, runtime);
   page = await browser.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request', request => request.url().startsWith(host.base + '/') ||
@@ -43,7 +45,8 @@ try {
       cube: new THREE.CubeTextureLoader(manager),
     };
     const authored = await createScene({THREE, renderer, loaders});
-    const {scene, update} = authored;
+    const {scene} = authored;
+    const update = authored.update ?? (probe.survey ? () => {} : undefined);
     const duration = probe.duration_s ?? authored.duration;
     let cameraName = probe.camera_name;
     if (probe.discover_canal && !cameraName && !authored.camera?.isPerspectiveCamera && authored.cameras?.length) {
@@ -69,7 +72,8 @@ try {
         }
       });
     } else if (probe.discover_canal) {
-      for (const role of [/boat|barge|skiff/i, /bridge|archspan/i]) {
+      for (const role of (probe.survey ? [/boat|barge|skiff|dinghy|launch|dory|tender|sloop|vessel/i, /bridge|archspan/i]
+        : [/boat|barge|skiff/i, /bridge|archspan/i])) {
         const labelFor = node => [node.userData.coworldId, node.name]
           .find(label => typeof label === 'string' && role.test(label));
         const objects = [];
@@ -90,7 +94,7 @@ try {
         }
       }
     }
-    if ((!camera && !matches.size) || typeof update !== 'function' ||
+    if ((!camera && !matches.size && !probe.survey) || typeof update !== 'function' ||
         !Number.isFinite(duration) || duration <= 0 || duration > 120) {
       return {report: {status: 'unverified', reason: 'No supported camera or object track with a finite observation window.'}, visuals: []};
     }
@@ -136,23 +140,83 @@ try {
       new THREE.Vector3(0,0,1), new THREE.Vector3(0,0,-1),
     ];
     const rows = [], tracks = [], visuals = [];
+    // Use plan dimensions only for framing. Auxiliary views never replace an authored camera.
+    const survey = probe.survey;
+    const extraFrames = [];
+    const passageFrames = new Set((survey?.passage_s ?? []).map(t => Math.round(t * fps)));
+    function inspect(name, center, direction, width, t) {
+      const [x, y, z] = center;
+      const h = width * 9 / 16;
+      const view = new THREE.OrthographicCamera(-width/2, width/2, h/2, -h/2, 0.05, 500);
+      view.position.set(x, y, z).addScaledVector(new THREE.Vector3(...direction).normalize(), name === 'channel.png' ? width : Math.min(width * 0.54, survey.width * 0.73));
+      view.lookAt(x, y, z);
+      view.updateMatrixWorld();
+      renderer.render(scene, view);
+      extraFrames.push({name, center_m: center, eye_m: view.position.toArray(), width_m: width, t_s: t});
+      visuals.push({name, png: renderer.domElement.toDataURL('image/png').split(',')[1]});
+    }
+    const inspectCanal = (i, t) => {
+      const {x, y, z, length, width, crossing} = survey;
+      if (!i) {
+        inspect('channel.png', [x, y, z], [0.01, 1, 0], Math.max(length * 1.06, (width+8)*1.8), t);
+        for (const sign of [-1, 1]) {
+          for (let j=0; j<4; j++) {
+            inspect('bank-' + (sign < 0 ? 'a' : 'b') + '-' + j + '.png',
+              [x + sign * width / 2, y + 0.9, z + (j-1.5) * length / 4],
+              [-sign, 0.85, 0], Math.max(14, length * 0.29), t);
+          }
+        }
+      }
+      if (passageFrames.has(i)) {
+        inspect('span-' + i + '.png', [x, y + 1, crossing], [0.46, 0.68, 1],
+          Math.max(20, width * 1.65), t);
+      }
+    };
     const objectBox = new THREE.Box3();
-    for (let i = 0; i <= count; i++) {
+    const overhead = [];
+    // Names select possible moving hulls only. Intersect actual visible triangles above
+    // the top of their bounds, not the bridge's solid bounding box (which fills the arch).
+    function overheadSample(t, name, node) {
+      const origin = objectBox.getCenter(new THREE.Vector3());
+      origin.y = objectBox.max.y + 0.001;
+      const candidates = [];
+      for (const {mesh, local} of solid) {
+        if (!mesh.visible || !local) continue;
+        bounds.copy(local).applyMatrix4(mesh.matrixWorld);
+        if (bounds.max.y < origin.y || bounds.min.x > origin.x || bounds.max.x < origin.x ||
+            bounds.min.z > origin.z || bounds.max.z < origin.z) continue;
+        let ancestor = mesh;
+        while (ancestor && ancestor !== node) ancestor = ancestor.parent;
+        if (!ancestor) candidates.push(mesh);
+      }
+      for (const m of sides.keys()) m.side = THREE.DoubleSide;
+      ray.set(origin, axes[2]); ray.near = 0; ray.far = 15;
+      const hit = ray.intersectObjects(candidates, false)[0];
+      for (const [m, side] of sides) m.side = side;
+      overhead.push({t_s:t, name, origin:origin.toArray(), hit_m:hit?.distance ?? null});
+    }
+    const end = Math.max(count, ...passageFrames);
+    for (let i = 0; i <= end; i++) {
       const t = duration * i / count;
       update(t, i ? duration / count : 0);
       scene.updateMatrixWorld(true);
-      if (matches.size) {
+      if (survey && (!i || passageFrames.has(i))) inspectCanal(i, t);
+      if (matches.size && (i <= count || passageFrames.has(i))) {
         const subjects = {};
         for (const [name, nodes] of matches) {
           if (nodes.length !== 1) continue;
           const node = nodes[0];
           objectBox.setFromObject(node);
+          if (survey && passageFrames.has(i) && !objectBox.isEmpty() &&
+              /boat|barge|skiff|dinghy|launch|dory|tender|sloop|vessel/i.test(name)) {
+            overheadSample(t, name, node);
+          }
           subjects[name] = {position_m: node.getWorldPosition(new THREE.Vector3()).toArray(),
             world_aabb_m: objectBox.isEmpty() ? null : [objectBox.min.toArray(), objectBox.max.toArray()]};
         }
         tracks.push({t_s: t, subjects});
       }
-      if (!camera) continue;
+      if (!camera || i > count) continue;
       syncDescriptor();
       const eye = camera.getWorldPosition(new THREE.Vector3());
       if (i === 0) previous.copy(eye);
@@ -178,6 +242,16 @@ try {
         const hit = ray.intersectObjects(near, false)[0];
         if (hit) proximity.push({axis: a, distance_m: hit.distance, mesh: hit.object.name || hit.object.type});
       }
+      // Also test the volume from the eye to nine points on the actual near plane.
+      if (survey && near.length) {
+        camera.updateMatrixWorld(true);
+        for (const u of [-1, 0, 1]) for (const v of [-1, 0, 1]) {
+          delta.set(u, v, -1).unproject(camera).sub(eye);
+          ray.far = delta.length(); ray.near = 0; ray.set(eye, delta.normalize());
+          const hit = ray.intersectObjects(near, false)[0];
+          if (hit) proximity.push({near_plane_uv:[u,v], distance_m:hit.distance, mesh:hit.object.name || hit.object.type});
+        }
+      }
       for (const [m, side] of sides) m.side = side;
       rows.push({t_s: t, eye_m: eye.toArray(), swept_intersection: crossed, proximity});
       previous.copy(eye);
@@ -195,6 +269,7 @@ try {
       limits: ['Discrete poses and line segments between them.', 'Instanced local bounds are taken at initialization.',
         'This records the camera trajectory; it does not verify narrative or semantic requirements.'],
       trajectory: rows,
+      ...(survey ? {auxiliary: extraFrames, overhead, update_present: typeof authored.update === "function", near_plane_grid: '3x3 rays per pose', boat_window_s: end/fps} : {}),
       ...(matches.size ? {
         tracked_objects: Array.from(matches, ([name, nodes]) => ({name, matched_nodes: nodes.length})),
         object_tracks: tracks,
@@ -203,10 +278,10 @@ try {
     return {report, visuals};
   }, probe);
   result.report.frames = [];
-  for (const {index, png} of result.visuals) {
-    const name = `route-${String(index).padStart(4, '0')}.png`;
+  for (const {index, png, name: extra} of result.visuals) {
+    const name = extra ?? `route-${String(index).padStart(4, '0')}.png`;
     await fs.writeFile(path.join(output, name), Buffer.from(png, 'base64'));
-    result.report.frames.push(name);
+    if (!extra) result.report.frames.push(name);
   }
   await fs.writeFile(path.join(output, 'trajectory.json'), JSON.stringify(result.report, null, 2) + '\n');
   process.stdout.write(JSON.stringify({

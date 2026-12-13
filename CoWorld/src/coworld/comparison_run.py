@@ -15,13 +15,30 @@ from .scene_records import artifact, verify_artifact
 from .workspace import Failure, canonical, copy_source, digest, filehash, lock, read, snapshot, verified, write
 
 
-def _native(cell, case, protocol, cfg):
+def native_environment(cell, protocol, cfg):
     settings = protocol["sides"]["native"]
     upstream = Path(settings["checkout"]).resolve()
     head = subprocess.check_output(["git", "-C", upstream, "rev-parse", "HEAD"], text=True).strip()
     modifications = subprocess.check_output(["git", "-C", upstream, "status", "--porcelain"], text=True)
     if head != settings["commit"] or modifications:
         raise Failure("unfrozen_native", "The native checkout does not match the clean frozen commit")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (upstream / "harness", upstream / "eval"))),
+           "COWORLD_NATIVE_CALLS": str(cell / "native-calls"),
+           "COWORLD_NATIVE_REASONING": cfg["codex"]["effort"],
+           "C3D_LIMITS__MAX_PARALLEL_AGENTS": "1", "C3D_LIMITS__MAX_PARALLEL_BUILDS": "1",
+           "PYTHONUNBUFFERED": "1"}
+    runtime = protocol.get("runtime", {})
+    env.pop("COWORLD_MIFY_WRAPPER_SHA256", None)
+    if runtime.get("model_transport") == "mify/responses":
+        if env.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/") != runtime["gateway_base_url"]:
+            raise Failure("unfrozen_native", "Mify endpoint differs from the frozen endpoint")
+        env["COWORLD_MIFY_WRAPPER_SHA256"] = runtime["wrapper_sha256"]
+    return env
+
+
+def _native(cell, case, protocol, cfg):
+    env = native_environment(cell, protocol, cfg)
+    settings = protocol["sides"]["native"]
     benchmark = cell / "benchmark"
     launcher = Path("runtime/benchmark/native_runner.py").resolve()
     battle_path = cell / "battery.json"
@@ -33,11 +50,6 @@ def _native(cell, case, protocol, cfg):
     write(battle_path, battery)
     result_path = benchmark / "results.json"
     if not result_path.exists():
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (upstream / "harness", upstream / "eval"))),
-               "COWORLD_NATIVE_CALLS": str(cell / "native-calls"),
-               "COWORLD_NATIVE_REASONING": cfg["codex"]["effort"],
-               "C3D_LIMITS__MAX_PARALLEL_AGENTS": "1", "C3D_LIMITS__MAX_PARALLEL_BUILDS": "1",
-               "PYTHONUNBUFFERED": "1"}
         with (cell / "native.log").open("a") as log:
             p = subprocess.run([settings.get("python", sys.executable), launcher, battle_path, "--out", benchmark,
                 "--generator", f"codex:{cfg['codex']['model']}@{cfg['codex']['effort']}",

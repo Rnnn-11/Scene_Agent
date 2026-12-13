@@ -1,5 +1,6 @@
 """Offline orchestration test with explicitly substituted modeling, real native tools."""
 import shutil
+import subprocess
 import pytest
 from copy import deepcopy
 from pathlib import Path
@@ -10,15 +11,18 @@ from coworld.region_generation import reviewed_source
 from coworld.regions import issue_task
 from coworld.scene_completion import complete_scene
 from coworld.scene_records import ScenePlan, verify_artifact
-from coworld.workspace import Failure, read, write
+from coworld.workspace import Failure, filehash, read, write
 
 
-@pytest.mark.parametrize("stop_budget_at", [None, "alternate_build", "whole_repair"])
+@pytest.mark.parametrize("stop_budget_at", [None, "alternate_build", "whole_repair", "timeout_build"])
 def test_native_generation_and_reopen(tmp_path, cfg, monkeypatch, stop_budget_at):
     cfg = deepcopy(cfg)
     cfg['max_repairs'] = 0
     cfg['layout_proposals'] = []
     cfg['retain_blockout_alternatives'] = True
+    if stop_budget_at == 'timeout_build':
+        cfg['max_repairs'] = 1
+        cfg['retain_blockout_alternatives'] = False
     calls = []
 
     def invoke(self, stage, root, log, payload, **kwargs):
@@ -39,9 +43,24 @@ def test_native_generation_and_reopen(tmp_path, cfg, monkeypatch, stop_budget_at
                             {'id': 'pond', 'text': 'pond visible', 'intent_ids': [], 'method': 'visual',
                              'hard': True, 'phase': 'blockout'}])
             write(root / 'scene-plan.json', plan.model_dump())
-        elif stage == 'scene_build':
+        elif stage in ('scene_build', 'scene_repair'):
             assert payload['layout_proposals'][0]['source_snapshot'] is None
             assert payload['layout_proposals'][0]['source'] == 'program'
+            if stop_budget_at == 'timeout_build' and stage == 'scene_build':
+                (root / 'src/scene.js').write_text('export function createScene( /* interrupted */')
+                write(log / 'pending.json', {'status': 'pending'})
+                (log / 'prompt.txt').write_text('fixture')
+                write(log / 'invocation.json', {
+                    'stage': stage, 'status': 'uncertain', 'error_type': 'TimeoutExpired',
+                    'model': self.cfg['model'], 'effort': self.cfg['effort'],
+                    'prompt_sha256': filehash(log / 'prompt.txt'),
+                    'images': [p.name for p in kwargs['images']],
+                    'image_sha256': [filehash(p) for p in kwargs['images']],
+                })
+                raise subprocess.TimeoutExpired(['codex'], 1200)
+            if stage == 'scene_repair':
+                assert payload['failures']['build']['status'] != 'pass'
+                assert 'interrupted' in (root / 'src/scene.js').read_text()
             if 'comparison_objective' in payload and stop_budget_at == 'alternate_build':
                 raise Failure('budget_exceeded', 'fixture call reserve')
             shutil.copytree(fixtures / 'src', root / 'src', dirs_exist_ok=True)
@@ -77,7 +96,7 @@ def test_native_generation_and_reopen(tmp_path, cfg, monkeypatch, stop_budget_at
     assert manifest['unverified']
     blockout = read(run / 'handoffs/04-blockout.json')['record']
     assert not blockout['stable']
-    assert len(blockout['retained_candidates']) == (1 if stop_budget_at == 'alternate_build' else 2)
+    assert len(blockout['retained_candidates']) == (1 if stop_budget_at in ('alternate_build', 'timeout_build') else 2)
     evidence = read(run / 'blockout-evidence.json')
     assert set(evidence) == set(blockout['retained_candidates'])
     for revision, album in evidence.items():
@@ -92,6 +111,14 @@ def test_native_generation_and_reopen(tmp_path, cfg, monkeypatch, stop_budget_at
     result2 = generate_scene(run, None, cfg, live=True, resume=True)
     assert result == result2
     assert len(calls) == 4
+    if stop_budget_at == 'timeout_build':
+        assert calls == ['intent', 'scene_plan', 'scene_build', 'scene_repair']
+        assert (run / 'calls/build-0/pending.json').exists()
+        assert not (run / 'calls/build-0/receipt.json').exists()
+        assert read(run / 'candidates/c000/timeout.json')['status'] == 'uncertain'
+        assert 'interrupted' in (run / 'candidates/c000/workspace/src/scene.js').read_text()
+        assert read(run / 'candidates/c001/snapshot.json')['revision'] == result['verified_revision']
+        return
     if stop_budget_at == 'alternate_build':
         stopped = read(run / 'candidate-search-stop.json')
         assert stopped['stage'] == 'build-1'

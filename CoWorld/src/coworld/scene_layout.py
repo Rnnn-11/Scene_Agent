@@ -11,7 +11,8 @@ from pydantic import Field
 
 from .adapters.flux import LocalFlux
 from .adapters.codex import CodexAgent
-from .adapters.wan import WanVace
+from .adapters.qwen_image import LocalQwenImageEdit
+from .adapters.wan import WanText2Video, WanVace
 from .capture import video_probe
 from .contracts import Strict
 from .ledger import Ledger
@@ -119,7 +120,12 @@ def propose_layouts(root, plan, prompt, cfg):
     if set(selected) - {"image", "video"} or len(selected) != len(set(selected)):
         raise Failure("invalid_proposal_config", str(selected))
     gpu_reserved = sum(
-        cfg["flux" if m == "image" else "wan"]["timeout_s"] for m in selected
+        cfg[
+            "qwen_image"
+            if (m == "image" and cfg.get("image", {}).get("backend") == "qwen_image_edit")
+            else ("flux" if m == "image" else "wan")
+        ]["timeout_s"]
+        for m in selected
     )
     for mode in selected:
         folder = base / mode
@@ -188,18 +194,34 @@ def _admit_media(root, plan, prompt, paths, cfg):
 
 
 def _call(root, folder, path, mode, source, cfg, plan, prompt, still):
-    instruction = (
-        "Develop a coherent concept for the scene brief below. Use the supplied schematic to guide "
-        "the relationships between zones. Visualize appearance and composition while keeping their "
-        "purpose legible. Brief: " + prompt
-    )
+    is_qwen_img = mode == "image" and cfg.get("image", {}).get("backend") == "qwen_image_edit"
+    is_t2v = mode == "video" and cfg.get("video", {}).get("backend") == "wan_t2v"
+    if is_t2v:
+        instruction = (
+            "Cinematic continuous establishing shot visualizing the scene brief below with "
+            "coherent architecture, lighting, materials, and atmosphere. Brief: " + prompt
+        )
+    else:
+        instruction = (
+            "Develop a coherent concept for the scene brief below. Use the supplied schematic to guide "
+            "the relationships between zones. Visualize appearance and composition while keeping their "
+            "purpose legible. Brief: " + prompt
+        )
     start = time.monotonic()
     ledger = Ledger(root / "ledger.sqlite")
-    profile = cfg["flux" if mode == "image" else "wan"]
+    profile = cfg["qwen_image" if is_qwen_img else ("flux" if mode == "image" else "wan")]
     key = None
     reserved = False
     try:
-        adapter = LocalFlux(profile) if mode == "image" else WanVace(cfg)
+        adapter = (
+            LocalQwenImageEdit(profile)
+            if is_qwen_img
+            else (
+                LocalFlux(profile)
+                if mode == "image"
+                else (WanText2Video(cfg) if is_t2v else WanVace(cfg))
+            )
+        )
         provenance = adapter.preflight()
         key = digest(
             canonical(
@@ -222,6 +244,12 @@ def _call(root, folder, path, mode, source, cfg, plan, prompt, still):
             with Image.open(output) as frame:
                 frame.verify()
             media = [output]
+        elif is_t2v:
+            receipt = adapter.generate(
+                None, instruction, output, None, 0, profile["frames"]
+            )
+            video_probe(output, profile)
+            media = [output, *sample_video(output, folder, profile["frames"])]
         else:
             guide = folder / "schematic.mp4"
             _guide_video(still, guide, profile)
