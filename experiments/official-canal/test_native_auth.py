@@ -14,7 +14,7 @@ from codeverse3d.proc import scrub_secrets
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "CoWorld/runtime/benchmark"))
-from native_runner import install_mify_agent
+from native_runner import CodexCLITransport, ModelError, install_mify_agent
 
 
 class NativeAuthTest(unittest.TestCase):
@@ -47,6 +47,47 @@ class NativeAuthTest(unittest.TestCase):
         self.assertNotIn("CODEX_API_KEY", env)
         self.assertNotIn("XM_API_KEY", scrub_secrets(env))
         subprocess.run([agent.binary, "exec"], env=env, check=True)
+
+    def test_serial_chat_and_rate_limit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        active = peak = 0
+        def fake(request):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            time.sleep(0.02)
+            active -= 1
+            return request.label
+
+        os.environ["COWORLD_NATIVE_SERIAL"] = "1"
+        client = CodexCLITransport("test")
+        req = SimpleNamespace(label="zone-layout")
+        with patch.object(client, "_generate", side_effect=fake), ThreadPoolExecutor(6) as pool:
+            self.assertEqual(list(pool.map(client.generate, [req] * 6)), [req.label] * 6)
+        self.assertEqual(peak, 1)
+        with patch.object(client, "_generate", side_effect=ModelError("429", attempts=1)) as send, \
+                patch("native_runner.time.sleep") as sleep:
+            with self.assertRaises(ModelError):
+                client.generate(req)
+            sleep.assert_called_once_with(60)
+            send.assert_called_once()
+
+    def test_cli_sessions_share_lock_across_exec(self):
+        import time
+        self.stub.write_text(
+            "#!/usr/bin/env python3\nimport sys,time,pathlib\n"
+            "with pathlib.Path(__file__).with_name('order').open('a') as f:\n"
+            "    print('begin', time.monotonic(), file=f, flush=True)\n"
+            "    time.sleep(0.4)\n"
+            "    print('end', time.monotonic(), file=f, flush=True)\n"
+        )
+        jobs = [subprocess.Popen([HERE / "serial/codex", "exec"]) for _ in range(2)]
+        self.assertEqual([job.wait(timeout=20) for job in jobs], [0, 0])
+        lines = self.stub.with_name("order").read_text().splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ["begin", "end", "begin", "end"])
+        self.assertGreater(float(lines[2].split()[1])-float(lines[0].split()[1]), 4.6)
 
     def test_other_transports_unchanged(self):
         del os.environ["COWORLD_MIFY_WRAPPER_SHA256"]

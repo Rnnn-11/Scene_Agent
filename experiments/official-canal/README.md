@@ -97,10 +97,20 @@ RUN=official-canal-xiaomi-media-01
 核对原题、冻结文件、原生版本和凭据传递。预检仅使用本机程序，不向网关发送请求。
 
 执行 `bash ../experiments/official-canal/recover.sh --native-clean --live` 会进行浏览器和上述预检，然后调用模型。
-入口从 `runs/canal-native180-20261213-001750` 读取原协议，在 8539e34 的基础上仅替换 5fbd670 的两份传输适配代码。
-3DCodeVerse 从空工作区生成一次运河小镇，原生预算为 180 分钟、最多两轮，随后独立评分。
-该命令不重跑 CoWorld。并行运行旧任务可能触发网关限流。
+入口读取 `runs/canal-native180-20261213-001750` 的原始协议，以 8539e34 为基础，从当前提交提取凭据适配、串行队列和取证代码。实际文件哈希、版本和采样规则保存在新运行的 frozen.json。原生预算为 180 分钟、最多两轮，随后独立评分。结果位于 `runs/canal-native180-clean-01/diagnostic.json`，建模日志位于同目录的 `group-01/native/engine/native.log`。
 
-结果位于 `runs/canal-native180-clean-01/diagnostic.json`。完整日志见同目录的
-`group-01/native/engine/native.log`。目标目录存在时拒绝再次启动，保留所有历史记录。
-本次只运行单侧，因此配对报告仍显示 incomplete，不能据此声明通过三组验收。
+### 串行运行和补充证据
+
+在 CoWorld 目录按当前状态选一条命令。所有带 --live 的命令均可能产生模型费用。
+
+| 运行状态 | 命令 |
+| --- | --- |
+| 尚未启动新原生组，串行完成生成、终评和 CoWorld 补评 | `bash ../experiments/official-canal/recover.sh --native-clean --pair --live` |
+| 已有完成的 clean-01，仅做配对评审 | `bash ../experiments/official-canal/recover.sh --evidence-pair --live` |
+| 只对已修复的旧 180 分钟副本和 CoWorld 补评 | `bash ../experiments/official-canal/recover.sh --evidence-repair --live` |
+
+配对时 CoWorld 使用已选定的 4a8daeb6 快照。若 clean-01 已按相同协议取得终评，核验附件后直接复用该分数。否则按同一新版规则每侧最多调用一次独立评委。新结果保存到对应原生目录名加 `-evidence-v2/diagnostic.json`，列出 12 项验收结果和未四舍五入的分差。单侧生成目录中的 comparison-report.json 仍为 incomplete。原始结果不覆盖，已有目标目录会阻止重复启动。全部对照均为诊断用途。
+
+新命令会等待原 followup 和 repair 的运行锁。布局请求在子进程超时计时前排队。串行入口在同一主机、同一用户的 /tmp 中加锁，每次只放行一个 Codex 会话，两次启动至少间隔 5 秒。原生 ChatModel 报 429 时冷却 60 秒，不额外重放请求。仍受上游总时间预算和共享网关限额影响。其他容器、旧版入口和 CLI 内部请求不受该会话锁控制。
+
+两侧均保留原图和 0–1.5 秒、60 Hz 的相机测试。近裁剪面另测 3×3 射线。新增河道俯视、两岸各四段、桥洞固定机位八个时刻（0 至 6 秒）。辅助镜头只用于检查内容和船的运动，相机和构图仍看原始镜头。按 Z 轴河道、接近零水位取景，计划包围盒仅指引用途。船体名称可能漏检，向上射线可能碰到其他几何体，离散采样也不能保证连续无穿模。缺证时保留未验证结果。每侧 timing/evidence.json 保存图片顺序、源文件哈希、轨迹摘要与附件清单。

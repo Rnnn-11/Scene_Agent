@@ -73,16 +73,22 @@ for arg in "$@"; do
 done
 
 case "$*" in
-  "--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live")
+  "--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live"|"--native-clean --pair --live"|"--evidence-pair --live"|"--evidence-repair --live")
     stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
     echo "Frozen checkout $stage"
     git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
     ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
     ln -s "$PWD/runs" "$stage/CoWorld/runs"
-    if [[ "$1" == --native-clean ]]; then
-      git -C .. archive 5fbd670d4cc6f2478ce19b9e1dfc51f9df87fe9f -- \
+    if [[ "$1" == --native-clean || "$1" == --evidence-* ]]; then
+      export CANAL_ADAPTER_COMMIT="$(git -C .. rev-parse HEAD)"
+      git -C .. archive "$CANAL_ADAPTER_COMMIT" -- \
         CoWorld/runtime/benchmark/native_runner.py CoWorld/src/coworld/comparison_run.py \
+        CoWorld/src/coworld/temporal.py CoWorld/runtime/capture/{browser,trajectory}.mjs \
+        experiments/official-canal/{serial/codex,bin/codex,clean_native.py,followup.py} \
         | tar -x -C "$stage"
+      tools_dir="$stage/experiments/official-canal"
+      export PATH="$tools_dir/serial:$PATH"
+      export COWORLD_NATIVE_SERIAL=1
     elif [[ "$1" != --followup ]]; then
       # Use the same evaluator as the original pilot. Only the diagnostic
       # launcher and its credential adapter come from the updated checkout.
@@ -92,8 +98,7 @@ case "$*" in
     fi
     cd "$stage/CoWorld"
     export PYTHONPATH="$PWD/src"
-    if [[ "$1" == --native-clean ]]; then
-      shift
+    if [[ "$1" == --native-clean || "$1" == --evidence-* ]]; then
       "$C3D_PYTHON" -u "$tools_dir/clean_native.py" "$@"
     elif [[ "$1" == --followup ]]; then
       "$C3D_PYTHON" -u "$tools_dir/followup.py" --live

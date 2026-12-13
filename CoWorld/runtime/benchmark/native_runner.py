@@ -13,11 +13,16 @@ import shutil
 import subprocess
 import tempfile
 import time
+import threading
 
 from codeverse3d.agents.backends import parse_codex_jsonl
 from codeverse3d.contracts.chat import ChatResponse, ImagePart
 from codeverse3d.models import registry
 from codeverse3d.models.base import ModelError
+
+
+# The native layout stage has its own worker pool, independent of agent limits.
+_SERIAL = threading.Lock()
 
 
 class CodexCLITransport:
@@ -32,6 +37,22 @@ class CodexCLITransport:
         return f"{self.provider}:{self.model}"
 
     def generate(self, request):
+        if os.environ.get("COWORLD_NATIVE_SERIAL") != "1":
+            return self._generate(request)
+        # Wait before starting the subprocess timer. The benchmark wall clock still runs.
+        queued = time.monotonic()
+        with _SERIAL:
+            waited = time.monotonic() - queued
+            print(f"Mify serial dispatch {request.label} queued_s={waited:.2f}", flush=True)
+            try:
+                return self._generate(request)
+            except ModelError as exc:
+                if "429" in str(exc) or "too many requests" in str(exc).lower():
+                    print("Mify rate limit: cooling down 60s without replaying the request", flush=True)
+                    time.sleep(60)
+                raise
+
+    def _generate(self, request):
         # Planning is a generation stage and uses the frozen effort for the experiment.
         effort = os.environ.get("COWORLD_NATIVE_REASONING", "high")
         root = Path(os.environ["COWORLD_NATIVE_CALLS"]).resolve()
