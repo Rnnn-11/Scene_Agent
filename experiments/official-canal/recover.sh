@@ -72,4 +72,15 @@ for arg in "$@"; do
   fi
 done
 
-"$C3D_PYTHON" -u "$tools_dir/recover_timeout.py" "$@"
+if [[ "$*" == "--followup --live" ]]; then
+  stage="$(mktemp -d /tmp/canal-followup.XXXXXXXX)"
+  echo "Frozen checkout $stage"
+  git -C .. archive 8539e34b18ef49a70337ea535aa58c153ff8bcc3 -- CoWorld | tar -x -C "$stage"
+  ln -s "$PWD/vendor" "$stage/CoWorld/vendor"
+  ln -s "$PWD/runs" "$stage/CoWorld/runs"
+  cd "$stage/CoWorld"
+  export PYTHONPATH="$PWD/src"
+  "$C3D_PYTHON" -u "$tools_dir/followup.py" --live
+else
+  "$C3D_PYTHON" -u "$tools_dir/recover_timeout.py" "$@"
+fi
