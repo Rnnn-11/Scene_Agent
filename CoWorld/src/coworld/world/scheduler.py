@@ -65,6 +65,8 @@ def schedule(run, plan, case, cfg, images):
         raise Failure('stale_revision', 'SDK changed')
     images, roles = references(run, images, motion=True)
     context = dict(reference_roles=roles, prompt=case['prompt'], requirements=case['must_have'], plan=plan.model_dump())
+    if cfg.get('world_library'):
+        context['optional_recipes'] = cfg['world_library']
     world = _call(run,cfg,'director','world_director',context,images,World)
     order = world.order(plan)
     base = run/'world'

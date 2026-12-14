@@ -48,6 +48,10 @@ def parser():
     source3.add_argument("--workspace", type=Path)
     source3.add_argument("--from-run")
     export.add_argument("--run", required=True)
+    gen.add_argument("--world-library", type=Path)
+    learn = sub.add_parser("learn-recipes", help="Collect recurring SDK parameters from approved deliveries.")
+    learn.add_argument("--from-run", action="append", required=True)
+    learn.add_argument("--run", required=True)
     gen.add_argument("--v3", action="store_true", help="Use hierarchical native generation and active review.")
     gen.add_argument("--coverage-repair", action="store_true", help="Inspect peripheral views and try a scoped repair during completion.")
     survey = sub.add_parser("inspect-coverage", help="Render independent internal views without model calls.")
@@ -147,6 +151,9 @@ def parser():
 
 def execute(a):
     cfg = config(a.config)
+    if a.cmd == "learn-recipes":
+        from .world.library import learn
+        return learn([runpath(r) for r in a.from_run],runpath(a.run))
     if a.cmd == "export-blender":
         from .scene_adapter import BlenderSceneAdapter
         workspace = a.workspace
@@ -177,6 +184,11 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.world_library:
+            from .world.library import freeze
+            if not a.v3:
+                raise Failure("invalid_config","--world-library requires --v3")
+            cfg["world_library"] = freeze(a.world_library)
         if a.v3:
             from .world.scheduler import configure
             configure(cfg)
@@ -393,7 +405,7 @@ def main():
         )
         sys.exit(1)
     finally:
-        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region", "inspect-coverage", "export-blender"):
+        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
             from .audit import summarize
 
             if args.run.isidentifier() or all(

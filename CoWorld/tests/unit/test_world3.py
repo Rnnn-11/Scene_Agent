@@ -120,3 +120,20 @@ def test_active_evidence():
     assert len(views)==2 and all(v['name'].startswith('detail-rear-') for v in views)
     assert not any(v['name'].endswith('-rear') for v in views)
     assert next_views(w,capture,data,skip=['b','rear'])==[]
+
+
+def test_library_only_accepts_versioned_data(tmp_path):
+    from coworld.world.library import freeze
+    from coworld.world.compiler import SDK
+    from coworld.workspace import write,filehash
+    path=tmp_path/'recipes.json'
+    data=dict(sdk_sha256=filehash(SDK),sources=['a','b'],recipes=[
+        dict(kind='tree',variant=2,color='#438964',independent_sources=2)])
+    write(path,data)
+    assert freeze(path)['sha256']==filehash(path)
+    write(path,dict(data,sources=['a','a']))
+    with pytest.raises(Failure):
+        freeze(path)
+    write(path,dict(data,code='untrusted'))
+    with pytest.raises(ValueError):
+        freeze(path)
