@@ -49,6 +49,15 @@ prepare_browser() {
   node "$tools_dir/check_browser.mjs"
 }
 
+if [[ "${1:-}" == --inspect-coverage ]]; then
+  shift
+  legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
+  export PATH="$(dirname "${MIFY_CODEX_BIN:-$legacy/Xiaomi-World/.bin/node/bin/codex}"):$PATH"
+  prepare_browser
+  "$C3D_PYTHON" -m coworld.cli inspect-coverage "$@"
+  exit 0
+fi
+
 for arg in "$@"; do
   if [[ "$arg" == --live || "$arg" == --browser-check || "$arg" == --native-check || "$arg" == --native-clean || "$arg" == --resume-judge ]]; then
     legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"

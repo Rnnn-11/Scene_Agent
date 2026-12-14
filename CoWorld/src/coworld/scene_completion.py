@@ -225,6 +225,25 @@ def _complete(run, cfg, candidates, seen):
             revision = snapshot(run, work, case["case_id"], parent["snapshot"]["revision"])
             consider(revision, work, dest / "validation", dest / "assessment", parent)
 
+    if cfg.get("coverage_repair"):
+        from .coverage_repair import propose
+
+        parent = choose_candidate(candidates)
+        dest = base / "coverage"
+        revision = propose(run, parent, plan, cfg, adapter)
+        if revision:
+            candidate = consider(revision, verified(run, revision), dest / "validation",
+                                 dest / "assessment", parent)
+            if candidate and candidate in candidates and Decimal(candidate["score"]) < Decimal(parent["score"]):
+                candidates.remove(candidate)
+            promoted = candidate is not None and choose_candidate(candidates) is candidate
+            write(dest / "decision.json", dict(
+                parent=parent["snapshot"]["revision"], candidate=revision["revision"],
+                parent_score=parent["score"], candidate_score=candidate["score"] if candidate else None,
+                status="promoted" if promoted else "retained_parent",
+                reason="Local comparison, reopen, hard-item preservation and whole-scene score.",
+                provisional=True))
+
     return _publish_completion(run, candidates, seen)
 
 
@@ -258,6 +277,12 @@ def _publish_completion(run, candidates, seen, *, budget_stop=None):
     handoff(run, "06-final-delivery", manifest, evidence)
     result = {**best, "evidence": [artifact(run, base / "manifest.json").model_dump()],
               "candidates": list(seen), "eligible": [c["snapshot"]["revision"] for c in candidates]}
+    coverage = base / "coverage"
+    if coverage.exists():
+        for name in ("before/coverage.json", "diagnosis.json", "request.json", "scope.json",
+                     "after/coverage.json", "comparison.json", "decision.json"):
+            if (coverage / name).is_file():
+                result["evidence"].append(artifact(run, coverage / name).model_dump())
     if budget_stop:
         result["evidence"].append(evidence[-1].model_dump())
     write(base / "delivery.json", result)

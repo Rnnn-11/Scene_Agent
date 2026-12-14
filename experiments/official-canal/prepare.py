@@ -131,6 +131,7 @@ def main():
     parser.add_argument("--native", type=Path, required=True, help="Pinned native 3DCodeVerse checkout")
     parser.add_argument("--native-python", type=Path, required=True, help="Its installed Python executable")
     parser.add_argument("--run", required=True, help="Name of a new run folder")
+    parser.add_argument("--coverage-repair", action="store_true", help="Freeze internal coverage inspection and a single scoped repair")
     parser.add_argument("--local-media", action="store_true", help="Enable the locked local media adapters")
     parser.add_argument("--media-profile", choices=("flux-wan-vace", "wan-t2v", "qwen-wan-t2v"), default="flux-wan-vace",
                         help="Select which locked local media stack to freeze")
@@ -178,6 +179,8 @@ def main():
     # Keep SQLite token accounting available without an operational token cap.
     cfg["budgets"].update(tokens=2**62, model_calls=20)
     cfg["whole_scene_repairs"] = 1
+    if args.coverage_repair:
+        cfg["coverage_repair"] = True
     cfg["review_layout_media"] = args.local_media
     if args.local_media:
         media_provenance = configure_local_media(

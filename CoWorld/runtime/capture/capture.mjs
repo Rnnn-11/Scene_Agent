@@ -19,14 +19,14 @@ try {
   const frames=[];
   for(let i=0;i<plan.frames;i++) {
     const key=[0,Math.floor(plan.frames/2),plan.frames-1].includes(i);
-    const passes=key ? ['rgb','gray','instance','semantic','region','depth'] : ['gray'];
+    const passes=plan.views ? ['rgb','instance'] : key ? ['rgb','gray','instance','semantic','region','depth'] : ['gray'];
     const {camera,media}=await page.evaluate((i,p)=>window.sample(i,p),i,passes);
     const tag=String(i).padStart(3,'0'); const files={};
     for(const [pass,b64] of Object.entries(media)) {
       files[pass]=pass+'-'+tag+'.png';
       await fs.writeFile(path.join(out,files[pass]),Buffer.from(b64,'base64'));
     }
-    frames.push({index:i,t_sec:i/plan.fps,camera,passes:files});
+    frames.push({index:i,t_sec:camera.t_sec,camera,passes:files});
   }
   await fs.writeFile(path.join(out,'frames.json'),JSON.stringify({...info,renderer:runner.renderer,frames}));
 } finally {
