@@ -95,11 +95,11 @@ def measure(plan, folder, views, capture):
     return dict(regions=regions, objects=objects, frames=frames)
 
 
-def inspect_scene(ws, folder, plan, cfg):
+def inspect_scene(ws, folder, plan, cfg, *, extra=()):
     ws, folder = ws.resolve(), folder.resolve()
     if folder.is_relative_to(ws):
         raise Failure('invalid_path', 'inspection output must be outside the scene')
-    views = inspection_views(plan)
+    views = inspection_views(plan) + list(extra)
     request = dict(width=768, height=432, fps=1, frames=len(views), views=views, object_id=None)
     runtime = Path('runtime/capture')
     identity = dict(source=describe(ws), plan=digest(canonical(plan.model_dump())),

@@ -108,3 +108,15 @@ def test_media_scoped_to_use(tmp_path):
     p.write_text('changed')
     with pytest.raises(Failure):
         references(tmp_path,[p],'town',True)
+
+
+def test_active_evidence():
+    from coworld.world.active import next_views
+    w=World(style='brick',nodes=[part(),part('b')])
+    capture=dict(registry=[dict(object_id='cw3/rear',world_aabb_m=[[-2,0,-2],[2,5,2]]),
+                           dict(object_id='cw3/b',world_aabb_m=[[-3,0,-11],[3,10,-4]])])
+    data=dict(objects={'cw3/rear':dict(views={}), 'cw3/b':dict(views={'x':5000})})
+    views=next_views(w,capture,data,limit=1)
+    assert len(views)==2 and all(v['name'].startswith('detail-rear-') for v in views)
+    assert not any(v['name'].endswith('-rear') for v in views)
+    assert next_views(w,capture,data,skip=['b','rear'])==[]
