@@ -19,7 +19,6 @@ from coworld.workspace import describe, filehash, read
 
 # Canonical module names let the in-page import map resolve cyclic imports as well.
 IMPORT = re.compile(r"""(\b(?:from|import)\s*(?:\(\s*)?)(['"])(three(?:/[^'"]+)?|\.{1,2}/[^'"\n]+\.m?js)\2""")
-ASSET = re.compile(r"""new\s+URL\(\s*(['"`])([^'"`]+)\1\s*,\s*import\.meta\.url\s*\)""")
 
 
 def bundle(ws, three):
@@ -56,15 +55,8 @@ def bundle(ws, three):
             key = visit(resolve(match[3]))
             return match[1] + json.dumps('canal/' + key)
 
-        def resource(match):
-            key = posixpath.normpath(posixpath.join(posixpath.dirname(name), match[2])).lstrip('/')
-            if key not in assets:
-                return match[0]
-            return 'new URL(' + json.dumps(assets[key]) + ')'
-
         source = file.read_text(encoding='utf-8')
         if name.startswith("src/"):
-            source = ASSET.sub(resource, source)
             for key, uri in assets.items():
                 if key.startswith('assets/'):
                     source = source.replace('"/' + key + '"', json.dumps(uri)).replace("'/" + key + "'", json.dumps(uri))
@@ -73,7 +65,15 @@ def bundle(ws, three):
 
     for name in ['three', 'three/addons/controls/OrbitControls.js', 'three/addons/loaders/GLTFLoader.js', 'src/scene.js']:
         visit(name)
-    return dict(modules=sources, assets=assets, license=(three / 'LICENSE').read_text())
+    license_text = (three / 'LICENSE').read_text()
+    if 'src/lib/signage.js' in sources:
+        fonts = three / 'examples/fonts'
+        for face in ('regular', 'bold'):
+            file = fonts / f'helvetiker_{face}.typeface.json'
+            assets['node_modules/three/examples/fonts/' + file.name] = (
+                'data:application/json;base64,' + base64.b64encode(file.read_bytes()).decode())
+        license_text += '\n' + (fonts / 'LICENSE').read_text()
+    return dict(modules=sources, assets=assets, license=license_text)
 
 
 def export_pair(run, three, out):

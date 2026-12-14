@@ -141,3 +141,5 @@ bash ../experiments/official-canal/recover.sh --resume-judge --live
 通过 VS Code 端口代理访问 `/proxy/35144/index.html`。两个单独的文件 `coworld.html` 和 `native.html` 都能下载后直接在支持 WebGL2 和 import maps 的现代浏览器中打开。离线对比时请将三个 HTML 文件放在同一目录。文件包含场景代码和资源，请按项目权限保管。
 
 初始画面暂停在第 0 秒。可以播放、拖动时间条、切换原相机和自由观察。后排与俯视镜头根据各自布局估算，软件渲染时关闭阴影以减少等待。预览镜头与画质调整均不参与终评。
+
+旧版 `native.html` 若提示 `Failed to construct 'URL': Invalid URL`，更新仓库后用上方命令重新导出。新文件包含招牌模块需要的 Three.js 字体和许可，浏览器离线解析字体与着色器的相对路径。旧文件保持原样，请打开新目录中的文件。

@@ -19,8 +19,26 @@ const el=id=>document.getElementById(id),data=JSON.parse(el('data').textContent)
 document.title=el('title').textContent=data.title;el('score').textContent=Number(data.score).toFixed(4);
 function fail(e){el('note').hidden=false;el('note').textContent='加载失败 · '+(e.message||e);console.error(e)}
 addEventListener('error',e=>fail(e.error||e));addEventListener('unhandledrejection',e=>fail(e.reason));
-const imports={};
-for(const [name,source] of Object.entries(data.modules))imports['canal/'+name]=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+// A blob URL cannot be a base for "../fonts/" + file or a relative shader path.
+// Only scene modules get this URL constructor. Resolve using their original paths.
+const imports={},modulePaths=new Map();
+class SceneAssetURL extends URL{
+ constructor(path,base){
+  const original=modulePaths.get(String(base));
+  super(path,original||base);
+  if(this.origin==='https://canal.invalid'){
+   const key=decodeURIComponent(this.pathname.slice(1));
+   if(data.assets[key])this.href=data.assets[key];
+   else if(!this.pathname.endsWith('/'))throw Error('预览缺少资源 · '+key);
+  }
+ }
+}
+for(const [name,source] of Object.entries(data.modules)){
+ const prelude=name.startsWith('src/')&&source.includes('import.meta.url')?'const URL=SceneAssetURL;\n':'';
+ const blob=URL.createObjectURL(new Blob([prelude,source],{type:'text/javascript'}));
+ imports['canal/'+name]=blob;
+ modulePaths.set(blob,'https://canal.invalid/'+name);
+}
 const map=document.createElement('script');map.type='importmap';map.textContent=JSON.stringify({imports});document.head.append(map);
 async function boot(){
  const T=await import('canal/three/build/three.module.js');
