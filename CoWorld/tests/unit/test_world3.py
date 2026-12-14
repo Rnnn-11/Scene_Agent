@@ -137,3 +137,134 @@ def test_library_only_accepts_versioned_data(tmp_path):
     write(path,dict(data,code='untrusted'))
     with pytest.raises(ValueError):
         freeze(path)
+
+
+def test_syntax_normalizes_unicode_digits_and_preserves_strings_and_comments(tmp_path):
+    from coworld.workspace import digest, read
+    from coworld.world.syntax import check_module
+
+    # Exact regression from Xiaomi canal-v3-pilot line 137 plus integer-start digits and strings/comments.
+    raw = (
+        "// comment with ۳.۱۳ stays intact\n"
+        "export function build(T) {\n"
+        "  const label = '3.۱۳';\n"
+        "  const a = [0.216*sx, 3.۱۳, 0.216*sz];\n"
+        "  const b = [۳.13, ۱۳, .۵];\n"
+        "  return new T.Group();\n"
+        "}\n"
+    )
+    audit = tmp_path / "syntax-0.json"
+    fixed, error = check_module(raw, audit)
+    assert error == ""
+    assert "const a = [0.216*sx, 3.13, 0.216*sz];" in fixed
+    assert "const b = [3.13, 13, .5];" in fixed
+    assert "// comment with ۳.۱۳ stays intact" in fixed
+    assert "const label = '3.۱۳';" in fixed
+    record = read(audit)
+    assert record["status"] == "pass"
+    assert record["input_sha256"] == digest(raw.encode())
+    assert record["output_sha256"] == digest(fixed.encode())
+    assert len(record["changes"]) == 4
+
+    # Unsafe property/identifier contexts and genuine syntax errors must NOT be silently mangled.
+    for bad in (
+        "export function build(T){return obj.۱۳;}",
+        "export function build(T){return ۱۳foo;}",
+        "export function build(T){return (;}",
+        "function helper(){return 1;}",
+    ):
+        out, err = check_module(bad, tmp_path / "bad.json")
+        assert err != ""
+        assert out == bad
+
+
+def test_scheduler_repairs_unicode_digits_deterministically_and_retries_model_on_syntax_error(tmp_path, monkeypatch):
+    from coworld.workspace import read
+    from coworld.world.scheduler import configure, schedule
+
+    cfg = configure(dict(codex={"model": "fixture"}, budgets={}))
+    calls = []
+
+    def invoke(self, stage, root, log, payload, **kwargs):
+        calls.append((stage, log.name, "syntax_repair" in payload))
+        if stage == "world_director":
+            return World(
+                style="brick",
+                nodes=[part("lamp", "custom"), part("boat", "motion")],
+            ).model_dump()
+        if payload["task"]["id"] == "lamp":
+            return {"source": "export function build(T){const y=3.۱۳;return new T.Group();}"}
+        if "syntax_repair" not in payload:
+            return {"source": "export function build(T){return (;}"}
+        assert "SyntaxError" in payload["syntax_repair"]["diagnostic"]
+        assert payload["syntax_repair"]["attempt"] == 1
+        return {"source": "export function build(T){return new T.Group();}"}
+
+    monkeypatch.setattr("coworld.adapters.codex.CodexAgent.invoke", invoke)
+    schedule(tmp_path, plan(), dict(prompt="fixture", must_have=[]), cfg, [])
+
+    # world.order() visits boat before lamp: boat repaired via 1 repair call; lamp fixed deterministically in 1 call.
+    assert calls == [
+        ("world_director", "call", False),
+        ("world_author", "call", False),
+        ("world_author", "repair-1", True),
+        ("world_author", "call", False),
+    ]
+    lamp_res = read(tmp_path / "world/tasks/author-lamp/result.json")
+    assert "3.13" in lamp_res["source"]
+    assert read(tmp_path / "world/tasks/author-lamp/syntax-0.json")["status"] == "pass"
+    assert read(tmp_path / "world/tasks/author-boat/syntax-0.json")["status"] == "invalid"
+    assert read(tmp_path / "world/tasks/author-boat/syntax-1.json")["status"] == "pass"
+
+
+def test_recover_forks_blocked_world_engine_and_resumes_without_recalling_model(tmp_path, monkeypatch):
+    import json
+    from coworld.workspace import canonical, digest, filehash, read, write
+    from coworld.world.recover import recover
+    from coworld.world.scheduler import Module, configure, schedule
+
+    engine = tmp_path / "orig/group-01/coworld/engine"
+    engine.mkdir(parents=True)
+    cfg = configure(dict(codex={"model": "fixture"}, budgets={}))
+    write(engine / "generation-state.json", dict(status="blocked", stage="world", completed=["intent", "plan"]))
+    write(engine / "generation-config.json", cfg)
+
+    # Simulate an interrupted world stage where director succeeded and author-lamp
+    # wrote call/receipt.json + call/result.json with Persian digits before syntax check failed.
+    def failing_invoke(self, stage, root, log, payload, **kwargs):
+        log.mkdir(parents=True, exist_ok=True)
+        if stage == "world_director":
+            return World(style="brick", nodes=[part("lamp", "custom")]).model_dump()
+        prompt_text = (
+            (Path(__file__).parents[2] / "src/coworld/prompts" / (stage + ".md")).read_text()
+            + "\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        (log / "prompt.txt").write_text(prompt_text)
+        res = {"source": "export function build(T){const y=3.۱۳;return new T.Group();}"}
+        write(log / "result.json", res)
+        key = digest(canonical([str(log.resolve()), prompt_text, self.cfg, [], kwargs["schema"]]))
+        write(log / "receipt.json", dict(key=key, result_sha256=filehash(log / "result.json"), tokens=10, edited_files={}))
+        raise Failure("simulated_old_node_failure", "node check failed")
+
+    monkeypatch.setattr("coworld.adapters.codex.CodexAgent.invoke", failing_invoke)
+    with pytest.raises(Failure, match="node check failed"):
+        schedule(engine, plan(), dict(prompt="fixture", must_have=[]), cfg, [])
+    assert not (engine / "world/tasks/author-lamp/done.json").exists()
+
+    target = tmp_path / "diag-fork"
+    report = recover(engine, target)
+    assert report["scope"] == "diagnostic_only"
+    assert [r["task"] for r in report["recovered"]] == ["author-lamp"]
+    # Original frozen engine remains completely untouched.
+    assert not (engine / "world/tasks/author-lamp/done.json").exists()
+    assert (target / "world/tasks/author-lamp/done.json").exists()
+    assert "3.13" in read(target / "world/tasks/author-lamp/result.json")["source"]
+
+    # Resuming schedule() on the diagnostic fork requires ZERO live model calls.
+    def forbid_invoke(*args, **kwargs):
+        raise AssertionError("Should not invoke model after recovery")
+
+    monkeypatch.setattr("coworld.adapters.codex.CodexAgent.invoke", forbid_invoke)
+    artifacts = schedule(target, plan(), dict(prompt="fixture", must_have=[]), cfg, [])
+    assert any(p.name == "cw3_lamp.js" for p in artifacts)

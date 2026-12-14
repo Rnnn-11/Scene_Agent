@@ -1,5 +1,4 @@
 """Serial, content-bound task queue. The existing adapter owns live reservations and receipts."""
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -10,6 +9,7 @@ from ..workspace import Failure, canonical, digest, filehash, read, write
 from .compiler import SDK, compile_modules
 from .graph import World
 from .media import references
+from .syntax import check_module
 
 
 class Module(Strict):
@@ -41,16 +41,25 @@ def _call(run, cfg, name, stage, payload, images, schema):
     write(job/'request.json', request)
     write(job/'state.json', dict(status='running', key=key))
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            agent = CodexAgent({**cfg, 'codex': {**cfg['codex'], 'shell_tool': False}}, True)
-            response = agent.invoke(stage, Path(tmp), job/'call', payload, images=images,
-                                    schema=schema.model_json_schema())
-        result = schema.model_validate(response)
-        if schema is Module:
-            if 'export function build(' not in result.source:
-                raise Failure('invalid_module', name)
-            subprocess.run(['node','--input-type=module','--check'], input=result.source,
-                           text=True, check=True, capture_output=True, timeout=30)
+        agent = CodexAgent({**cfg, 'codex': {**cfg['codex'], 'shell_tool': False}}, True)
+        inputs = payload
+        for attempt in range(3):
+            call = job / ('call' if not attempt else f'repair-{attempt}')
+            with tempfile.TemporaryDirectory() as tmp:
+                response = agent.invoke(stage, Path(tmp), call, inputs, images=images,
+                                        schema=schema.model_json_schema())
+            result = schema.model_validate(response)
+            if schema is not Module:
+                break
+            source, error = check_module(result.source, job / f'syntax-{attempt}.json')
+            if not error:
+                result = Module(source=source)
+                break
+            if attempt == 2:
+                raise Failure('invalid_module', f'{name}: {error[:400]}')
+            inputs = {**payload, 'syntax_repair': {
+                'instruction': 'Fix only the reported error. Preserve the scene and return the complete module. Use ASCII digits in numeric literals.',
+                'source': source, 'diagnostic': error[:2000], 'attempt': attempt + 1}}
         write(job/'result.json', result.model_dump())
         write(done, dict(key=key, output=artifact(run,job/'result.json').model_dump()))
         write(job/'state.json', dict(status='generated', key=key))
