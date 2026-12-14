@@ -131,6 +131,10 @@ def main():
     parser.add_argument("--native", type=Path, required=True, help="Pinned native 3DCodeVerse checkout")
     parser.add_argument("--native-python", type=Path, required=True, help="Its installed Python executable")
     parser.add_argument("--run", required=True, help="Name of a new run folder")
+    parser.add_argument("--v3", action="store_true", help="Freeze the hierarchical workflow with serial model transport")
+    parser.add_argument("--groups", type=int, choices=(1, 3), default=1)
+    parser.add_argument("--native-minutes", type=int, choices=(60,180), default=60)
+    parser.add_argument("--world-repairs", type=int, choices=range(0,9), default=3)
     parser.add_argument("--coverage-repair", action="store_true", help="Freeze internal coverage inspection and a single scoped repair")
     parser.add_argument("--local-media", action="store_true", help="Enable the locked local media adapters")
     parser.add_argument("--media-profile", choices=("flux-wan-vace", "wan-t2v", "qwen-wan-t2v"), default="flux-wan-vace",
@@ -146,9 +150,12 @@ def main():
     if run.exists():
         raise SystemExit(f"{run} already exists; pick a new name for this protocol")
     wrapper = Path(__file__).resolve().parent / "bin/codex"
+    transport = wrapper
+    if args.v3:
+        wrapper = wrapper.parents[1] / "serial/codex"
     codex = shutil.which("codex")
     if not codex or Path(codex).resolve() != wrapper:
-        raise SystemExit("Put the experiment's bin/ directory first on PATH.")
+        raise SystemExit(f"Put {wrapper.parent} first on PATH.")
     native = args.native.resolve()
     native_python = args.native_python.absolute()
     if not os.access(native_python, os.X_OK):
@@ -194,15 +201,20 @@ def main():
     else:
         cfg["layout_proposals"] = []
         media_provenance = None
+    if args.v3:
+        from coworld.world.scheduler import configure
+        configure(cfg)
+        cfg['world_repairs'] = args.world_repairs
     inputs = sorted(p for area in ("src/coworld", "runtime", "configs", "third_party/wan2.1")
                     for p in Path(area).rglob("*")
                     if p.is_file() and "__pycache__" not in p.parts)
-    protocol.update(status="frozen", scope="preliminary", groups=1, configuration=cfg,
+    protocol.update(status="frozen", scope="preliminary" if args.groups==1 else "formal", groups=args.groups, configuration=cfg,
                     implementation={str(p): filehash(p) for p in inputs},
-                    conclusion_scope="one independently generated pilot pair on the official canal task")
+                    conclusion_scope=("one independently generated pilot pair on the official canal task" if args.groups==1
+                                      else "three independent pairs on the official canal task"))
     protocol["modeling"]["model"] = MODEL
     protocol["sides"]["coworld"].update(commit=coworld_commit, source_path=source_path, source_tree=source_tree)
-    protocol["sides"]["native"].update(commit=NATIVE, checkout=str(native), rounds=2, max_minutes=60,
+    protocol["sides"]["native"].update(commit=NATIVE, checkout=str(native), rounds=2, max_minutes=args.native_minutes,
                                        python=str(native_python))
     protocol["scoring"].update(renderer_commit=RENDERER, judge=cfg["independent_judge"],
                                sampling={"frame_times_s": [0, 1.5], "timing_fps": 60, "timing_window_s": 1.5},
@@ -216,6 +228,8 @@ def main():
         "local_media_profile": args.media_profile if args.local_media else None,
         "local_media_provenance": media_provenance,
     }
+    if args.v3:
+        protocol["runtime"].update(serial=True, transport_sha256=filehash(transport))
     run.mkdir(parents=True, exist_ok=False)
     write(run / "frozen.json", protocol)
     print(run / "frozen.json")

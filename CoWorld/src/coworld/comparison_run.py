@@ -28,6 +28,8 @@ def native_environment(cell, protocol, cfg):
            "C3D_LIMITS__MAX_PARALLEL_AGENTS": "1", "C3D_LIMITS__MAX_PARALLEL_BUILDS": "1",
            "PYTHONUNBUFFERED": "1"}
     runtime = protocol.get("runtime", {})
+    if runtime.get("serial"):
+        env["COWORLD_NATIVE_SERIAL"] = "1"
     env.pop("COWORLD_MIFY_WRAPPER_SHA256", None)
     if runtime.get("model_transport") == "mify/responses":
         if env.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/") != runtime["gateway_base_url"]:
@@ -116,6 +118,14 @@ def run_comparison_side(run, protocol, group, side):
     if case["content_sha256"] != protocol["case"]["content_sha256"] or len(case["must_have"]) != 12:
         raise Failure("stale_revision", "Official prompt changed")
     cfg = protocol["configuration"]
+    runtime = protocol.get("runtime", {})
+    if runtime.get("serial"):
+        import shutil
+        wrapper = Path(shutil.which("codex") or ".").resolve()
+        if (not wrapper.is_file() or filehash(wrapper)!=runtime["wrapper_sha256"]
+                or filehash(wrapper.parents[1]/"bin/codex")!=runtime["transport_sha256"]
+                or os.getenv("MIFY_RESPONSES_BASE_URL","http://model.mify.ai.srv/v1").rstrip("/")!=runtime["gateway_base_url"]):
+            raise Failure("unfrozen_transport", "serial gateway differs from frozen protocol")
     if any(cfg["codex"][k] != protocol["modeling"][k] for k in ("model", "effort")):
         raise Failure("invalid_protocol", "The configured generator is different from the frozen model")
     for name, expected in protocol.get("implementation", {}).items():
