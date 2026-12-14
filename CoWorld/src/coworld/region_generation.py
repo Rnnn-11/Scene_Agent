@@ -22,6 +22,7 @@ from .workspace import (
     copy_source,
     digest,
     lock,
+    materialize_internal_symlinks,
     read,
     snapshot,
     verified,
@@ -100,6 +101,7 @@ def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **con
     answer = CodexAgent(cfg, True).invoke(
         "scene_region", workspace, log, payload, images=images,
         schema=RegionalEdit.model_json_schema(), edit=True)
+    materialize_internal_symlinks(workspace)
     return RegionalEdit.model_validate(answer)
 
 

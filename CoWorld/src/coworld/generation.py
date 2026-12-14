@@ -12,7 +12,7 @@ from .scene_records import (BlockoutReview, DeliveryManifest, Finding, LayoutPro
     RunState, SceneCandidate, SceneIntent, ScenePlan, SceneValidationReport,
     artifact, handoff, verify_artifact, verify_handoffs)
 from .workspace import (Failure, canonical, copy_source, describe, digest, filehash,
-    lock, read, snapshot, verified, write)
+    lock, materialize_internal_symlinks, read, snapshot, verified, write)
 
 
 def _timed_out_edit(log, stage, images, cfg):
@@ -280,6 +280,8 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                     if not isinstance(exc, subprocess.TimeoutExpired) or not _timed_out_edit(log, stage, reference_images, cfg):
                         raise
                     timed_out = True
+                if not timed_out:
+                    materialize_internal_symlinks(ws)
                 if any(filehash(ws / p) != h for p, h in protected.items()):
                     raise Failure('protected_change', 'builder changed plan or spec')
                 if timed_out:

@@ -268,3 +268,40 @@ def test_recover_forks_blocked_world_engine_and_resumes_without_recalling_model(
     monkeypatch.setattr("coworld.adapters.codex.CodexAgent.invoke", forbid_invoke)
     artifacts = schedule(target, plan(), dict(prompt="fixture", must_have=[]), cfg, [])
     assert any(p.name == "cw3_lamp.js" for p in artifacts)
+
+
+def test_materialize_internal_symlinks_copies_safe_aliases_and_rejects_escapes(tmp_path):
+    from coworld.workspace import describe, filehash, materialize_internal_symlinks
+
+    ws = tmp_path / "ws"
+    (ws / "src/assets").mkdir(parents=True)
+    (ws / "public").mkdir()
+    (ws / "spec.json").write_text("{}")
+    (ws / "plan.json").write_text("{}")
+    target = ws / "src/assets/bicycle.js"
+    target.write_text("export function buildBicycle(){return null;}\n")
+    alias = ws / "src/assets/Bicycle.js"
+    alias.symlink_to("bicycle.js")
+
+    changed = materialize_internal_symlinks(ws)
+    assert changed == ["src/assets/Bicycle.js"]
+    assert not alias.is_symlink() and alias.is_file()
+    assert filehash(alias) == filehash(target)
+    assert describe(ws)["tree_sha256"]
+
+    # Escaping symlink must still be rejected.
+    outside = tmp_path / "secret.txt"
+    outside.write_text("nope")
+    escape = ws / "src/assets/Escape.js"
+    escape.symlink_to(outside)
+    with pytest.raises(Failure) as exc:
+        materialize_internal_symlinks(ws)
+    assert exc.value.code == "invalid_path"
+    escape.unlink()
+
+    # Dangling symlink must still be rejected.
+    dangling = ws / "src/assets/Missing.js"
+    dangling.symlink_to("does_not_exist.js")
+    with pytest.raises(Failure) as exc:
+        materialize_internal_symlinks(ws)
+    assert exc.value.code == "invalid_path"

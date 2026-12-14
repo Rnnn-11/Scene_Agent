@@ -15,7 +15,18 @@ from .region_generation import refine_region, reviewed_source
 from .scene_adapter import ThreeSceneAdapter
 from .scene_records import DeliveryManifest, Finding, ScenePlan, SceneValidationReport, artifact, handoff, verify_artifact
 from .temporal import canal_timing
-from .workspace import Failure, copy_source, describe, filehash, lock, read, snapshot, verified, write
+from .workspace import (
+    Failure,
+    copy_source,
+    describe,
+    filehash,
+    lock,
+    materialize_internal_symlinks,
+    read,
+    snapshot,
+    verified,
+    write,
+)
 
 
 class TrialChoice(Strict):
@@ -214,6 +225,7 @@ def _complete(run, cfg, candidates, seen):
             "findings": score["improvement_plan"], "must_have": case["must_have"],
             "acceptance": score["acceptance_results"], "previous_revision": parent["snapshot"]["revision"],
         }, images=sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png")), edit=True)
+        materialize_internal_symlinks(work)
         after = describe(work)
         if (any(before[k] != after[k] for k in ("spec_sha256", "plan_sha256"))
                 or filehash(work / "scene-plan.json") != filehash(run / "scene-plan.json")):
