@@ -35,3 +35,36 @@ def test_graph():
 def test_invalid_graph(nodes):
     with pytest.raises(Failure):
         World(style='brick',nodes=nodes).order(plan())
+
+
+def test_native_sdk(tmp_path):
+    import subprocess
+    from coworld.world.compiler import compile_modules, install
+    nodes = [part('house' + str(i), kind) for i, kind in enumerate(['building','tree','path','prop'])]
+    modules = compile_modules(World(style='brick', nodes=nodes), plan(), {})
+    install(tmp_path, modules)
+    three = Path('vendor/3dcodeverse/harness/runtime_js/node_modules/three/build/three.module.js').resolve()
+    js = """
+import assert from 'node:assert/strict';
+import {mountWorld} from './src/assets/cw3_assembly.js';
+const scene = new T.Scene(), zone = new T.Group();
+zone.userData.c3d_zone='Town';
+zone.position.x = 3;
+scene.add(zone);
+mountWorld(T,scene)(0,0);
+assert.equal(zone.children.length,4);
+const house = zone.children[0];
+assert.equal(house.userData.coworldId,'cw3/house0');
+for(const face of ['Front','East','Rear','West']) {
+  assert(house.getObjectByName(face).getObjectByName('Glass'));
+}
+assert(house.getObjectByName('Roof'));
+const b=new T.Box3().setFromObject(house);
+assert(Math.abs(b.getCenter(new T.Vector3()).x)<.1);
+assert(b.max.y>=9.9 && b.min.y>-.12);
+"""
+    (tmp_path/'verify.mjs').write_text(f"import * as T from '{three.as_uri()}';\n"+js)
+    subprocess.run(['node','verify.mjs'], cwd=tmp_path, check=True)
+    (tmp_path/part('house0').path).write_text('untracked change')
+    with pytest.raises(Failure):
+        install(tmp_path,modules)
