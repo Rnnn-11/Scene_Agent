@@ -28,8 +28,10 @@ def _blocked(eye, target, boxes):
 
 
 def next_views(world, capture, survey, skip=(), limit=3):
+    # Descendant meshes inside the target must not occlude their own anchor.
+    anchors = {n.oid for n in world.nodes if n.kind != 'group'}
     bounds={r['object_id']:np.asarray(r['world_aabb_m'],float)
-            for r in capture['registry'] if r.get('world_aabb_m') and r['object_id'].startswith('cw3/')}
+            for r in capture['registry'] if r.get('world_aabb_m') and r['object_id'] in anchors}
     candidates=[]
     for n in world.nodes:
         if n.kind=='group' or not n.accessible or n.id in skip or n.oid not in bounds:

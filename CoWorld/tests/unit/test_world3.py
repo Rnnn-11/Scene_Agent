@@ -305,3 +305,31 @@ def test_materialize_internal_symlinks_copies_safe_aliases_and_rejects_escapes(t
     with pytest.raises(Failure) as exc:
         materialize_internal_symlinks(ws)
     assert exc.value.code == "invalid_path"
+
+
+def test_multi_source_anchor_binding():
+    from coworld.world.scheduler import check_bindings
+    node = part()
+    world = World(style='brick', nodes=[node])
+    paths = ['src/regions/facade.js', node.path, 'src/assets/window.js']
+    row = dict(object_id=node.oid, zone_id='Town', edit_paths=paths,
+               world_aabb_m=[[-2, 0, -2], [2, 5, 2]])
+    child = dict(row, object_id=node.oid + '/door')
+    check_bindings(world, plan(), {'registry': [row, child]})
+    assert row['edit_paths'] == ['src/regions/facade.js', node.path, 'src/assets/window.js']
+    for bad in [dict(zone_id='Other'), dict(edit_paths=['src/other.js']),
+                dict(edit_paths=node.path), dict(edit_paths=[node.path]*2),
+                dict(world_aabb_m=None), dict(object_id='cw3/rear_alt')]:
+        with pytest.raises(Failure, match='cw3/rear'):
+            check_bindings(world, plan(), {'registry': [dict(row, **bad), child]})
+    with pytest.raises(Failure, match='duplicate'):
+        check_bindings(world, plan(), {'registry': [row, row]})
+
+
+def test_active_view_does_not_block_on_own_mesh():
+    from coworld.world.active import next_views
+    world = World(style='brick', nodes=[part()])
+    row = dict(object_id='cw3/rear', world_aabb_m=[[-2, 0, -2], [2, 5, 2]])
+    child = dict(row, object_id='cw3/rear/wall', parent_id='cw3/rear')
+    views = next_views(world, {'registry': [row, child]}, {'objects': {'cw3/rear': {'views': {}}}})
+    assert len(views) == 2

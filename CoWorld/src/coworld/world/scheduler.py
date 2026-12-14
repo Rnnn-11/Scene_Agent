@@ -123,14 +123,29 @@ def mount(run,ws,payload,install_modules):
 
 
 def check_bindings(world, plan, capture):
-    registry = {r['object_id']:r for r in capture['registry']}
-    zones = {r.id:r.zone for r in plan.regions}
-    missing=[]
+    registry = {}
+    for row in capture['registry']:
+        oid = row['object_id']
+        if oid in registry:
+            raise Failure('invalid_registry', f'duplicate object ID: {oid}')
+        registry[oid] = row
+    zones = {r.id: r.zone for r in plan.regions}
+    errors = []
     for n in world.order(plan):
-        if n.kind=='group':
+        if n.kind == 'group':
             continue
-        row=registry.get(n.oid)
-        if not row or row['zone_id']!=zones[n.region] or row['edit_paths']!=[n.path] or not row.get('world_aabb_m'):
-            missing.append(n.id)
-    if missing:
-        raise Failure('unassembled_tasks', ','.join(missing))
+        row = registry.get(n.oid)
+        if row is None:
+            errors.append(f'{n.oid}: missing anchor')
+            continue
+        if row.get('zone_id') != zones[n.region]:
+            errors.append(f'{n.oid}: expected zone {zones[n.region]}')
+        # Registry paths include dependencies. Edit authority remains scoped
+        # to node.path by coverage_repair, never to the registry list.
+        paths = row.get('edit_paths')
+        if not isinstance(paths, list) or paths.count(n.path) != 1:
+            errors.append(f'{n.oid}: expected one occurrence of {n.path}')
+        if not row.get('world_aabb_m'):
+            errors.append(f'{n.oid}: missing world bounds')
+    if errors:
+        raise Failure('unassembled_tasks', '; '.join(errors))
