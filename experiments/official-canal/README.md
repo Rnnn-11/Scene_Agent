@@ -143,3 +143,15 @@ bash ../experiments/official-canal/recover.sh --resume-judge --live
 初始画面暂停在第 0 秒。可以播放、拖动时间条、切换原相机和自由观察。后排与俯视镜头根据各自布局估算，软件渲染时关闭阴影以减少等待。预览镜头与画质调整均不参与终评。
 
 旧版 `native.html` 若提示 `Failed to construct 'URL': Invalid URL`，更新仓库后用上方命令重新导出。新文件包含招牌模块需要的 Three.js 字体和许可，浏览器离线解析字体与着色器的相对路径。旧文件保持原样，请打开新目录中的文件。
+
+### 续跑已交付但在原生 Judge 的 git add 阶段中断的 v3 诊断
+
+在 CoWorld 目录运行。默认读取 canal-v3-diag-20261214-175426 及本机已生成的 /tmp/coworld-judge.LFfvJB6K。其他工作区可传 --run 和 --local（包含 workspace 和 judge-retry.json 的目录）。可显式设置 C3D_PYTHON、C3D_RUNTIME_JS、PUPPETEER_EXECUTABLE_PATH 和已有 Mify 环境。缺少缓存时使用原生 Judge 在临时副本重新打包，需有可用的本机浏览器环境。
+
+```bash
+bash ../experiments/official-canal/recover.sh --continue-v3 --max-calls 60 --live
+```
+
+移除 --live 可离线校验、归档评分材料和锁定续跑预算。初次执行会生成 continuation.json。每次恢复使用同一命令。仍有未决的模型请求时，先核实调用回执，不自动重复计费。共享账本累计限制 60 次，包含历史和未确定调用，最多用 59 次做选版与优化，剩余一次供单独终评。原配置和原评分失败日志保留。评估调用超时改为 1200 秒。整场修复、主动检查和候选取舍沿用原配置，可能提前停止。
+
+检查 completion/optimization.json、completion/delivery.json 与 diagnostic-final/report.json。首次评分、选版分和新工作区的独立终评分开报告。保留该次诊断原有的四帧时序协议。这次恢复不启动 Native，不进入正式三组统计。

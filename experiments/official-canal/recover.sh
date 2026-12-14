@@ -5,6 +5,22 @@ umask 077
 unset TMPDIR
 
 tools_dir="$(cd "$(dirname "$0")" && pwd)"
+if [[ ${1:-} == --continue-v3 ]]; then
+  # Do not execute cached tools from another user's /tmp directory.
+  for folder in /tmp/coworld-smoke.8oVN2H /tmp/coworld-render.RK9u3Q /tmp/coworld-judge.LFfvJB6K; do
+    if [[ -L "$folder" || ( -e "$folder" && ! -O "$folder" ) ]]; then
+      echo "Untrusted local cache: $folder" >&2
+      exit 1
+    fi
+  done
+  export C3D_PYTHON="${C3D_PYTHON:-/tmp/coworld-smoke.8oVN2H/venv/bin/python}"
+  if [[ -f /tmp/coworld-render.RK9u3Q/harness/runtime_js/probe_scene.mjs ]]; then
+    export C3D_RUNTIME_JS="${C3D_RUNTIME_JS:-/tmp/coworld-render.RK9u3Q/harness/runtime_js}"
+  fi
+  if [[ -x /tmp/coworld-judge.LFfvJB6K/browser/chrome ]]; then
+    export PUPPETEER_EXECUTABLE_PATH="${PUPPETEER_EXECUTABLE_PATH:-/tmp/coworld-judge.LFfvJB6K/browser/chrome}"
+  fi
+fi
 cd "$tools_dir/../../CoWorld"
 export PYTHONPATH="$PWD/src"
 export C3D_PYTHON="${C3D_PYTHON:-$PWD/.venv/bin/python}"
@@ -80,6 +96,14 @@ for arg in "$@"; do
     break
   fi
 done
+
+if [[ ${1:-} == --continue-v3 ]]; then
+  shift
+  export PATH="$tools_dir/serial:$PATH"
+  export COWORLD_NATIVE_SERIAL=1
+  "$C3D_PYTHON" -u "$tools_dir/continue_v3.py" "$@"
+  exit 0
+fi
 
 case "$*" in
   "--resume-judge"|"--resume-judge --live"|"--followup --live"|"--native-check"|"--native-repair --live"|"--native-clean"|"--native-clean --live"|"--native-clean --pair --live"|"--evidence-pair --live"|"--evidence-repair --live")

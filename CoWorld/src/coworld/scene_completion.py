@@ -49,7 +49,10 @@ def score_revision(run, workspace, revision, out, cfg, case):
     score_workspace(scoring, work, out / "rating", 0, revision, True, temporal=timing)
     ref = artifact(run, work / "judge/r00/score.json")
     write(receipt, ref.model_dump())
-    return read(verify_artifact(run, ref))
+    verdict = read(verify_artifact(run, ref))
+    if cfg.get("diagnostic_local_judge"):
+        print("Scored", out, verdict.get("overall"), flush=True)
+    return verdict
 
 
 def acceptance_findings(plan, source, judgment, ref, reopened=False):
@@ -81,12 +84,12 @@ def choose_candidate(candidates):
     ))
 
 
-def complete_scene(run, cfg):
+def complete_scene(run, cfg, *, blockout_cfg=None):
     run = run.resolve()
     with lock(run / ".completion.lock"):
         candidates, seen = [], {}
         try:
-            return _complete(run, cfg, candidates, seen)
+            return _complete(run, cfg, candidates, seen, blockout_cfg=blockout_cfg)
         except Failure as exc:
             if exc.code != "budget_exceeded":
                 raise
@@ -114,7 +117,7 @@ def _technical_delivery(run):
     }
 
 
-def _complete(run, cfg, candidates, seen):
+def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
     base = run / "completion"
     delivery = base / "delivery.json"
     if delivery.exists():
@@ -130,7 +133,9 @@ def _complete(run, cfg, candidates, seen):
     plan = ScenePlan.model_validate(read(run / "scene-plan.json"))
     albums = read(run / "blockout-evidence.json")
     reviews = []
-    review_cfg = {**cfg, "codex": cfg.get("independent_judge", cfg["codex"])}
+    # Revalidate original receipts under their original request including the old budget.
+    original = blockout_cfg if blockout_cfg is not None else cfg
+    review_cfg = {**original, "codex": original.get("independent_judge", original["codex"])}
     for index, revision in enumerate(albums):
         folder = base / f"blockout-{index}"
         reviews.append(review_blockout(folder, run, revision, review_cfg, live=True))
@@ -245,6 +250,8 @@ def _complete(run, cfg, candidates, seen):
         for step in range(cfg.get("world_repairs", 3) if v3 else 1):
             parent = choose_candidate(candidates)
             dest = base / (f"active-{step:02}" if v3 else "coverage")
+            if cfg.get("diagnostic_local_judge"):
+                print("Inspecting", dest, "parent score", parent["score"], flush=True)
             revision = propose(run, parent, plan, cfg, adapter, out=dest, skip=skip)
             if not revision:
                 if not v3:
@@ -268,6 +275,8 @@ def _complete(run, cfg, candidates, seen):
                 target = diagnosis.get("selected")
                 history.append(dict(step=step, target=target, **decision))
                 write(base/"optimization.json",history)
+                if cfg.get("diagnostic_local_judge"):
+                    print("Optimization", history[-1], flush=True)
                 if not target:
                     break
                 skip.append(target)
