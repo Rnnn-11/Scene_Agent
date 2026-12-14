@@ -29,12 +29,41 @@ try {
     scene.updateMatrixWorld(true);
     const nodes=[], geometry=[], materials=[], geo=new Map(), mats=new Map(), refs=[];
     const gaps=new Set(['procedural lighting and shader parity','motion outside 0–1.5s']);
+    const textures=[], ids=new Map();
+    function texture(map) {
+      if(!map) return null;
+      if(ids.has(map)) return ids.get(map);
+      try {
+        const image=map.image;
+        if(!image || !image.width || !image.height || image.width*image.height>16777216) throw Error();
+        const canvas=document.createElement('canvas');
+        canvas.width=image.width;
+        canvas.height=image.height;
+        const ctx=canvas.getContext('2d');
+        if(image.data) {
+          if(!(image.data instanceof Uint8Array) || image.data.length!==canvas.width*canvas.height*4) throw Error();
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(image.data),canvas.width,canvas.height),0,0);
+        } else ctx.drawImage(image,0,0);
+        if(!map.flipY) {
+          ctx.translate(0,canvas.height);
+          ctx.scale(1,-1);
+          ctx.drawImage(canvas,0,0);
+        }
+        if(map.rotation || !map.repeat.equals(new T.Vector2(1,1)) || map.offset.lengthSq()) gaps.add('texture transforms');
+        ids.set(map,textures.length);
+        textures.push({png:canvas.toDataURL().split(',')[1],srgb:map.colorSpace===T.SRGBColorSpace});
+        return ids.get(map);
+      } catch {
+        gaps.add('unsupported base-color texture');
+        return null;
+      }
+    }
     function material(m) {
       if(!mats.has(m)) {
-        if(m.map || m.normalMap || m.roughnessMap) gaps.add('texture maps');
+        if(m.normalMap || m.bumpMap || m.roughnessMap) gaps.add('normal, bump and roughness maps');
         if(m.isShaderMaterial) gaps.add('custom shader approximated');
         mats.set(m,materials.length);
-        materials.push({name:m.name || m.type, color:m.color?.toArray() || [.23,.32,.35],
+        materials.push({map:texture(m.map),name:m.name || m.type, color:m.color?.toArray() || [.23,.32,.35],
           roughness:m.roughness??.7, metalness:m.metalness??0, opacity:m.opacity??1});
       }
       return mats.get(m);
@@ -64,6 +93,8 @@ try {
         matrix:n.matrix.toArray(),keys:[]};
       nodes.push(entry);
       refs.push([n,entry]);
+      if(n.isDirectionalLight) entry.sun={color:n.color.toArray(),power:n.intensity,
+        direction:n.target.getWorldPosition(new T.Vector3()).sub(n.getWorldPosition(new T.Vector3())).normalize().toArray()};
       if(n.isMesh) {
         const shape=mesh(n);
         if(n.isSkinnedMesh || n.morphTargetInfluences?.length) gaps.add('skinning and morphs');
@@ -96,7 +127,7 @@ try {
         }
       }
     }
-    window.transfer=JSON.stringify({nodes,geometry,materials,cameras:paths,gaps:[...gaps]});
+    window.transfer=JSON.stringify({nodes,geometry,materials,textures,cameras:paths,gaps:[...gaps]});
     return window.transfer.length;
   });
   const file=await fs.open(out,'wx');
