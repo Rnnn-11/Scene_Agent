@@ -177,14 +177,21 @@ class MediaReview(Strict):
 
 
 def _admit_media(root, plan, prompt, paths, cfg):
+    from .world.media import Admission
+    schema = Admission if cfg.get('world3') else MediaReview
     with tempfile.TemporaryDirectory() as temp:
         reply = CodexAgent({**cfg, "codex": cfg.get("independent_judge", cfg["codex"])}, True).invoke(
-            "layout_admission", Path(temp), root / "calls/layout-admission",
+            "world_media" if cfg.get("world3") else "layout_admission", Path(temp), root / "calls/layout-admission",
             {"prompt": prompt, "regions": [r.model_dump() for r in plan.regions],
              "image_roles": [p.parent.name for p in paths]},
-            images=paths, schema=MediaReview.model_json_schema(),
+            images=paths, schema=schema.model_json_schema(),
         )
-    decisions = MediaReview.model_validate(reply).decisions
+    decisions = schema.model_validate(reply).decisions
+    if cfg.get('world3'):
+        for item in decisions:
+            if (not set(item.targets) <= {r.id for r in plan.regions}
+                    or item.admit != bool(item.roles)):
+                raise Failure('invalid_media_review', 'contradictory admission or unknown target')
     if sorted(item.index for item in decisions) != list(range(1, len(paths) + 1)):
         raise Failure("invalid_media_review", "Expected exactly one decision per numbered image")
     path = root / "layout-proposals/admission.json"

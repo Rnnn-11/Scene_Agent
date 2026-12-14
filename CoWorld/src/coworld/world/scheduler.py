@@ -9,6 +9,7 @@ from ..scene_records import artifact, verify_artifact
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from .compiler import SDK, compile_modules
 from .graph import World
+from .media import references
 
 
 class Module(Strict):
@@ -62,7 +63,8 @@ def _call(run, cfg, name, stage, payload, images, schema):
 def schedule(run, plan, case, cfg, images):
     if cfg['world_sdk_sha256'] != filehash(SDK):
         raise Failure('stale_revision', 'SDK changed')
-    context = dict(prompt=case['prompt'], requirements=case['must_have'], plan=plan.model_dump())
+    images, roles = references(run, images, motion=True)
+    context = dict(reference_roles=roles, prompt=case['prompt'], requirements=case['must_have'], plan=plan.model_dump())
     world = _call(run,cfg,'director','world_director',context,images,World)
     order = world.order(plan)
     base = run/'world'
@@ -74,10 +76,11 @@ def schedule(run, plan, case, cfg, images):
                     children=[p.id for p in order if p.parent==node.id],
                     module=node.path if node.kind!='group' else None, checks=node.checks)
         if node.kind in ('custom','motion'):
-            payload = dict(role=role,task=node.model_dump(),style=world.style,
+            local, labels = references(run, images, node.region, node.kind=='motion')
+            payload = dict(role=role,reference_roles=labels,task=node.model_dump(),style=world.style,
                            neighbors=[p.model_dump() for p in order if p.region==node.region and p.id!=node.id],
                            relations=plan.spatial_relations, requirements=case['must_have'],sdk=SDK.read_text())
-            custom[node.id] = _call(run,cfg,'author-'+node.id,'world_author',payload,images,Module).source
+            custom[node.id] = _call(run,cfg,'author-'+node.id,'world_author',payload,local,Module).source
         tasks.append(task)
     modules = compile_modules(world,plan,custom)
     for task in tasks:

@@ -91,3 +91,20 @@ def test_task_recovery(tmp_path,monkeypatch):
     (tmp_path/'world/tasks/author-clock/result.json').write_text('{}')
     with pytest.raises(Failure,match='result.json'):
         schedule(*args)
+
+
+def test_media_scoped_to_use(tmp_path):
+    from coworld.world.media import references
+    from coworld.scene_records import artifact
+    from coworld.workspace import write
+    p=tmp_path/'layout-proposals/video/0.png'
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b'fixture')
+    write(p.parents[1]/'admission.json',dict(decisions=[dict(index=1,admit=True,cue='foam',
+        roles=['motion_hint'],targets=['town'],image=artifact(tmp_path,p).model_dump())]))
+    assert references(tmp_path,[p],'town')==([],[])
+    assert references(tmp_path,[p],'elsewhere',True)==([],[])
+    assert references(tmp_path,[p],'town',True)[0]==[p]
+    p.write_text('changed')
+    with pytest.raises(Failure):
+        references(tmp_path,[p],'town',True)
