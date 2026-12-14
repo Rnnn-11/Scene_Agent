@@ -1,0 +1,96 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; img-src data: blob:; connect-src data: blob:; style-src 'unsafe-inline'; worker-src blob:">
+<title>运河小镇</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#18252a;color:#f1f6f6;font:14px system-ui;overflow:hidden}
+canvas{width:100%;height:100%;display:block;touch-action:none}#stage{position:fixed;inset:0}
+header,footer{position:fixed;display:flex;align-items:center;gap:9px;background:#101c21e8;padding:9px 12px;border:1px solid #ffffff25;border-radius:10px;max-width:calc(100% - 24px)}
+header{top:12px;left:12px}footer{bottom:12px;left:12px;flex-wrap:wrap}strong{font-size:16px}span{color:#9fdfd5;font-variant-numeric:tabular-nums}
+button,select{font:inherit;color:white;background:#284146;border:1px solid #517070;border-radius:6px;padding:6px;cursor:pointer;max-width:165px}
+#note{position:fixed;top:42%;left:10%;width:80%;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;background:#18252add;padding:14px;border-radius:10px}
+small{opacity:.86}@media(max-width:650px){small{display:none}footer{gap:6px;font-size:12px}}
+</style>
+<div id="stage"></div><header><strong id="title"></strong><span id="score"></span></header>
+<footer><select id="views" aria-label="相机视角"></select><input id="seek" type="range" aria-label="动画时间" min="0" max="8" step="0.05" value="0" style="width:85px"><button id="play">播放</button><button id="reset">重播</button><span id="time"></span><small>拖动旋转 · 右键平移 · 滚轮缩放</small></footer>
+<div id="note">正在加载三维场景…</div>
+<script type="application/json" id="data">__CANAL_DATA__</script>
+<script>
+const el=id=>document.getElementById(id),data=JSON.parse(el('data').textContent);
+document.title=el('title').textContent=data.title;el('score').textContent=Number(data.score).toFixed(4);
+function fail(e){el('note').hidden=false;el('note').textContent='加载失败 · '+(e.message||e);console.error(e)}
+addEventListener('error',e=>fail(e.error||e));addEventListener('unhandledrejection',e=>fail(e.reason));
+// A blob URL cannot be a base for "../fonts/" + file or a relative shader path.
+// Only scene modules get this URL constructor. Resolve using their original paths.
+const imports={},modulePaths=new Map();
+class SceneAssetURL extends URL{
+ constructor(path,base){
+  const original=modulePaths.get(String(base));
+  super(path,original||base);
+  if(this.origin==='https://canal.invalid'){
+   const key=decodeURIComponent(this.pathname.slice(1));
+   if(data.assets[key])this.href=data.assets[key];
+   else if(!this.pathname.endsWith('/'))throw Error('预览缺少资源 · '+key);
+  }
+ }
+}
+for(const [name,source] of Object.entries(data.modules)){
+ const prelude=name.startsWith('src/')&&source.includes('import.meta.url')?'const URL=SceneAssetURL;\n':'';
+ const blob=URL.createObjectURL(new Blob([prelude,source],{type:'text/javascript'}));
+ imports['canal/'+name]=blob;
+ modulePaths.set(blob,'https://canal.invalid/'+name);
+}
+const map=document.createElement('script');map.type='importmap';map.textContent=JSON.stringify({imports});document.head.append(map);
+async function boot(){
+ const T=await import('canal/three/build/three.module.js');
+ const {OrbitControls}=await import('canal/three/examples/jsm/controls/OrbitControls.js');
+ const {GLTFLoader}=await import('canal/three/examples/jsm/loaders/GLTFLoader.js');
+ const {createScene}=await import('canal/src/scene.js');
+ const renderer=new T.WebGLRenderer({antialias:window===parent});renderer.toneMapping=T.ACESFilmicToneMapping;
+ const gl=renderer.getContext(),debug=gl.getExtension('WEBGL_debug_renderer_info');
+ const software=debug&&/SwiftShader|llvmpipe/i.test(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL));
+ renderer.shadowMap.enabled=!software;renderer.shadowMap.type=T.PCFShadowMap;
+ renderer.setSize(innerWidth,innerHeight,false);el('stage').append(renderer.domElement);
+ const manager=new T.LoadingManager();manager.setURLModifier(url=>data.assets[url.replace(/^\//,'')]||url);
+ const model=await createScene({THREE:T,renderer,loaders:{manager,gltf:new GLTFLoader(manager),texture:new T.TextureLoader(manager),cube:new T.CubeTextureLoader(manager)}});
+ const {scene,cameras,update}=model, v=el('views'),s=data.survey;
+ const d=Math.max(s.length,...data.bounds.extents), w=data.bounds.extents[0]/2;
+ const presets={
+  overview:['全景俯视',[s.x+d*.52, d*.83,s.z+d*.65],[s.x,0,s.z]],
+  rear:['后排街区 · 左',[s.x-w-15,16,s.z+16],[s.x-w,5,s.z]],
+  right:['后排街区 · 右',[s.x+w+15,16,s.z-16],[s.x+w,5,s.z]],
+  far:['远端河岸',[s.x,7,s.z-s.length*.33],[s.x,3,s.z-s.length*.7]]
+ };
+ (cameras||[]).forEach((c,i)=>v.add(new Option('原镜头 '+(i+1)+' · '+c.name,String(i))));
+ for(const [key,[name]] of Object.entries(presets))v.add(new Option(name,key));
+ let camera,controls,follow,playing=true,t=0,last=performance.now(),dirty=true;
+ function setPose(p,target,fov=50){
+  camera.position.fromArray(p);camera.fov=fov;camera.updateProjectionMatrix();controls.target.fromArray(target);controls.update();dirty=true;
+ }
+ function select(key){
+  v.value=key;controls?.dispose();camera=new T.PerspectiveCamera(50,innerWidth/innerHeight,.05,2000);
+  controls=new OrbitControls(camera,renderer.domElement);controls.maxDistance=600;
+  controls.addEventListener('start',()=>{follow=false});controls.addEventListener('change',()=>{dirty=true});
+  follow=!presets[key];
+  if(!follow){const [,p,target]=presets[key];setPose(p,target)}
+  else {const c=model.cameras[Number(key)];setPose(c.position,c.lookAt,c.fov)}
+ }
+ function toggle(active){playing=active;el('play').textContent=active?'暂停':'播放';dirty=true}
+ function restart(){t=0;update?.(0,0);select(cameras?.length?'0':'overview');toggle(true)}
+ el('play').onclick=()=>toggle(!playing);el('reset').onclick=restart;v.onchange=()=>select(v.value);
+ addEventListener('message',e=>{if(e.source!==parent)return;const k=e.data?.view;if(k==='start')restart();else if(Object.hasOwn(presets,k))select(k)});
+ addEventListener('resize',()=>{renderer.setSize(innerWidth,innerHeight,false);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();dirty=true});
+ restart();toggle(false);
+ el("seek").oninput=e=>{toggle(false);t=Number(e.target.value)};
+ function draw(now){
+  const dt=Math.min(.1,(now-last)/1000);last=now;
+  if(playing||dirty){
+   if(playing)t=(t+Math.max(dt,0))%8;update?.(t,playing?Math.max(dt,0):0);
+   if(follow){const c=model.cameras[Number(v.value)];setPose(c.position,c.lookAt,c.fov)}
+   renderer.render(scene,camera);el("seek").value=t;el('time').textContent=t.toFixed(1)+' s';el('note').hidden=true;dirty=false;
+  }
+  requestAnimationFrame(draw);
+ }
+ draw(performance.now());
+}
+boot().catch(fail);
+</script></html>

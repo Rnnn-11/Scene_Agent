@@ -169,7 +169,14 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
             if not (author_ws / 'spec.json').exists():
                 adapter.harness.run('init', author_ws, args=init_args(case), log=run / 'planning/init.json')
             spec_hash = filehash(author_ws / 'spec.json')
-            agent.invoke('scene_plan', author_ws, run / 'calls/plan', {
+            coverage = {}
+            if cfg.get('coverage_repair'):
+                coverage['coverage_requirements'] = (
+                    'Give each explorable district explicit ownership, including secondary rows, side streets '
+                    'and accessible backs. Plan nested building and facade groups with independent, editable '
+                    'region modules. Distinguish inaccessible skyline from reachable streets. Mark shared paths.'
+                )
+            agent.invoke('scene_plan', author_ws, run / 'calls/plan', {**coverage,
                 'intent': intent.model_dump(), 'intent_sha256': filehash(run / 'intent.json'),
                 'schema': ScenePlan.model_json_schema(),
                 'native_contract': (Path(cfg['verse']) / 'harness/skills/3dcodeverse/references/plan-scene.md').read_text()}, edit=True)
@@ -226,6 +233,14 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                 protected = {p: filehash(ws / p) for p in ('spec.json', 'plan.json', 'scene-plan.json')}
                 payload = {'scene_plan': plan.model_dump(), 'native_contract':
                     (Path(cfg['verse']) / 'harness/skills/3d-lang-scene-threejs/SKILL.md').read_text()}
+                if cfg.get('coverage_repair'):
+                    payload['coverage_requirements'] = (
+                        'Keep a stable hierarchy of zones, buildings and components. For explorable buildings '
+                        'finish reachable side and rear walls, roof edges and transitions with coherent scale '
+                        'and detail, including distant rows. Reuse facade functions with controlled variation. '
+                        'Do not bake permanent simplification by distance to the first camera. Keep skyline '
+                        'proxies outside the explorable area. Preserve the user style and triangle budget.'
+                    )
                 if 'layout_proposals' in cfg:
                     payload['layout_proposals'] = [read(path) for path in proposals]
                     payload['reference_context'] = (

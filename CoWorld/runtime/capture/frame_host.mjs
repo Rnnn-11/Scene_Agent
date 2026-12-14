@@ -160,10 +160,16 @@ export async function boot(plan) {
     return renderer.domElement.toDataURL('image/png').split(',')[1];
   }
   window.sample=(i,passes)=>{
-    const t=i/fps;
-    if(i) update?.(t,1/fps);
+    const inspection=plan.views?.[i];
+    const t=inspection ? 0 : i/fps;
+    if(i && !inspection) update?.(t,1/fps);
     const authored=plan.mode==='survey' ? cameras[Math.round(i*(cameras.length-1)/Math.max(1,frames-1))] : null;
-    if(authored) {
+    if(inspection) {
+      cam.fov=inspection.fov;
+      cam.far=inspection.far;
+      cam.position.fromArray(inspection.position);
+      cam.lookAt(new T.Vector3().fromArray(inspection.lookAt));
+    } else if(authored) {
       cam.fov=authored.fov;
       cam.position.fromArray(authored.position); cam.lookAt(new T.Vector3().fromArray(authored.lookAt));
     } else {
@@ -171,7 +177,7 @@ export async function boot(plan) {
       cam.lookAt(focus);
     }
     cam.updateProjectionMatrix();cam.updateMatrixWorld();
-    const camera={camera_id:authored?.name || 'orbit-'+i,world_from_camera:cam.matrixWorld.toArray(),projection_matrix:cam.projectionMatrix.toArray(),
+    const camera={camera_id:inspection?.name || authored?.name || 'orbit-'+i,world_from_camera:cam.matrixWorld.toArray(),projection_matrix:cam.projectionMatrix.toArray(),
       near:cam.near,far:cam.far,width,height,t_sec:t};
     const media={};for(const pass of passes) media[pass]=draw(pass);
     for(const [i,n] of meshes.entries()) [n.material,n.visible,n.onBeforeRender]=original[i];

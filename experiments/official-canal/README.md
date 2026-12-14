@@ -127,3 +127,19 @@ bash ../experiments/official-canal/recover.sh --resume-judge --live
 第一条只预检。第二条也会先核对原始协议、源码、提示词与各张图片的哈希。若原生评委已经输出答案，先用锁定的原生评分器处理该答案。否则原样提交已归档的评审包一次，再为已选定的 CoWorld 快照采集同协议证据、独立评审一次。两侧串行，新增调用的等待上限为每次 1200 秒。超时请求可能已计费，服务端计费信息未取得。已有有效评分会复用，新的未决调用不会静默重试。
 
 诊断结果写入 `runs/canal-native180-clean-01-judge-resume/diagnostic.json`。原始记录和内部选版均保留。此流程不会重新生成场景或重评原生 R01。
+
+### 并排查看 clean-01 两个独立终评版
+
+在小米服务器的 `Scene_Agent/CoWorld` 目录运行，使用原实验 Python 环境和 Three.js 依赖。
+
+```bash
+"$C3D_PYTHON" -u ../experiments/official-canal/preview_pair.py --serve 35144
+```
+
+程序读取 `runs/canal-native180-clean-01-judge-resume`，核对两侧的评分文件、时序证据和场景源码哈希，在新的 `runs/canal-html-*` 目录中生成文件。省略 `--serve 35144` 即可仅导出。无需调用模型。
+
+通过 VS Code 端口代理访问 `/proxy/35144/index.html`。两个单独的文件 `coworld.html` 和 `native.html` 都能下载后直接在支持 WebGL2 和 import maps 的现代浏览器中打开。离线对比时请将三个 HTML 文件放在同一目录。文件包含场景代码和资源，请按项目权限保管。
+
+初始画面暂停在第 0 秒。可以播放、拖动时间条、切换原相机和自由观察。后排与俯视镜头根据各自布局估算，软件渲染时关闭阴影以减少等待。预览镜头与画质调整均不参与终评。
+
+旧版 `native.html` 若提示 `Failed to construct 'URL': Invalid URL`，更新仓库后用上方命令重新导出。新文件包含招牌模块需要的 Three.js 字体和许可，浏览器离线解析字体与着色器的相对路径。旧文件保持原样，请打开新目录中的文件。

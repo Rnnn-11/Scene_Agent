@@ -42,6 +42,13 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
+    gen.add_argument("--coverage-repair", action="store_true", help="Inspect peripheral views and try a scoped repair during completion.")
+    survey = sub.add_parser("inspect-coverage", help="Render independent internal views without model calls.")
+    src = survey.add_mutually_exclusive_group(required=True)
+    src.add_argument("--from-run", help="Inspect the selected completion snapshot of a previous run.")
+    src.add_argument("--workspace", type=Path)
+    survey.add_argument("--plan", type=Path)
+    survey.add_argument("--run", required=True)
     blockout = sub.add_parser("review-blockout")
     blockout.add_argument("--run", required=True)
     blockout.add_argument("--from-run", required=True)
@@ -133,7 +140,30 @@ def parser():
 
 def execute(a):
     cfg = config(a.config)
+    if a.cmd == "inspect-coverage":
+        from .scene_coverage import inspect_scene, write_gallery
+        from .scene_records import ScenePlan
+        out = runpath(a.run)
+        if out.exists():
+            raise Failure("run_exists", str(out))
+        if a.from_run:
+            if a.plan:
+                raise Failure("invalid_config", "a saved delivery already includes its plan")
+            parent = runpath(a.from_run)
+            scene = read(parent / "completion/delivery.json")["snapshot"]
+            workspace, plan = verified(parent, scene), parent / "scene-plan.json"
+        elif a.plan:
+            workspace, plan = a.workspace, a.plan
+        else:
+            raise Failure("invalid_config", "provide --plan with --workspace")
+        report = inspect_scene(workspace, out, ScenePlan.model_validate(read(plan)), cfg)
+        return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
+                "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.coverage_repair:
+            if not a.complete:
+                raise Failure("invalid_config", "--coverage-repair requires --complete")
+            cfg["coverage_repair"] = True
         from .generation import generate_scene
 
         run = runpath(a.run)
@@ -337,7 +367,7 @@ def main():
         )
         sys.exit(1)
     finally:
-        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region"):
+        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region", "inspect-coverage"):
             from .audit import summarize
 
             if args.run.isidentifier() or all(

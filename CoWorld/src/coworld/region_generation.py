@@ -34,6 +34,70 @@ class RegionalEdit(Strict):
     scope_proposals: list[str]
 
 
+def visual_inputs(parent, revision, review=None):
+    """Use real scene views first. Only admitted concepts can suggest appearance."""
+    inputs = []
+    album = parent / "blockout-evidence.json"
+    if album.exists():
+        entries = read(album).get(revision, {}).get("rgb", [])
+        for ref in entries[:4]:
+            verify_artifact(parent, ref)
+            inputs.append({"role": "current authored view", "image": ref})
+    elif review:
+        for finding in review.findings:
+            for ref in finding.evidence:
+                if ref.path.lower().endswith(".png") and len(inputs) < 4:
+                    inputs.append({"role": "observed evidence", "image": ref.model_dump()})
+    checkpoint = parent / "checkpoints/prebuild-layout.json"
+    if checkpoint.is_file():
+        refs = read(checkpoint)
+        for ref in refs:
+            if ref["path"] != "layout-proposals/admission.json":
+                continue
+            admitted = set()
+            for entry in read(verify_artifact(parent, ref))["decisions"]:
+                image = entry["image"]
+                if not entry["admit"] or image not in refs:
+                    continue
+                path = verify_artifact(parent, image)
+                modality = path.parent.name
+                if modality in ("image", "video") and modality not in admitted:
+                    inputs.append({"role": f"{modality} concept only", "cue": entry["cue"], "image": image})
+                    admitted.add(modality)
+    return inputs
+
+
+def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **context):
+    protected = {p for r in plan.regions for p in r.shared_resources}
+    protected.update(p for r in plan.regions if r.id not in task.target_regions for p in r.editable_paths)
+    permissions = {r.id: [p for p in r.editable_paths if p not in protected]
+                   for r in plan.regions if r.id in task.target_regions}
+    images = [verify_artifact(parent, entry["image"]) for entry in inputs]
+    zones = {r.zone for r in plan.regions if r.id in task.target_regions}
+    rows = registry["registry"]
+    if len(rows) > 80:
+        # A large scene can contain thousands of named submeshes. Keep full hashes
+        # for validation and give the editor the target hierarchy in breadth order.
+        roots = {r["object_id"] for r in rows if not r.get("parent_id")}
+        ranked = sorted((r for r in rows if r["zone_id"] in zones),
+                        key=lambda r: (r.get("parent_id") not in roots | {None}, -r.get("triangles", 0)))
+        rows = [{k: row[k] for k in ("object_id", "zone_id", "parent_id", "node_name",
+                                     "world_aabb_m", "edit_paths") if k in row} for row in ranked[:80]]
+    payload = {"task": task.model_dump(), "permissions": permissions,
+               "source_registry": rows, "registry_total": len(registry["registry"]),
+               "plan": plan.model_dump(), **context}
+    if images:
+        payload["visual_inputs"] = inputs
+        payload["image_guidance"] = (
+            "Images are in the listed order. Use current evidence for location and scale. "
+            "Use admitted concepts for visual cues only. Never infer movement from a single frame."
+        )
+    answer = CodexAgent(cfg, True).invoke(
+        "scene_region", workspace, log, payload, images=images,
+        schema=RegionalEdit.model_json_schema(), edit=True)
+    return RegionalEdit.model_validate(answer)
+
+
 def refine_region(run, parent, review_path, targets, cfg, *, live=False, resume=False, trial_criterion=None):
     if not live:
         raise Failure("live_required", "regional generation requires --live")
@@ -96,6 +160,9 @@ def _stage(run, parent, review_path, targets, cfg, resume, trial_criterion):
             'criterion': trial_criterion,
             'comparison_sha256': digest(canonical([task.plan_sha256, trial_criterion, sorted(targets)])),
         }
+    inputs = visual_inputs(parent, source["revision"], review)
+    if inputs:
+        identity["visual_inputs"] = inputs
     request = run / "request.json"
     if request.exists() and (not resume or read(request) != identity):
         raise Failure(
@@ -116,26 +183,8 @@ def _stage(run, parent, review_path, targets, cfg, resume, trial_criterion):
     if not workspace.exists():
         copy_source(base, workspace)
     registry = read(contained(parent, source["registry_ref"]))
-    permissions = {
-        region.id: region.editable_paths
-        for region in plan.regions
-        if region.id in targets
-    }
-    editor = CodexAgent(cfg, True)
-    payload = {"task": task.model_dump(), "permissions": permissions,
-               "source_registry": registry["registry"], "plan": plan.model_dump()}
-    if trial_criterion is not None:
-        payload['local_trial'] = identity['local_trial']
-    edit = RegionalEdit.model_validate(
-        editor.invoke(
-            "scene_region",
-            workspace,
-            run / "call",
-            payload,
-            schema=RegionalEdit.model_json_schema(),
-            edit=True,
-        )
-    )
+    extra = {"local_trial": identity["local_trial"]} if trial_criterion else {}
+    edit = edit_region(parent, workspace, run / "call", cfg, plan, task, registry, inputs, **extra)
     write(run / "edit-summary.json", edit.model_dump())
     adapter = ThreeSceneAdapter(cfg)
     gates = adapter.validate(workspace, run / "validation")
