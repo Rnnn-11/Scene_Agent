@@ -228,21 +228,37 @@ def _complete(run, cfg, candidates, seen):
     if cfg.get("coverage_repair"):
         from .coverage_repair import propose
 
-        parent = choose_candidate(candidates)
-        dest = base / "coverage"
-        revision = propose(run, parent, plan, cfg, adapter)
-        if revision:
-            candidate = consider(revision, verified(run, revision), dest / "validation",
-                                 dest / "assessment", parent)
-            if candidate and candidate in candidates and Decimal(candidate["score"]) < Decimal(parent["score"]):
-                candidates.remove(candidate)
-            promoted = candidate is not None and choose_candidate(candidates) is candidate
-            write(dest / "decision.json", dict(
-                parent=parent["snapshot"]["revision"], candidate=revision["revision"],
-                parent_score=parent["score"], candidate_score=candidate["score"] if candidate else None,
-                status="promoted" if promoted else "retained_parent",
-                reason="Local comparison, reopen, hard-item preservation and whole-scene score.",
-                provisional=True))
+        history, skip = [], []
+        v3 = cfg.get("world3")
+        for step in range(cfg.get("world_repairs", 3) if v3 else 1):
+            parent = choose_candidate(candidates)
+            dest = base / (f"active-{step:02}" if v3 else "coverage")
+            revision = propose(run, parent, plan, cfg, adapter, out=dest, skip=skip)
+            if not revision:
+                if not v3:
+                    break
+                decision = read(dest / "decision.json")
+            else:
+                candidate = consider(revision, verified(run, revision), dest / "validation",
+                                     dest / "assessment", parent)
+                if candidate and candidate in candidates and Decimal(candidate["score"]) < Decimal(parent["score"]):
+                    candidates.remove(candidate)
+                promoted = candidate is not None and choose_candidate(candidates) is candidate
+                decision = dict(
+                    parent=parent["snapshot"]["revision"], candidate=revision["revision"],
+                    parent_score=parent["score"], candidate_score=candidate["score"] if candidate else None,
+                    status="promoted" if promoted else "retained_parent",
+                    reason="Local comparison, reopen, hard-item preservation and whole-scene score.",
+                    provisional=True)
+                write(dest / "decision.json",decision)
+            if v3:
+                diagnosis = read(dest/"diagnosis.json") if (dest/"diagnosis.json").exists() else {}
+                target = diagnosis.get("selected")
+                history.append(dict(step=step, target=target, **decision))
+                write(base/"optimization.json",history)
+                if not target:
+                    break
+                skip.append(target)
 
     return _publish_completion(run, candidates, seen)
 
@@ -277,6 +293,13 @@ def _publish_completion(run, candidates, seen, *, budget_stop=None):
     handoff(run, "06-final-delivery", manifest, evidence)
     result = {**best, "evidence": [artifact(run, base / "manifest.json").model_dump()],
               "candidates": list(seen), "eligible": [c["snapshot"]["revision"] for c in candidates]}
+    if (base / "optimization.json").exists():
+        result["evidence"].append(artifact(run,base/"optimization.json").model_dump())
+    for step in sorted(base.glob("active-*")):
+        for name in ("assets.json", "diagnosis.json", "scope.json", "decision.json", "request.json",
+                     "comparison.json", "before/coverage.json", "after/coverage.json"):
+            if (step/name).is_file():
+                result["evidence"].append(artifact(run,step/name).model_dump())
     coverage = base / "coverage"
     if coverage.exists():
         for name in ("before/coverage.json", "diagnosis.json", "request.json", "scope.json",

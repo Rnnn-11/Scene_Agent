@@ -78,9 +78,9 @@ def weakest(out, report, plan, cfg):
     return chosen
 
 
-def propose(run, parent, plan, cfg, adapter):
+def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
     """Keep this isolated from coarse trials, authored cameras and final judge packets."""
-    out = run / 'completion/coverage'
+    out = out or run / 'completion/coverage'
     snap = parent['snapshot']
     revision = snap['revision']
     source = verified(run, snap)
@@ -97,23 +97,37 @@ def propose(run, parent, plan, cfg, adapter):
     for finding in validation['findings']:
         for ref in finding['evidence']:
             verify_artifact(run, ref)
-    before = inspect_scene(source, out / 'before', plan, cfg)
+    world = None
+    extra = []
+    if cfg.get('world3'):
+        from .world.active import inspect_assets, asset_packet
+        from .world.graph import World
+        world = World.model_validate(read(run/'world/graph.json'))
+        before, scores, extra = inspect_assets(source,out,plan,world,cfg,skip)
+        plan = world.permissions(plan)
+        packet = asset_packet(before,scores)
+    else:
+        packet = before = inspect_scene(source, out / 'before', plan, cfg)
+
     def reject(reason):
         write(out / 'decision.json', dict(parent=revision, status='retained_parent', reason=reason))
         return None
 
     try:
-        issue = weakest(out, before, plan, cfg)
+        issue = weakest(out, packet, plan, cfg)
     except Failure as exc:
         if exc.code != 'invalid_inspection':
             raise
         return reject(f'Unverified reviewer evidence: {exc}')
     if issue is None:
         return reject('No actionable defect supported by multiple views')
-    target = next(r for r in plan.regions if r.id == issue.region)
+    node = next(n for n in world.nodes if n.id==issue.region) if world else None
+    target = next(r for r in plan.regions if r.id == (node.region if node else issue.region))
     protected = {p for r in plan.regions for p in r.shared_resources}
     protected.update(p for r in plan.regions if r.id != target.id for p in r.editable_paths)
     allowed = sorted(set(target.editable_paths) - protected)
+    if node:
+        allowed = [node.path] if node.path in allowed else []
     if not allowed:
         return reject('Shared or unowned files require a separate proposal')
     task = RegionTask(plan_sha256=digest(canonical(plan.model_dump(exclude_unset=True))),
@@ -123,15 +137,17 @@ def propose(run, parent, plan, cfg, adapter):
                       completion=[issue.action, 'Preserve verified hard items and all neighbors'])
     views = {f['name']: f for f in before['frames']}
     cited = list(dict.fromkeys(issue.views))
-    outer = before['regions'][target.id]['outer_views']
+    outer = packet['regions'][issue.region]['outer_views']
     cited.sort(key=lambda name: name not in outer)
     cited = cited[:3]
     inputs = [dict(role='current peripheral view', view=name,
                    image=artifact(run, verify_artifact(out / 'before', views[name]['rgb'])).model_dump())
               for name in cited]
-    inputs += visual_inputs(run, revision)
+    inputs += visual_inputs(run, revision, region=target.id)
     request = dict(task=task.model_dump(), problem=issue.model_dump(), images=inputs,
                    inspection=artifact(run, out / 'before/coverage.json').model_dump())
+    if node:
+        request['target'] = node.model_dump()
     request_path = out / 'request.json'
     if request_path.exists() and read(request_path) != request:
         raise Failure('stale_revision', 'inspection repair inputs changed')
@@ -148,7 +164,8 @@ def propose(run, parent, plan, cfg, adapter):
     write(out / 'edit-summary.json', edit.model_dump())
     pre = check_region_scope(plan, task, revision, source, work, registry, registry)
     write(out / 'source-scope.json', pre)
-    if pre['status'] != 'within_scope' or not pre['changed_paths'] or edit.scope_proposals:
+    if (pre['status'] != 'within_scope' or not pre['changed_paths'] or edit.scope_proposals
+            or not set(pre['changed_paths']) <= set(allowed)):
         return reject('No scoped change or a cross-region proposal')
     candidate = snapshot(run, work, snap['case_id'], revision)
     write(out / 'snapshot.json', candidate)
@@ -158,12 +175,19 @@ def propose(run, parent, plan, cfg, adapter):
         return reject('Engineering gates failed')
     if describe(work) != describe(verified(run, candidate)):
         raise Failure('stale_revision', 'validation changed candidate source')
-    after = inspect_scene(work, out / 'after', plan, cfg)
+    after = inspect_scene(work, out / 'after', plan, cfg, extra=extra)
     current = read(verify_artifact(out / 'after', after['capture']))
     scope = check_region_scope(plan, task, revision, source, work, registry, current)
     write(out / 'scope.json', scope)
     if scope['status'] != 'within_scope':
         return reject('Protected neighbor, camera or environment changed')
+    if node:
+        old = {r['object_id']: r for r in registry['registry']}
+        new = {r['object_id']: r for r in current['registry']}
+        if set(new)!=set(old) or any(old[k]!=new[k] for k in old if k!=node.oid):
+            return reject('Object registry changed beyond the target')
+        if any(after['objects'][node.oid]['views'].get(name,0)<512 for name in cited):
+            return reject('Insufficient object visibility after editing')
     if current['registry'] == registry['registry']:
         return reject('No measured object change')
     for rid, region in before['regions'].items():

@@ -43,3 +43,40 @@ def test_world3_garden(tmp_path, cfg, monkeypatch):
     assert (verified(run,read(run/'head.json'))/'src/assets/cw3_pine.js').exists()
     assert generate_scene(run,None,cfg,live=True,resume=True)==result
     assert calls==['intent','scene_plan','world_director','scene_build']
+    verify_optimization(run,cfg,monkeypatch)
+
+
+def verify_optimization(run,cfg,monkeypatch):
+    from coworld.scene_completion import complete_scene
+    previous=read(run/'head.json')['revision']
+    calls=[]
+    def score(run,workspace,revision,out,cfg,case):
+        # A preferred local edit must be rolled back when the whole score falls.
+        value=.8 if revision['revision']==previous else .7
+        result=dict(overall=value,raw=f'{{"caps":{{"overall":{value}}}}}',acceptance_results={})
+        write(out/'workspace/judge/r00/score.json',result)
+        return result
+    def invoke(self,stage,root,log,payload,**kwargs):
+        calls.append(stage)
+        if stage=='coverage_review':
+            target=payload['regions']['pine']
+            return dict(regions=[dict(region='pine',quality=55,views=target['outer_views'],
+                      defect='fixture crown color',action='make foliage darker')])
+        if stage=='scene_region':
+            assert payload['permissions']=={'garden':['src/assets/cw3_pine.js']}
+            path=root/'src/assets/cw3_pine.js'
+            path.write_text(path.read_text().replace('#456735','#344a21'))
+            return dict(summary='adjust tree color',scope_proposals=[])
+        if stage=='coverage_compare':
+            return dict(winner='A' if int(previous[:2],16)%2 else 'B',
+                        regression=False,reason='fixture local preference')
+        raise AssertionError(stage)
+    monkeypatch.setattr('coworld.adapters.codex.CodexAgent.invoke',invoke)
+    monkeypatch.setattr('coworld.scene_completion.score_revision',score)
+    result=complete_scene(run,cfg)
+    assert result['snapshot']['revision']==previous
+    assert calls==['coverage_review','scene_region','coverage_compare']
+    decisions=read(run/'completion/optimization.json')
+    assert decisions[0]['candidate_score']=='0.7' and decisions[0]['status']=='retained_parent'
+    assert decisions[1]['target'] is None
+    assert complete_scene(run,cfg)==result
