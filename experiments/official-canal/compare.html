@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>运河小镇 · 双场景对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101b20;color:#eef4f4;font:14px system-ui;height:100dvh;display:flex;flex-direction:column}
+nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px}b{font-size:16px;margin-right:auto}
+a{color:#addada;text-decoration:none}main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:2px}
+iframe{border:none;width:100%;height:100%;min-width:0;min-height:0}button{cursor:pointer;border:1px solid #456064;background:#203337;color:white;padding:7px 12px;border-radius:7px}
+@media(max-aspect-ratio:1/1){main{grid-template-columns:1fr;grid-template-rows:1fr 1fr}}
+</style>
+<nav><b>运河小镇 · 终评对比</b><button data-mode="overview">双方俯视</button><button data-mode="rear">后排街区</button><button data-mode="start">重播原镜头</button>
+<a href="./coworld.html" target="_blank">CoWorld ↗</a><a download href="./coworld.html">下载</a><a href="./native.html" target="_blank">3DCodeVerse ↗</a><a download href="./native.html">下载</a></nav>
+<main><iframe title="CoWorld" src="./coworld.html"></iframe><iframe title="3DCodeVerse" src="./native.html"></iframe></main>
+<script>for(const b of document.querySelectorAll('button')) b.onclick=()=>{for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage({view:b.dataset.mode},'*')}</script></html>
