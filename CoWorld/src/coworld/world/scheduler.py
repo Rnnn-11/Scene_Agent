@@ -1,0 +1,122 @@
+"""Serial, content-bound task queue. The existing adapter owns live reservations and receipts."""
+import subprocess
+import tempfile
+from pathlib import Path
+
+from ..adapters.codex import CodexAgent
+from ..contracts import Strict
+from ..scene_records import artifact, verify_artifact
+from ..workspace import Failure, canonical, digest, filehash, read, write
+from .compiler import SDK, compile_modules
+from .graph import World
+
+
+class Module(Strict):
+    source: str
+
+
+def configure(cfg):
+    cfg.update(world3=True, coverage_repair=True, review_layout_media=True,
+               world_sdk_sha256=filehash(SDK))
+    cfg.setdefault('layout_proposals', [])
+    return cfg
+
+
+def _call(run, cfg, name, stage, payload, images, schema):
+    job = run / 'world/tasks' / name
+    refs = [artifact(run, p).model_dump() for p in images]
+    request = dict(stage=stage, payload=payload, images=refs, model=cfg['codex'],
+                   sdk=filehash(SDK), schema=schema.model_json_schema(),
+                   prompt=filehash(Path(__file__).parents[1]/'prompts'/(stage+'.md')))
+    key = digest(canonical(request))
+    if (job/'request.json').exists() and read(job/'request.json') != request:
+        raise Failure('stale_revision', name)
+    done = job/'done.json'
+    if done.exists():
+        receipt = read(done)
+        if receipt['key'] != key:
+            raise Failure('stale_revision', name)
+        return schema.model_validate(read(verify_artifact(run, receipt['output'])))
+    write(job/'request.json', request)
+    write(job/'state.json', dict(status='running', key=key))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = CodexAgent({**cfg, 'codex': {**cfg['codex'], 'shell_tool': False}}, True)
+            response = agent.invoke(stage, Path(tmp), job/'call', payload, images=images,
+                                    schema=schema.model_json_schema())
+        result = schema.model_validate(response)
+        if schema is Module:
+            if 'export function build(' not in result.source:
+                raise Failure('invalid_module', name)
+            subprocess.run(['node','--input-type=module','--check'], input=result.source,
+                           text=True, check=True, capture_output=True, timeout=30)
+        write(job/'result.json', result.model_dump())
+        write(done, dict(key=key, output=artifact(run,job/'result.json').model_dump()))
+        write(job/'state.json', dict(status='generated', key=key))
+        return result
+    except Exception as exc:
+        write(job/'state.json', dict(status='blocked', key=key, reason=str(exc)[:500]))
+        raise
+
+
+def schedule(run, plan, case, cfg, images):
+    if cfg['world_sdk_sha256'] != filehash(SDK):
+        raise Failure('stale_revision', 'SDK changed')
+    context = dict(prompt=case['prompt'], requirements=case['must_have'], plan=plan.model_dump())
+    world = _call(run,cfg,'director','world_director',context,images,World)
+    order = world.order(plan)
+    base = run/'world'
+    write(base/'graph.json',world.model_dump())
+    tasks, custom = [], {}
+    for node in order:
+        role = {'custom':'asset', 'motion':'motion', 'group':'district'}.get(node.kind,node.kind)
+        task = dict(id=node.id, role=role, parent=node.parent, region=node.region,
+                    children=[p.id for p in order if p.parent==node.id],
+                    module=node.path if node.kind!='group' else None, checks=node.checks)
+        if node.kind in ('custom','motion'):
+            payload = dict(role=role,task=node.model_dump(),style=world.style,
+                           neighbors=[p.model_dump() for p in order if p.region==node.region and p.id!=node.id],
+                           relations=plan.spatial_relations, requirements=case['must_have'],sdk=SDK.read_text())
+            custom[node.id] = _call(run,cfg,'author-'+node.id,'world_author',payload,images,Module).source
+        tasks.append(task)
+    modules = compile_modules(world,plan,custom)
+    for task in tasks:
+        if task['module']:
+            task['sha256'] = digest(modules[task['module']].encode())
+    write(base/'queue.json',dict(concurrency=1, order='bottom-up',tasks=tasks))
+    for rel, source in modules.items():
+        path=base/'modules'/rel
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(source)
+    return [base/'graph.json',base/'queue.json',*sorted((base/'modules').rglob('*.js')),
+            *sorted((base/'tasks').glob('*/*.json'))]
+
+
+def mount(run,ws,payload,install_modules):
+    from .compiler import install
+    base = run/'world/modules'
+    modules = {p.relative_to(base).as_posix():p.read_text() for p in base.rglob('*.js')}
+    if install_modules:
+        install(ws,modules)
+    payload['world_assembly'] = dict(
+        graph=read(run/'world/graph.json'), owned_modules=sorted(modules),
+        contract="Import {mountWorld} from './assets/cw3_assembly.js' in src/scene.js. "
+        "After adding all zone roots to scene with userData.c3d_zone set to their exact native names, "
+        "call const tickWorld=mountWorld(THREE,scene) once. Call tickWorld(t,dt) from update. "
+        "Leave owned modules intact. Implement the remaining native assets, environment, zone structure, "
+        "lighting and camera routes. Avoid duplicating mounted objects. Keep accessible buildings out of env.js.")
+    return {rel:digest(source.encode()) for rel,source in modules.items()}
+
+
+def check_bindings(world, plan, capture):
+    registry = {r['object_id']:r for r in capture['registry']}
+    zones = {r.id:r.zone for r in plan.regions}
+    missing=[]
+    for n in world.order(plan):
+        if n.kind=='group':
+            continue
+        row=registry.get(n.oid)
+        if not row or row['zone_id']!=zones[n.region] or row['edit_paths']!=[n.path] or not row.get('world_aabb_m'):
+            missing.append(n.id)
+    if missing:
+        raise Failure('unassembled_tasks', ','.join(missing))

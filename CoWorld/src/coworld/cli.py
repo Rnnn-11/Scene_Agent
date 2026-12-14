@@ -42,6 +42,7 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
+    gen.add_argument("--v3", action="store_true", help="Use hierarchical native generation and active review.")
     gen.add_argument("--coverage-repair", action="store_true", help="Inspect peripheral views and try a scoped repair during completion.")
     survey = sub.add_parser("inspect-coverage", help="Render independent internal views without model calls.")
     src = survey.add_mutually_exclusive_group(required=True)
@@ -160,6 +161,9 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.v3:
+            from .world.scheduler import configure
+            configure(cfg)
         if a.coverage_repair:
             if not a.complete:
                 raise Failure("invalid_config", "--coverage-repair requires --complete")

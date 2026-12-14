@@ -68,3 +68,26 @@ assert(b.max.y>=9.9 && b.min.y>-.12);
     (tmp_path/part('house0').path).write_text('untracked change')
     with pytest.raises(Failure):
         install(tmp_path,modules)
+
+
+def test_task_recovery(tmp_path,monkeypatch):
+    from coworld.world.scheduler import configure,schedule
+    cfg=configure(dict(codex={'model':'fixture'} ,budgets={}))
+    calls=[]
+    def invoke(self,stage,root,log,payload,**kwargs):
+        calls.append(stage)
+        if stage=='world_director':
+            return World(style='brick',nodes=[part(),part('clock','motion')]).model_dump()
+        if len(calls)==2:
+            raise Failure('interrupted','test')
+        return {'source':'export function build(T){return new T.Group()}'}
+    monkeypatch.setattr('coworld.adapters.codex.CodexAgent.invoke',invoke)
+    args=(tmp_path,plan(),dict(prompt='fixture',must_have=[]),cfg,[])
+    with pytest.raises(Failure):
+        schedule(*args)
+    schedule(*args)
+    schedule(*args)
+    assert calls==['world_director','world_author','world_author']
+    (tmp_path/'world/tasks/author-clock/result.json').write_text('{}')
+    with pytest.raises(Failure,match='result.json'):
+        schedule(*args)

@@ -211,6 +211,10 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                 paths = checkpoints['prebuild-layout']
                 proposals = [path for path in paths if path.suffix == '.json']
                 reference_images = [path for path in paths if path.suffix != '.json']
+        if cfg.get('world3') and 'world' not in state.completed:
+            from .world.scheduler import schedule
+            begin('world')
+            complete('world', schedule(run, plan, case, cfg, reference_images))
         selected = None
         eligible = {}
         search_stop = run / 'candidate-search-stop.json'
@@ -241,6 +245,9 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                         'Do not bake permanent simplification by distance to the first camera. Keep skyline '
                         'proxies outside the explorable area. Preserve the user style and triangle budget.'
                     )
+                if cfg.get('world3'):
+                    from .world.scheduler import mount
+                    protected.update(mount(run, ws, payload, not attempt or alternative))
                 if 'layout_proposals' in cfg:
                     payload['layout_proposals'] = [read(path) for path in proposals]
                     payload['reference_context'] = (
@@ -335,6 +342,11 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                 if survey_stage not in state.completed:
                     candidate = read(candidate_dir / 'snapshot.json')
                     adapter.capture(verified(run, candidate), capture_dir, revision, survey=True)
+                    if cfg.get('world3'):
+                        from .world.graph import World
+                        from .world.scheduler import check_bindings
+                        check_bindings(World.model_validate(read(run/'world/graph.json')), plan,
+                                       read(capture_dir/'registry.json'))
                     complete(survey_stage, sorted(p for p in capture_dir.rglob('*') if p.is_file()))
                 files = sorted(p for p in capture_dir.rglob('*') if p.is_file())
                 captured.extend(files)
