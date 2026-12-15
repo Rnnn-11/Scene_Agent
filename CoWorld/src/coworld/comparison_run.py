@@ -28,6 +28,8 @@ def native_environment(cell, protocol, cfg):
            "C3D_LIMITS__MAX_PARALLEL_AGENTS": "1", "C3D_LIMITS__MAX_PARALLEL_BUILDS": "1",
            "PYTHONUNBUFFERED": "1"}
     runtime = protocol.get("runtime", {})
+    if runtime.get("serial"):
+        env["COWORLD_NATIVE_SERIAL"] = "1"
     env.pop("COWORLD_MIFY_WRAPPER_SHA256", None)
     if runtime.get("model_transport") == "mify/responses":
         if env.get("MIFY_RESPONSES_BASE_URL", "http://model.mify.ai.srv/v1").rstrip("/") != runtime["gateway_base_url"]:
@@ -50,6 +52,11 @@ def _native(cell, case, protocol, cfg):
     write(battle_path, battery)
     result_path = benchmark / "results.json"
     if not result_path.exists():
+        pending = cell / 'native-started.json'
+        if cfg.get("world4"):
+            if pending.exists():
+                raise Failure("reconcile_required", "Incomplete native run. Inspect native.log before any retry")
+            write(pending, dict(started=time.time(), case=case["case_id"]))
         with (cell / "native.log").open("a") as log:
             p = subprocess.run([settings.get("python", sys.executable), launcher, battle_path, "--out", benchmark,
                 "--generator", f"codex:{cfg['codex']['model']}@{cfg['codex']['effort']}",
@@ -80,6 +87,13 @@ def _native(cell, case, protocol, cfg):
 def _coworld(cell, case, cfg):
     before = (cell / "generation-state.json").is_file()
     try:
+        if cfg.get("world4"):
+            from .world.pipeline import execute
+            if not cfg.get("external_final"):
+                raise Failure("invalid_protocol", "Comparison owns the independent review")
+            execute(cell, None, cfg, case_id=case["case_id"], live=True, resume=before)
+            delivery = cell / "completion/delivery.json"
+            return verified(cell, read(delivery)["snapshot"]), delivery
         generate_scene(cell, None, cfg, case_id=case["case_id"], live=True, resume=before)
         completed = complete_scene(cell, cfg)
         return verified(cell, completed["snapshot"]), cell / "completion/delivery.json"
@@ -116,6 +130,14 @@ def run_comparison_side(run, protocol, group, side):
     if case["content_sha256"] != protocol["case"]["content_sha256"] or len(case["must_have"]) != 12:
         raise Failure("stale_revision", "Official prompt changed")
     cfg = protocol["configuration"]
+    runtime = protocol.get("runtime", {})
+    if runtime.get("serial"):
+        import shutil
+        wrapper = Path(shutil.which("codex") or ".").resolve()
+        if (not wrapper.is_file() or filehash(wrapper)!=runtime["wrapper_sha256"]
+                or filehash(wrapper.parents[1]/"bin/codex")!=runtime["transport_sha256"]
+                or os.getenv("MIFY_RESPONSES_BASE_URL","http://model.mify.ai.srv/v1").rstrip("/")!=runtime["gateway_base_url"]):
+            raise Failure("unfrozen_transport", "serial gateway differs from frozen protocol")
     if any(cfg["codex"][k] != protocol["modeling"][k] for k in ("model", "effort")):
         raise Failure("invalid_protocol", "The configured generator is different from the frozen model")
     for name, expected in protocol.get("implementation", {}).items():
@@ -175,7 +197,12 @@ def run_comparison_side(run, protocol, group, side):
                 gate = artifact(run, gate_path if gate_path.is_file() else reopen_path).model_dump()
                 timing_path = proof / "timing/trajectory.json"
                 refs = [artifact(run, timing_path).model_dump()]
-                refs.extend(artifact(run, p).model_dump() for p in sorted(timing_path.parent.glob("route-*.png")))
+                if cfg.get("canal_evidence") == "canal-v2":
+                    refs.append(artifact(run, timing_path.parent / "evidence.json").model_dump())
+                    pattern = "*.png"
+                else:
+                    pattern = "route-*.png"
+                refs.extend(artifact(run, p).model_dump() for p in sorted(timing_path.parent.glob(pattern)))
                 evidence = {key: refs for key in evidence}
             model_log, model_calls = _model_log(run, cell)
             media = sorted(engine.glob("layout-proposals/*/proposal.json"))
@@ -194,4 +221,17 @@ def run_comparison_side(run, protocol, group, side):
             write(status, {"status": "incomplete", "code": getattr(exc, "code", type(exc).__name__),
                            "detail": str(exc)})
             raise
+        return comparison_report(run, protocol)
+
+
+def run_pairs(run):
+    """Resume only pending cells. Never replace a submitted result or retry an ambiguous call."""
+    with lock(run / ".pairs.lock"):
+        protocol = read(run / "frozen.json")
+        if (protocol.get("groups") not in (1, 3) or not protocol.get("runtime", {}).get("serial")
+                or not protocol.get("configuration", {}).get("world4")):
+            raise Failure("invalid_protocol", "run-pairs requires a serial V4 protocol")
+        for group in range(1, protocol["groups"] + 1):
+            for side in ("native", "coworld"):
+                run_comparison_side(run, protocol, group, side)
         return comparison_report(run, protocol)

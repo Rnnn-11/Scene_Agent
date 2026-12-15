@@ -42,6 +42,23 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
+    gen.add_argument("--backend", choices=("threejs","blender","both"), default="threejs")
+    export = sub.add_parser("export-blender", help="Export a complete native scene without API calls.")
+    source3 = export.add_mutually_exclusive_group(required=True)
+    source3.add_argument("--workspace", type=Path)
+    source3.add_argument("--from-run")
+    export.add_argument("--run", required=True)
+    gen.add_argument("--world-library", type=Path)
+    learn = sub.add_parser("learn-recipes", help="Collect recurring SDK parameters from approved deliveries.")
+    learn.add_argument("--from-run", action="append", required=True)
+    learn.add_argument("--run", required=True)
+    versions = gen.add_mutually_exclusive_group()
+    gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
+    versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
+    gen.add_argument("--max-calls", type=int, help="V4 total Codex call cap including the final judge.")
+    status = sub.add_parser("status", help="Read lifecycle, generation, task and call progress.")
+    status.add_argument("--run", required=True)
+    versions.add_argument("--v3", action="store_true", help="Use hierarchical native generation and active review.")
     gen.add_argument("--coverage-repair", action="store_true", help="Inspect peripheral views and try a scoped repair during completion.")
     survey = sub.add_parser("inspect-coverage", help="Render independent internal views without model calls.")
     src = survey.add_mutually_exclusive_group(required=True)
@@ -62,6 +79,9 @@ def parser():
     comparison_run.add_argument("--protocol", required=True)
     comparison_run.add_argument("--group", type=int, required=True)
     comparison_run.add_argument("--side", choices=("native", "coworld"), required=True)
+    pairs = sub.add_parser("run-pairs", help="Run or resume a frozen serial pilot or comparison.")
+    pairs.add_argument("--run", required=True)
+    pairs.add_argument("--live", action="store_true", required=True)
     region = sub.add_parser("refine-region")
     region.add_argument("--run", required=True)
     region.add_argument("--from-run", required=True)
@@ -139,7 +159,26 @@ def parser():
 
 
 def execute(a):
+    if a.cmd == "status":
+        from .world.pipeline import status
+        return status(runpath(a.run))
+    if a.cmd == "run-pairs":
+        from .comparison_run import run_pairs
+        return run_pairs(runpath(a.run))
     cfg = config(a.config)
+    if a.cmd == "learn-recipes":
+        from .world.library import learn
+        return learn([runpath(r) for r in a.from_run],runpath(a.run))
+    if a.cmd == "export-blender":
+        from .scene_adapter import BlenderSceneAdapter
+        workspace = a.workspace
+        if a.from_run:
+            parent = runpath(a.from_run)
+            delivery = parent / "completion/delivery.json"
+            snap = read(delivery)["snapshot"] if delivery.exists() else read(parent / "head.json")
+            workspace = verified(parent, snap)
+        dest = runpath(a.run)
+        return {"path": str(dest/"scene.blend"), **BlenderSceneAdapter().export(workspace, dest, cfg)}
     if a.cmd == "inspect-coverage":
         from .scene_coverage import inspect_scene, write_gallery
         from .scene_records import ScenePlan
@@ -160,6 +199,23 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.specialists and not a.v4:
+            raise Failure("invalid_config", "--specialists requires --v4")
+        if a.world_library:
+            from .world.library import freeze
+            if not (a.v3 or a.v4):
+                raise Failure("invalid_config","--world-library requires --v3 or --v4")
+            cfg["world_library"] = freeze(a.world_library)
+        if a.v4:
+            from .world.pipeline import execute as run_pipeline, settings
+            cfg = settings(cfg, backend=a.backend, max_calls=a.max_calls, specialists=a.specialists)
+            return run_pipeline(runpath(a.run), a.prompt, cfg, resume=a.resume, live=a.live,
+                                prepare_only=a.prepare_only, case_id=a.case)
+        if a.max_calls is not None:
+            raise Failure("invalid_config", "--max-calls requires --v4")
+        if a.v3:
+            from .world.scheduler import configure
+            configure(cfg)
         if a.coverage_repair:
             if not a.complete:
                 raise Failure("invalid_config", "--coverage-repair requires --complete")
@@ -174,7 +230,13 @@ def execute(a):
         if a.complete and not a.prepare_only:
             from .scene_completion import complete_scene
 
-            return complete_scene(run, cfg)
+            state = complete_scene(run, cfg)
+        if a.backend in ("blender","both") and not a.prepare_only:
+            from .scene_adapter import BlenderSceneAdapter
+            snap = state["snapshot"] if a.complete else read(run/"head.json")
+            dest = run/"blender"/snap["revision"]
+            result = BlenderSceneAdapter().export(verified(run, snap), dest, cfg)
+            return {"source": state, "blender": result, "path": str(dest/"scene.blend")}
         return state
     if a.cmd == "review-blockout":
         from .blockout_review import review_blockout
@@ -367,7 +429,7 @@ def main():
         )
         sys.exit(1)
     finally:
-        if getattr(args, "run", None) and args.cmd not in ("eval", "diagnose", "refine-region", "inspect-coverage"):
+        if getattr(args, "run", None) and args.cmd not in ("status", "run-pairs", "eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
             from .audit import summarize
 
             if args.run.isidentifier() or all(

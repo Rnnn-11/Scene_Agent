@@ -75,6 +75,31 @@ def lock(path):
         yield
 
 
+def materialize_internal_symlinks(ws):
+    """Replace safe in-workspace file symlinks with regular copies before snapshotting."""
+    ws_root = Path(ws).resolve()
+    changed = []
+    for root in ("src", "public"):
+        base = ws_root / root
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_symlink():
+                continue
+            rel = path.relative_to(ws_root).as_posix()
+            try:
+                target = path.resolve(strict=True)
+            except OSError as exc:
+                raise Failure("invalid_path", rel) from exc
+            if not target.is_relative_to(ws_root) or not target.is_file():
+                raise Failure("invalid_path", rel)
+            data = target.read_bytes()
+            path.unlink()
+            path.write_bytes(data)
+            changed.append(rel)
+    return changed
+
+
 def inventory(ws):
     result = {}
     for root in ("src", "public", "spec.json", "plan.json"):

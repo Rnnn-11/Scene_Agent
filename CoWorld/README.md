@@ -1,5 +1,7 @@
 # Co-World
 
+[CoWorld V4 整体方案、运行命令与验证范围](docs/HARNESS-V4.md) 覆盖分层规划、外围巡检、受控修复、Three.js 与 Blender 交付，以及官方运河题串行对照。使用 `generate --v4` 启用，历史运行保留原入口。
+
 Co-World 用 Python 驱动固定版本的 3DCodeVerse，用 Chrome 和 Three.js 采集对象级证据，并把图像或视频参考接入局部源码编辑。评测名称为「3DCodeVerse 历史场景题子集 × 当前 Scene Harness v2」。所有命令从本目录运行。
 
 ## 本地开放模型实测

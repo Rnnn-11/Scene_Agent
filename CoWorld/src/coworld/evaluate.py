@@ -77,8 +77,18 @@ def score_workspace(cfg, ws, out, round, snap, live, repeat=0, *, temporal=None)
         ):
             raise Failure("fixture_mismatch", snap["revision"])
     harness = Harness(cfg["verse"])
-    harness.run("judge", ws, round, log=out / "judge.json")
+    local = (cfg.get("local_judge") or cfg.get("diagnostic_local_judge")) and round == 0
+    if local:
+        from .world.local_judge import prepare
+        evidence = prepare(ws, out, cfg)
+    else:
+        harness.run("judge", ws, round, log=out / "judge.json")
     packet = anonymous(ws, out / "packet", round)
+    if local:
+        brief_path = packet / "brief.md"
+        original = evidence["workspace"]
+        brief_path.write_text(brief_path.read_text().replace(original + "/judge/r00", ".").replace(original, "."))
+        print("Scoring", out, "views:", evidence["observation"]["numbers"]["n_views"], flush=True)
     if temporal is not None:
         with (packet / "brief.md").open("a") as brief:
             brief.write("\n\n## Independent timing evidence\n")

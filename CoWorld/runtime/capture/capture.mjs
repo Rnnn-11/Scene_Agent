@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {launchCaptureBrowser} from './browser.mjs';
+import {browserOptions, launchCaptureBrowser} from './browser.mjs';
 const [ws,out,defaultRuntime,planPath]=process.argv.slice(2);
 const rt=process.env.C3D_RUNTIME_JS || defaultRuntime;
 const plan=JSON.parse(await fs.readFile(planPath));
@@ -14,7 +14,7 @@ try {
   runner=await launchCaptureBrowser(launchBrowser, rt); page=await runner.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request',req=>req.url().startsWith(host.base+'/') || req.url().startsWith('data:') ? req.continue() : req.abort());
-  await page.goto(host.base+'/host');
+  await page.goto(host.base+'/host', browserOptions());
   const info=await page.evaluate(async p=>(await import('/capture.mjs')).boot(p),plan);
   const frames=[];
   for(let i=0;i<plan.frames;i++) {

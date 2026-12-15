@@ -22,6 +22,7 @@ from .workspace import (
     copy_source,
     digest,
     lock,
+    materialize_internal_symlinks,
     read,
     snapshot,
     verified,
@@ -34,7 +35,7 @@ class RegionalEdit(Strict):
     scope_proposals: list[str]
 
 
-def visual_inputs(parent, revision, review=None):
+def visual_inputs(parent, revision, review=None, *, region=None):
     """Use real scene views first. Only admitted concepts can suggest appearance."""
     inputs = []
     album = parent / "blockout-evidence.json"
@@ -59,6 +60,8 @@ def visual_inputs(parent, revision, review=None):
                 image = entry["image"]
                 if not entry["admit"] or image not in refs:
                     continue
+                if region and entry.get("targets") and region not in entry["targets"]:
+                    continue
                 path = verify_artifact(parent, image)
                 modality = path.parent.name
                 if modality in ("image", "video") and modality not in admitted:
@@ -72,6 +75,9 @@ def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **con
     protected.update(p for r in plan.regions if r.id not in task.target_regions for p in r.editable_paths)
     permissions = {r.id: [p for p in r.editable_paths if p not in protected]
                    for r in plan.regions if r.id in task.target_regions}
+    if "permitted_files" in context:
+        permissions = {rid:[p for p in paths if p in context["permitted_files"]]
+                       for rid,paths in permissions.items()}
     images = [verify_artifact(parent, entry["image"]) for entry in inputs]
     zones = {r.zone for r in plan.regions if r.id in task.target_regions}
     rows = registry["registry"]
@@ -95,6 +101,7 @@ def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **con
     answer = CodexAgent(cfg, True).invoke(
         "scene_region", workspace, log, payload, images=images,
         schema=RegionalEdit.model_json_schema(), edit=True)
+    materialize_internal_symlinks(workspace)
     return RegionalEdit.model_validate(answer)
 
 

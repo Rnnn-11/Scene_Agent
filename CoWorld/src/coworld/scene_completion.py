@@ -15,7 +15,18 @@ from .region_generation import refine_region, reviewed_source
 from .scene_adapter import ThreeSceneAdapter
 from .scene_records import DeliveryManifest, Finding, ScenePlan, SceneValidationReport, artifact, handoff, verify_artifact
 from .temporal import canal_timing
-from .workspace import Failure, copy_source, describe, filehash, lock, read, snapshot, verified, write
+from .workspace import (
+    Failure,
+    copy_source,
+    describe,
+    filehash,
+    lock,
+    materialize_internal_symlinks,
+    read,
+    snapshot,
+    verified,
+    write,
+)
 
 
 class TrialChoice(Strict):
@@ -38,7 +49,10 @@ def score_revision(run, workspace, revision, out, cfg, case):
     score_workspace(scoring, work, out / "rating", 0, revision, True, temporal=timing)
     ref = artifact(run, work / "judge/r00/score.json")
     write(receipt, ref.model_dump())
-    return read(verify_artifact(run, ref))
+    verdict = read(verify_artifact(run, ref))
+    if cfg.get("diagnostic_local_judge"):
+        print("Scored", out, verdict.get("overall"), flush=True)
+    return verdict
 
 
 def acceptance_findings(plan, source, judgment, ref, reopened=False):
@@ -70,12 +84,12 @@ def choose_candidate(candidates):
     ))
 
 
-def complete_scene(run, cfg):
+def complete_scene(run, cfg, *, blockout_cfg=None):
     run = run.resolve()
     with lock(run / ".completion.lock"):
         candidates, seen = [], {}
         try:
-            return _complete(run, cfg, candidates, seen)
+            return _complete(run, cfg, candidates, seen, blockout_cfg=blockout_cfg)
         except Failure as exc:
             if exc.code != "budget_exceeded":
                 raise
@@ -103,7 +117,7 @@ def _technical_delivery(run):
     }
 
 
-def _complete(run, cfg, candidates, seen):
+def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
     base = run / "completion"
     delivery = base / "delivery.json"
     if delivery.exists():
@@ -119,7 +133,9 @@ def _complete(run, cfg, candidates, seen):
     plan = ScenePlan.model_validate(read(run / "scene-plan.json"))
     albums = read(run / "blockout-evidence.json")
     reviews = []
-    review_cfg = {**cfg, "codex": cfg.get("independent_judge", cfg["codex"])}
+    # Revalidate original receipts under their original request including the old budget.
+    original = blockout_cfg if blockout_cfg is not None else cfg
+    review_cfg = {**original, "codex": original.get("independent_judge", original["codex"])}
     for index, revision in enumerate(albums):
         folder = base / f"blockout-{index}"
         reviews.append(review_blockout(folder, run, revision, review_cfg, live=True))
@@ -154,6 +170,15 @@ def _complete(run, cfg, candidates, seen):
         reopened = read(reopen_path) if reopen_path.is_file() else adapter.reopen(source, reopen_path.parent)
         if reopened["status"] != "pass":
             return None
+        if cfg.get("world4"):
+            from .world.atlas import survey_revision
+            try:
+                survey_revision(run, source, revision["revision"], cfg)
+            except Failure as exc:
+                if exc.code != "unassembled_tasks":
+                    raise
+                write(dest / "binding-failure.json", {"code": exc.code, "detail": str(exc)})
+                return None
         judgment = score_revision(run, source, revision, dest / "review", cfg, case)
         score_ref = artifact(run, dest / "review/workspace/judge/r00/score.json")
         gates = read(gates_dir / "gates.json")
@@ -210,10 +235,26 @@ def _complete(run, cfg, candidates, seen):
             copy_source(source, work)
             shutil.copyfile(run / "scene-plan.json", work / "scene-plan.json")
         before = describe(source)
-        CodexAgent(cfg, True).invoke("scene_repair", work, dest / "call", {
+        context = {}
+        images = sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png"))
+        if cfg.get("world4"):
+            atlas = read(run / "coverage" / parent["snapshot"]["revision"] / "atlas.json")
+            survey = verify_artifact(run, atlas["evidence"])
+            frames = read(survey)["frames"]
+            outer = [f for f in frames if f["name"].startswith("edge-")]
+            districts = [f for f in frames if f["target"] is not None]
+            gaps = {key: sum(len(row["unverified"]) for row in cells.values())
+                    for key, cells in atlas["cells"].items()}
+            selected_views = outer + sorted(districts[::2], key=lambda f: -gaps.get(f["target"], 0))[:3]
+            context["district_coverage"] = atlas["cells"]
+            context["coverage_note"] = "Unverified means insufficient views. Preserve every cw3 anchor and ownership."
+            context["additional_views"] = [f["name"] for f in selected_views]
+            images.extend(verify_artifact(survey.parent, f["rgb"]) for f in selected_views)
+        CodexAgent(cfg, True).invoke("scene_repair", work, dest / "call", {**context,
             "findings": score["improvement_plan"], "must_have": case["must_have"],
             "acceptance": score["acceptance_results"], "previous_revision": parent["snapshot"]["revision"],
-        }, images=sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png")), edit=True)
+        }, images=images, edit=True)
+        materialize_internal_symlinks(work)
         after = describe(work)
         if (any(before[k] != after[k] for k in ("spec_sha256", "plan_sha256"))
                 or filehash(work / "scene-plan.json") != filehash(run / "scene-plan.json")):
@@ -228,21 +269,47 @@ def _complete(run, cfg, candidates, seen):
     if cfg.get("coverage_repair"):
         from .coverage_repair import propose
 
-        parent = choose_candidate(candidates)
-        dest = base / "coverage"
-        revision = propose(run, parent, plan, cfg, adapter)
-        if revision:
-            candidate = consider(revision, verified(run, revision), dest / "validation",
-                                 dest / "assessment", parent)
-            if candidate and candidate in candidates and Decimal(candidate["score"]) < Decimal(parent["score"]):
-                candidates.remove(candidate)
-            promoted = candidate is not None and choose_candidate(candidates) is candidate
-            write(dest / "decision.json", dict(
-                parent=parent["snapshot"]["revision"], candidate=revision["revision"],
-                parent_score=parent["score"], candidate_score=candidate["score"] if candidate else None,
-                status="promoted" if promoted else "retained_parent",
-                reason="Local comparison, reopen, hard-item preservation and whole-scene score.",
-                provisional=True))
+        history, skip = [], []
+        v3 = cfg.get("world3")
+        for step in range(cfg.get("world_repairs", 3) if v3 else 1):
+            parent = choose_candidate(candidates)
+            dest = base / (f"active-{step:02}" if v3 else "coverage")
+            if cfg.get("diagnostic_local_judge"):
+                print("Inspecting", dest, "parent score", parent["score"], flush=True)
+            revision = propose(run, parent, plan, cfg, adapter, out=dest, skip=skip)
+            if not revision:
+                if not v3:
+                    break
+                decision = read(dest / "decision.json")
+            else:
+                candidate = consider(revision, verified(run, revision), dest / "validation",
+                                     dest / "assessment", parent)
+                if candidate and candidate in candidates and Decimal(candidate["score"]) < Decimal(parent["score"]):
+                    candidates.remove(candidate)
+                promoted = candidate is not None and choose_candidate(candidates) is candidate
+                decision = dict(
+                    parent=parent["snapshot"]["revision"], candidate=revision["revision"],
+                    parent_score=parent["score"], candidate_score=candidate["score"] if candidate else None,
+                    status="promoted" if promoted else "retained_parent",
+                    reason="Local comparison, reopen, hard-item preservation and whole-scene score.",
+                    provisional=True)
+                write(dest / "decision.json",decision)
+            if v3:
+                diagnosis = read(dest/"diagnosis.json") if (dest/"diagnosis.json").exists() else {}
+                target = diagnosis.get("selected")
+                history.append(dict(step=step, target=target, **decision))
+                write(base/"optimization.json",history)
+                if cfg.get("diagnostic_local_judge"):
+                    print("Optimization", history[-1], flush=True)
+                if cfg.get("world4"):
+                    index = read(dest / "assets.json")
+                    skip.extend(index["attempted"])
+                    if not index["attempted"] or len(skip) >= len(index["objects"]):
+                        break
+                elif not target:
+                    break
+                else:
+                    skip.append(target)
 
     return _publish_completion(run, candidates, seen)
 
@@ -277,6 +344,13 @@ def _publish_completion(run, candidates, seen, *, budget_stop=None):
     handoff(run, "06-final-delivery", manifest, evidence)
     result = {**best, "evidence": [artifact(run, base / "manifest.json").model_dump()],
               "candidates": list(seen), "eligible": [c["snapshot"]["revision"] for c in candidates]}
+    if (base / "optimization.json").exists():
+        result["evidence"].append(artifact(run,base/"optimization.json").model_dump())
+    for step in sorted(base.glob("active-*")):
+        for name in ("assets.json", "diagnosis.json", "scope.json", "decision.json", "request.json",
+                     "comparison.json", "before/coverage.json", "after/coverage.json"):
+            if (step/name).is_file():
+                result["evidence"].append(artifact(run,step/name).model_dump())
     coverage = base / "coverage"
     if coverage.exists():
         for name in ("before/coverage.json", "diagnosis.json", "request.json", "scope.json",
