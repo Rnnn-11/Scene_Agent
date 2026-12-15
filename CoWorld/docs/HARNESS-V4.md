@@ -34,3 +34,59 @@ V4 显式启用，V3 历史目录保持原协议。每次新实验使用新目�
 2. 单组试跑检查证据完整率、失败类型和耗时。单独评估 V3、仅分层、分层加巡检的增益。记录未采到的区域、硬项、修复保留率、调用数和成本。计费缺失写“未取得”。
 3. 冻结历史题目、两个实现、推理参数、评分器、采样和停止条件，双方各自从空目录跑三组。保留低分，系统失败按约定计零。基础设施故障须先登记再按原配置恢复。比较未舍入的三次均值，同时列出各组和 12 项结果。诊断和功能验证单列。
 4. 后续按证据缺口扩展跨区提案审批、连续碰撞检测、Blender 原生生成与动画等价测试。只有完成真实对照后才判断视觉收益。
+
+## V4 使用和恢复
+
+在 CoWorld 目录运行。先运行离线准备，确认提示、后端、配置和预算。下面的第二条命令只读。第三条会调用配置中的模型，须先取得本次实验授权。
+
+```bash
+python -m coworld.cli generate --v4 --backend both --run hill-v4-01 \
+  --prompt '山城有两层台阶、陶瓦屋顶、院落和贯通的后街。' --prepare-only
+python -m coworld.cli status --run hill-v4-01
+python -m coworld.cli generate --v4 --backend both --run hill-v4-01 --resume --live
+```
+
+默认配置只生成程序布局。需要参考模型时，在子命令前传入配置文件并确认对应权重可用。使用 V4 时，生成、选版、修复、交付和独立评分自动衔接。Three.js 始终作为编辑源，选择 blender 或 both 会增加 Blender 交付。导出会验证重开和预览，着色器、程序光照与采样窗口之外的运动仍需核查。
+
+观察 `runs/<run>/pipeline.json`。生成器的 delivered 仅说明技术交付完成。submitted 表示选版已交给对照执行器，scored 表示已取得独立分数，是否通过另见 passed。blocked 时按 stage 排查原始日志。修复环境后用相同参数加 --resume，保留目录、配置和账本。发现未确认的调用或无结果的原生进程标记时先核对供应商记录，禁止盲目重放。
+
+- `world/layers.json` 与 `world/queue.json` 关联对象、区域和模块。层级来自规划器，实际归属由装配后的注册表复核。
+- `inspection.html` 可离线查看。交付覆盖表位于 `coverage/<revision>/delivery-atlas.json`。对象需要两个至少 512 像素的机位，其中一个面向其所属区域。视角覆盖通过不代表造型或语义通过。
+- `completion/optimization.json` 记录局部决策。默认每轮最多尝试采集三个对象的成对视角，最多三轮。相机被挡会继续寻找其他目标。大型场景可能仍有未巡检对象。
+- `completion/manifest.json` 指向 Three.js 选版和重开记录。可选 Blender 工程位于 `blender/<revision>/scene.blend`。
+- `--max-calls` 限制 CoWorld 单次运行的 Codex 调用，默认采用配置上限，未配置时为 20。生成阶段留出四次，选版阶段至少留出一次终评。Token 单独记账，实际用量超过预留或供应商限流时仍可能中断。生图和视频沿用独立预算。
+
+## 在小米服务器冻结与启动
+
+在干净的 feat/coworld-4 工作树操作。前置条件见 [运河实验说明](../../experiments/official-canal/README.md)。设置 C3D_PYTHON、MIFY_CODEX_BIN、C3D_RUNTIME_JS 和浏览器路径。保留私有凭据在服务器。以下示例为一组新试验，默认不启用额外模型。若需 Wan 文生视频，在冻结命令追加 --local-media --media-profile wan-t2v 和相应本地路径。
+
+```bash
+TOOLS=../experiments/official-canal
+RUN=canal-v4-pilot-01
+bash "$TOOLS/recover.sh" --v4-freeze --run "$RUN" --groups 1 \
+  --native vendor/3dcodeverse-native --native-python /tmp/coworld-native.UYEIJB/native-python \
+  --native-minutes 180 --max-calls 60
+"$C3D_PYTHON" -m coworld.cli status --run "$RUN"
+```
+
+确认 frozen.json 和调用授权后，以下命令串行执行 Native、CoWorld 和两次外层独立评审。示例中 60 次仅适用于 CoWorld 的 Codex 调用，Native 按自身冻结规则计。已提交结果复用原始记录。冻结后三组正式运行须另建目录并使用 --groups 3。
+
+```bash
+bash "$TOOLS/recover.sh" --v4-pair --run "$RUN" --live
+```
+
+汇总见 `runs/<run>/comparison-report.json`。独立评价双方都使用 canal-v2。桥下通行另采样 0 至 6 秒，原始相机轨迹为 1.5 秒、60 fps。几何相交检查是采样证据。相机、船体或桥洞无法定位时仍保留未验证状态。
+
+## 本轮验证与下一阶段
+
+2026-12-15 的离线回归运行中，132 项通过，排除两项 live 测试。开发期间增加的用例另外执行，以下各项与回归存在重叠，不累计计数。
+
+| 验证 | 结果与范围 |
+| --- | --- |
+| 单元、续跑、预览和评分恢复 | 108 项通过。另有 5 项原生凭据、串行和限流测试通过 |
+| 双排住宅 | 同样的六个物体和十二个机位，前后排各三栋均有多视角证据。六个几何与材质哈希都发生变化，世界变换保持一致 |
+| 庭园生命周期 | 用固定回复执行真实浏览器渲染、遮挡巡检、Blender 重开、终评中断恢复和评分篡改检测。重开 242 个网格、2 台相机。评分值为测试输入 |
+| 原生评分回放 | 真实构建本机评审包，使用与源码哈希匹配的历史庭园判断，执行原生计分 |
+| 协议 | 在同一仓库的独立干净工作树冻结一组。双方为 pending。没有发起新付费调用 |
+
+下一步先验证单组在小米网关上的预算与恢复，检查未验证对象和时序证据。随后固定生成条件做分层与巡检消融，再开展三组正式对照。现有结果不能推断 V4 已超过 V3 或 3DCodeVerse。
