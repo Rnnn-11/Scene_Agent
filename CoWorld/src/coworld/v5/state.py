@@ -1,0 +1,123 @@
+"""CoWorld V5 configuration, ablation profiles (C/D/E/F/G), and checkpointed lifecycle state."""
+from typing import Literal
+
+from pydantic import Field
+
+from ..contracts import Strict
+
+AblationArm = Literal['C', 'D', 'E', 'F', 'G']
+V5Stage = Literal[
+    'stage0_intent',
+    'stage1_plan',
+    'stage2_coarse',
+    'stage3_anchor',
+    'stage4_hero',
+    'stage5_region',
+    'stage5_5_boundary',
+    'stage6_deliver',
+    'stage7_independent',
+    'done',
+]
+
+
+class AblationFlags(Strict):
+    """Exact capability toggles for ablation arms C, D, E, F and G."""
+    arm: AblationArm
+    use_global_anchor: bool
+    use_hero_r2e: bool
+    use_region_r2e: bool
+    use_quality_map_loop: bool
+    use_boundary_coordination: bool
+
+
+ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
+    'C': AblationFlags(
+        arm='C',
+        use_global_anchor=False,
+        use_hero_r2e=False,
+        use_region_r2e=False,
+        use_quality_map_loop=False,
+        use_boundary_coordination=False,
+    ),
+    'D': AblationFlags(
+        arm='D',
+        use_global_anchor=True,
+        use_hero_r2e=False,
+        use_region_r2e=False,
+        use_quality_map_loop=False,
+        use_boundary_coordination=False,
+    ),
+    'E': AblationFlags(
+        arm='E',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=False,
+        use_quality_map_loop=False,
+        use_boundary_coordination=False,
+    ),
+    'F': AblationFlags(
+        arm='F',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=False,
+        use_boundary_coordination=False,
+    ),
+    'G': AblationFlags(
+        arm='G',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+    ),
+}
+
+
+class V5Config(Strict):
+    """Token-only V5 run configuration (no call-count caps or fixed Hero limits)."""
+    arm: AblationArm = 'G'
+    backend: Literal['auto', 'threejs', 'blender'] = 'auto'
+    protocol_language: str | None = None
+    budget_mode: Literal['track_only'] = 'track_only'
+    max_depth: int = Field(default=3, ge=1, le=3)
+    max_subdivisions: int = Field(default=12, ge=1, le=64)
+    max_capture_attempts: int = Field(default=2, ge=1, le=10)
+    max_failed_repairs: int = Field(default=2, ge=1, le=10)
+    max_adaptive_rounds: int = Field(default=12, ge=1, le=64)
+    target_score: float = Field(default=0.85, ge=0.0, le=1.0)
+    min_coverage: float = Field(default=0.50, ge=0.0, le=1.0)
+    min_gain_delta: float = Field(default=0.01, ge=0.0, le=1.0)
+    promote_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    qwen_weights: str | None = None
+    qwen_python: str | None = None
+    qwen_steps: int = Field(default=28, ge=1, le=100)
+    qwen_mock: bool = False
+    external_final: bool = False
+    blender_capture_size: list[int] = Field(default_factory=lambda: [256, 192], min_length=2, max_length=2)
+    blender_capture_samples: int = Field(default=6, ge=1, le=64)
+
+    def flags(self) -> AblationFlags:
+        return ABLATION_PROFILES[self.arm]
+
+
+class V5State(Strict):
+    """Persistent checkpoint state enabling exact stage-level resume without duplicate work."""
+    schema_version: int = 1
+    fingerprint: str
+    status: Literal['prepared', 'running', 'blocked', 'submitted', 'scored'] = 'prepared'
+    current_stage: V5Stage = 'stage0_intent'
+    completed_stages: list[str] = Field(default_factory=list)
+    ablation_arm: AblationArm = 'G'
+    backend: str | None = None
+    backend_choice: dict | None = None
+    workspace: str | None = None
+    prototype_refs: dict[str, dict[str, str]] = Field(default_factory=dict)
+    anchor_result: dict | None = None
+    promoted_heroes: list[str] = Field(default_factory=list)
+    refinement_outcomes: list[dict] = Field(default_factory=list)
+    stop_decision: dict | None = None
+    deliverable: dict | None = None
+    independent_score: dict | None = None
+    metrics: dict = Field(default_factory=dict)
+    error: str | None = None

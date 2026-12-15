@@ -56,6 +56,7 @@ class SpatialRelation(Strict):
 def boundary_region_pairs(ir) -> list[dict]:
     """Return explicitly declared cross-region pairs eligible for Stage 5.5 joint boundary coordination."""
     by_id = {n.id: n for n in ir.nodes}
+    known_regions = {n.region for n in ir.nodes}
     pairs: dict[tuple[str, str], list[str]] = {}
     for rel in ir.spatial_relations:
         if not (rel.boundary_contract or rel.relation in CROSS_REGION_RELATIONS):
@@ -65,6 +66,8 @@ def boundary_region_pairs(ir) -> list[dict]:
             regions.add(by_id[rel.subject].region)
         if rel.target in by_id:
             regions.add(by_id[rel.target].region)
+        elif rel.target in known_regions:
+            regions.add(rel.target)
         regions.update(rel.allowed_regions)
         ordered = sorted(regions)
         for i in range(len(ordered)):

@@ -65,6 +65,13 @@ def limits(cfg, stage):
 
 def status(run):
     run = Path(run).resolve()
+    if (run / 'v5-state.json').is_file():
+        res = dict(version='v5', state=read(run / 'v5-state.json'))
+        if (run / 'usage_summary.json').is_file():
+            res['usage_summary'] = read(run / 'usage_summary.json')
+        if (run / 'experiment-report.json').is_file():
+            res['experiment_report'] = read(run / 'experiment-report.json')
+        return res
     if (run / 'frozen.json').is_file():
         protocol = read(run / 'frozen.json')
         cells = []

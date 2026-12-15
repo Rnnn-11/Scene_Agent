@@ -129,6 +129,7 @@ def rebalance_heroes(
         score = score_post_coarse_priority(cand, weights=weights)
         should_promote = (
             proto.authoring_mode == 'parametric'
+            and entry.is_verified(quality_map.min_coverage)
             and score >= promote_threshold
             and (entry.visual_defect() >= 0.25 or entry.spatial_undercoverage() >= 0.4)
         )

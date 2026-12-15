@@ -42,7 +42,7 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
-    gen.add_argument("--backend", choices=("threejs","blender","both"), default="threejs")
+    gen.add_argument("--backend", choices=("auto","threejs","blender","both"), default="threejs")
     export = sub.add_parser("export-blender", help="Export a complete native scene without API calls.")
     source3 = export.add_mutually_exclusive_group(required=True)
     source3.add_argument("--workspace", type=Path)
@@ -54,7 +54,12 @@ def parser():
     learn.add_argument("--run", required=True)
     versions = gen.add_mutually_exclusive_group()
     gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
+    versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 hierarchical adaptive dual-engine workflow (token-only accounting).")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
+    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G"), default="G", help="V5 ablation arm (default G: Full V5).")
+    gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
+    gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
+    gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
     gen.add_argument("--max-calls", type=int, help="V4 total Codex call cap including the final judge.")
     status = sub.add_parser("status", help="Read lifecycle, generation, task and call progress.")
     status.add_argument("--run", required=True)
@@ -199,6 +204,30 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.v5:
+            from .v5 import V5Config, V5Drivers, run_v5
+            if a.max_calls is not None:
+                raise Failure("invalid_config", "V5 uses token-only accounting (track_only); --max-calls is not used")
+            if a.backend == "both":
+                raise Failure("invalid_config", "V5 selects a single primary backend (auto, threejs, or blender)")
+            v5_cfg = V5Config(
+                arm=a.ablation,
+                backend=a.backend,
+                qwen_weights=a.qwen_weights,
+                qwen_python=a.qwen_python,
+                qwen_mock=a.qwen_mock,
+            )
+            prompt_text = a.prompt
+            if a.case:
+                prompt_text = load_case(a.case)["prompt"]
+            if a.prepare_only:
+                stub = V5Drivers(plan_fn=lambda *_: (_ for _ in ()).throw(Failure("live_required", "prepare-only")))
+                return run_v5(runpath(a.run), prompt_text, v5_cfg, stub, resume=a.resume, prepare_only=True)
+            if not a.live:
+                raise Failure("live_required", "V5 execution requires --live or --prepare-only")
+            raise Failure("live_driver_required", "Pass live V5Drivers via coworld.v5.run_v5 or use --prepare-only")
+        if a.backend == "auto":
+            raise Failure("invalid_config", "--backend auto requires --v5")
         if a.specialists and not a.v4:
             raise Failure("invalid_config", "--specialists requires --v4")
         if a.world_library:
