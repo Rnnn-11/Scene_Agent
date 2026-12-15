@@ -170,6 +170,15 @@ def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
         reopened = read(reopen_path) if reopen_path.is_file() else adapter.reopen(source, reopen_path.parent)
         if reopened["status"] != "pass":
             return None
+        if cfg.get("world4"):
+            from .world.atlas import survey_revision
+            try:
+                survey_revision(run, source, revision["revision"], cfg)
+            except Failure as exc:
+                if exc.code != "unassembled_tasks":
+                    raise
+                write(dest / "binding-failure.json", {"code": exc.code, "detail": str(exc)})
+                return None
         judgment = score_revision(run, source, revision, dest / "review", cfg, case)
         score_ref = artifact(run, dest / "review/workspace/judge/r00/score.json")
         gates = read(gates_dir / "gates.json")
@@ -226,10 +235,25 @@ def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
             copy_source(source, work)
             shutil.copyfile(run / "scene-plan.json", work / "scene-plan.json")
         before = describe(source)
-        CodexAgent(cfg, True).invoke("scene_repair", work, dest / "call", {
+        context = {}
+        images = sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png"))
+        if cfg.get("world4"):
+            atlas = read(run / "coverage" / parent["snapshot"]["revision"] / "atlas.json")
+            survey = verify_artifact(run, atlas["evidence"])
+            frames = read(survey)["frames"]
+            outer = [f for f in frames if f["name"].startswith("edge-")]
+            districts = [f for f in frames if f["target"] is not None]
+            gaps = {key: sum(len(row["unverified"]) for row in cells.values())
+                    for key, cells in atlas["cells"].items()}
+            selected_views = outer + sorted(districts[::2], key=lambda f: -gaps.get(f["target"], 0))[:3]
+            context["district_coverage"] = atlas["cells"]
+            context["coverage_note"] = "Unverified means insufficient views. Preserve every cw3 anchor and ownership."
+            context["additional_views"] = [f["name"] for f in selected_views]
+            images.extend(verify_artifact(survey.parent, f["rgb"]) for f in selected_views)
+        CodexAgent(cfg, True).invoke("scene_repair", work, dest / "call", {**context,
             "findings": score["improvement_plan"], "must_have": case["must_have"],
             "acceptance": score["acceptance_results"], "previous_revision": parent["snapshot"]["revision"],
-        }, images=sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png")), edit=True)
+        }, images=images, edit=True)
         materialize_internal_symlinks(work)
         after = describe(work)
         if (any(before[k] != after[k] for k in ("spec_sha256", "plan_sha256"))
@@ -277,9 +301,15 @@ def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
                 write(base/"optimization.json",history)
                 if cfg.get("diagnostic_local_judge"):
                     print("Optimization", history[-1], flush=True)
-                if not target:
+                if cfg.get("world4"):
+                    index = read(dest / "assets.json")
+                    skip.extend(index["attempted"])
+                    if not index["attempted"] or len(skip) >= len(index["objects"]):
+                        break
+                elif not target:
                     break
-                skip.append(target)
+                else:
+                    skip.append(target)
 
     return _publish_completion(run, candidates, seen)
 

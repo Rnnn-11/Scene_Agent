@@ -37,11 +37,12 @@ def test_invalid_graph(nodes):
         World(style='brick',nodes=nodes).order(plan())
 
 
-def test_native_sdk(tmp_path):
+@pytest.mark.parametrize('facades', [False, True])
+def test_native_sdk(tmp_path, facades):
     import subprocess
     from coworld.world.compiler import compile_modules, install
     nodes = [part('house' + str(i), kind) for i, kind in enumerate(['building','tree','path','prop'])]
-    modules = compile_modules(World(style='brick', nodes=nodes), plan(), {})
+    modules = compile_modules(World(style='brick', nodes=nodes), plan(), {}, facades=facades)
     install(tmp_path, modules)
     three = Path('vendor/3dcodeverse/harness/runtime_js/node_modules/three/build/three.module.js').resolve()
     js = """
@@ -62,6 +63,16 @@ assert(house.getObjectByName('Roof'));
 const b=new T.Box3().setFromObject(house);
 assert(Math.abs(b.getCenter(new T.Vector3()).x)<.1);
 assert(b.max.y>=9.9 && b.min.y>-.12);
+"""
+    if facades:
+        js += """
+for (const face of ['Front', 'East', 'Rear', 'West']) {
+  const wall = house.getObjectByName(face);
+  assert(wall.getObjectByName('Plinth'));
+  assert(wall.getObjectByName('Downpipe'));
+}
+assert(house.getObjectByName('Rear').getObjectByName('Threshold'));
+assert(house.getObjectByName('Ridge'));
 """
     (tmp_path/'verify.mjs').write_text(f"import * as T from '{three.as_uri()}';\n"+js)
     subprocess.run(['node','verify.mjs'], cwd=tmp_path, check=True)

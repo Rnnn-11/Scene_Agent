@@ -5,15 +5,18 @@ from pathlib import Path
 from ..workspace import Failure, filehash, digest
 
 SDK = Path('runtime/world/sdk.js')
+FACADES = Path('runtime/world/facades.js')
 LIB = 'src/assets/cw3_sdk.js'
 ASSEMBLY = 'src/assets/cw3_assembly.js'
 
 
-def compile_modules(world, plan, custom):
+def compile_modules(world, plan, custom, *, facades=False):
     ordered = world.order(plan)
     if {n.id for n in ordered if n.kind in ('custom', 'motion')} != set(custom):
         raise Failure('invalid_graph', 'missing or unrelated author output')
     modules = {LIB: SDK.read_text()}
+    if facades:
+        modules[LIB] += '\n' + FACADES.read_text()
     assembly = ["import {kit} from './cw3_sdk.js';"]
     bindings = []
     zones = {r.id: r.zone for r in plan.regions}
@@ -23,6 +26,11 @@ def compile_modules(world, plan, custom):
         data = json.dumps(node.model_dump(), ensure_ascii=False, sort_keys=True)
         if node.id in custom:
             modules[node.path] = custom[node.id]
+        elif facades and node.kind == 'building':
+            style = json.dumps(world.style, ensure_ascii=False)
+            modules[node.path] = ("import {make, finishHouse} from './cw3_sdk.js';\n"
+                                  f"export const spec = {data};\n"
+                                  "export function build(T, tools) { return finishHouse(T,make(T,spec,tools),spec,tools," + style + "); }\n")
         else:
             modules[node.path] = ("import {make} from './cw3_sdk.js';\n"
                                   f"export const spec = {data};\n"

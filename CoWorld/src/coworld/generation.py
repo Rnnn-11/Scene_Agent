@@ -176,6 +176,9 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                     'and accessible backs. Plan nested building and facade groups with independent, editable '
                     'region modules. Distinguish inaccessible skyline from reachable streets. Mark shared paths.'
                 )
+            if cfg.get('world4'):
+                from .world.atlas import BRIEF
+                coverage['spatial_contract'] = BRIEF
             agent.invoke('scene_plan', author_ws, run / 'calls/plan', {**coverage,
                 'intent': intent.model_dump(), 'intent_sha256': filehash(run / 'intent.json'),
                 'schema': ScenePlan.model_json_schema(),
@@ -248,6 +251,12 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                 if cfg.get('world3'):
                     from .world.scheduler import mount
                     protected.update(mount(run, ws, payload, not attempt or alternative))
+                    if cfg.get('world4'):
+                        payload['spatial_layers'] = read(run / 'world/layers.json')
+                        payload['perimeter_checks'] = (
+                            'Close visible ground edges, preserve continuity behind the main subject, '
+                            'and provide a traversable secondary view when relevant. Never hide unfinished '
+                            'surfaces by restricting cameras or replacing reachable objects with proxies.')
                 if 'layout_proposals' in cfg:
                     payload['layout_proposals'] = [read(path) for path in proposals]
                     payload['reference_context'] = (

@@ -27,20 +27,31 @@ def _blocked(eye, target, boxes):
     return False
 
 
-def next_views(world, capture, survey, skip=(), limit=3):
+def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempted=None):
     # Descendant meshes inside the target must not occlude their own anchor.
     anchors = {n.oid for n in world.nodes if n.kind != 'group'}
     bounds={r['object_id']:np.asarray(r['world_aabb_m'],float)
             for r in capture['registry'] if r.get('world_aabb_m') and r['object_id'] in anchors}
     candidates=[]
-    for n in world.nodes:
+    for n in world.nodes if layers is None else ():
         if n.kind=='group' or not n.accessible or n.id in skip or n.oid not in bounds:
             continue
         counts=survey['objects'][n.oid]['views']
         rank=(n.kind!='building',sum(x>=512 for x in counts.values()),max(counts.values(),default=0),n.id)
         candidates.append((rank,n))
     output=[]
-    for _,node in sorted(candidates)[:limit]:
+    if layers is not None:
+        from .atlas import ranked
+        queue = ranked(world, layers, survey, skip)
+    else:
+        queue = (node for _, node in sorted(candidates)[:limit])
+    sampled = 0
+    for node in queue:
+        if sampled >= limit:
+            break
+        if attempted is not None:
+            attempted.append(node.id)
+        start = len(output)
         box=bounds[node.oid]
         center=box.mean(0)
         span=max(.5,float(max(box[1]-box[0])))
@@ -55,14 +66,22 @@ def next_views(world, capture, survey, skip=(), limit=3):
                     break
             if len([f for f in output if f['name'].startswith('detail-'+node.id+'-')])>=2:
                 break
+        if layers is not None and len(output) - start < 2:
+            del output[start:]
+        elif len(output) > start:
+            sampled += 1
     return output
 
 
-def inspect_assets(source,out,plan,world,cfg,skip=()):
-    baseline=inspect_scene(source,out/'survey',plan,cfg)
-    capture=read(verify_artifact(out/'survey',baseline['capture']))
+def inspect_assets(source, out, plan, world, cfg, skip=(), *, layers=None, survey_dir=None):
+    from .atlas import perimeter_views
+    folder = survey_dir or out / 'survey'
+    baseline = inspect_scene(source, folder, plan, cfg, extra=perimeter_views(plan) if layers else ())
+    capture = read(verify_artifact(folder, baseline['capture']))
     check_bindings(world,plan,capture)
-    extra=next_views(world,capture,baseline,skip,cfg.get('active_assets',3))
+    attempted = []
+    extra = next_views(world, capture, baseline, skip, cfg.get('active_assets', 3),
+                       layers=layers, attempted=attempted)
     before=inspect_scene(source,out/'before',plan,cfg,extra=extra)
     scores={}
     for n in world.nodes:
@@ -74,7 +93,13 @@ def inspect_assets(source,out,plan,world,cfg,skip=()):
         scores[n.id]=dict(region=n.region,kind=n.kind,measurements=pixels,
             checks=n.checks,observed_views=views,outer_views=views,zone=n.id,
             visibility='observed' if len(views)>=2 else 'unverified')
-    write(out/'assets.json',dict(objects=scores,extra_views=extra,skipped=list(skip)))
+    index = dict(objects=scores, extra_views=extra, skipped=list(skip))
+    if layers is not None:
+        from .atlas import summarize
+        for key, row in scores.items():
+            row['layer'] = layers[key]
+        index.update(attempted=attempted, atlas=summarize(world, layers, before))
+    write(out / 'assets.json', index)
     return before,scores,extra
 
 

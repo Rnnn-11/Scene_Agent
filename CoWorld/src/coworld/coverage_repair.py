@@ -103,7 +103,10 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         from .world.active import inspect_assets, asset_packet
         from .world.graph import World
         world = World.model_validate(read(run/'world/graph.json'))
-        before, scores, extra = inspect_assets(source,out,plan,world,cfg,skip)
+        layers = read(run / 'world/layers.json') if cfg.get('world4') else None
+        survey = run / 'coverage' / revision if layers else None
+        before, scores, extra = inspect_assets(source, out, plan, world, cfg, skip,
+                                              layers=layers, survey_dir=survey)
         plan = world.permissions(plan)
         packet = asset_packet(before,scores)
     else:
@@ -184,7 +187,11 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
     if node:
         old = {r['object_id']: r for r in registry['registry']}
         new = {r['object_id']: r for r in current['registry']}
-        if set(new)!=set(old) or any(old[k]!=new[k] for k in old if k!=node.oid):
+        if cfg.get('world4'):
+            from .world.atlas import within_part
+            if not within_part(old, new, node):
+                return reject('Edited objects escaped the authorized ownership tree')
+        elif set(new)!=set(old) or any(old[k]!=new[k] for k in old if k!=node.oid):
             return reject('Object registry changed beyond the target')
         if any(after['objects'][node.oid]['views'].get(name,0)<512 for name in cited):
             return reject('Insufficient object visibility after editing')

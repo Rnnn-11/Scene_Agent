@@ -6,7 +6,7 @@ from ..adapters.codex import CodexAgent
 from ..contracts import Strict
 from ..scene_records import artifact, verify_artifact
 from ..workspace import Failure, canonical, digest, filehash, read, write
-from .compiler import SDK, compile_modules
+from .compiler import FACADES, SDK, compile_modules
 from .graph import World
 from .media import references
 from .syntax import check_module
@@ -76,24 +76,41 @@ def schedule(run, plan, case, cfg, images):
     context = dict(reference_roles=roles, prompt=case['prompt'], requirements=case['must_have'], plan=plan.model_dump())
     if cfg.get('world_library'):
         context['optional_recipes'] = cfg['world_library']
-    world = _call(run,cfg,'director','world_director',context,images,World)
+    layers = {}
+    if cfg.get('world4'):
+        from .atlas import BRIEF, LayerWorld
+        if cfg['facades_sha256'] != filehash(FACADES):
+            raise Failure('stale_revision', 'Building geometry changed')
+        context['spatial_contract'] = BRIEF
+        context['author_call_ceiling'] = max(0, cfg['budgets']['model_calls'] - 4
+                                             - int(bool(cfg['layout_proposals'])))
+        layered = _call(run, cfg, 'director', 'world_director', context, images, LayerWorld)
+        world, layers = layered.split()
+    else:
+        world = _call(run,cfg,'director','world_director',context,images,World)
     order = world.order(plan)
     base = run/'world'
     write(base/'graph.json',world.model_dump())
+    if layers:
+        write(base / 'layers.json', layers)
     tasks, custom = [], {}
     for node in order:
         role = {'custom':'asset', 'motion':'motion', 'group':'district'}.get(node.kind,node.kind)
         task = dict(id=node.id, role=role, parent=node.parent, region=node.region,
                     children=[p.id for p in order if p.parent==node.id],
                     module=node.path if node.kind!='group' else None, checks=node.checks)
+        if layers:
+            task['layer'] = layers[node.id]
         if node.kind in ('custom','motion'):
             local, labels = references(run, images, node.region, node.kind=='motion')
             payload = dict(role=role,reference_roles=labels,task=node.model_dump(),style=world.style,
                            neighbors=[p.model_dump() for p in order if p.region==node.region and p.id!=node.id],
                            relations=plan.spatial_relations, requirements=case['must_have'],sdk=SDK.read_text())
+            if layers:
+                payload['spatial_contract'] = dict(layer=layers[node.id], requirements=BRIEF)
             custom[node.id] = _call(run,cfg,'author-'+node.id,'world_author',payload,local,Module).source
         tasks.append(task)
-    modules = compile_modules(world,plan,custom)
+    modules = compile_modules(world, plan, custom, facades=bool(layers))
     for task in tasks:
         if task['module']:
             task['sha256'] = digest(modules[task['module']].encode())
@@ -102,7 +119,7 @@ def schedule(run, plan, case, cfg, images):
         path=base/'modules'/rel
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(source)
-    return [base/'graph.json',base/'queue.json',*sorted((base/'modules').rglob('*.js')),
+    return [base/'graph.json',base/'queue.json', *([base/'layers.json'] if layers else []),*sorted((base/'modules').rglob('*.js')),
             *sorted((base/'tasks').glob('*/*.json'))]
 
 
