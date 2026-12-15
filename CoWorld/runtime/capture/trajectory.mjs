@@ -49,7 +49,7 @@ try {
     const update = authored.update ?? (probe.survey ? () => {} : undefined);
     const duration = probe.duration_s ?? authored.duration;
     let cameraName = probe.camera_name;
-    if (probe.discover_canal && !cameraName && !authored.camera?.isPerspectiveCamera && authored.cameras?.length) {
+    if ((probe.discover_canal || probe.discover_motion) && !cameraName && !authored.camera?.isPerspectiveCamera && authored.cameras?.length) {
       const earliest = new Map(authored.cameras.map(item => [item.name, item.position.slice()]));
       update?.(duration, duration);
       const displacement = item => new THREE.Vector3().fromArray(item.position)
@@ -92,6 +92,49 @@ try {
           const key = counts.get(label) === 1 && !matches.has(label) ? label : `${label} [${index + 1}]`;
           matches.set(key, [node]);
         }
+      }
+    } else if (probe.discover_motion) {
+      // Scene-agnostic motion discovery: track objects with update hooks or measured world displacement.
+      const candidates = [];
+      scene.traverse(node => {
+        const label = node.userData?.coworldId || node.name;
+        if (!label) return;
+        const isZoneChild = Boolean(node.parent?.userData?.c3d_zone);
+        const hasHook = typeof node.userData?.update === 'function';
+        if (!isZoneChild && !hasHook && !node.userData?.coworldId) return;
+        for (let p = node.parent; p; p = p.parent) {
+          if (p.userData?.coworldId || typeof p.userData?.update === 'function') return;
+        }
+        candidates.push({label: String(label), node, hasHook});
+      });
+      const centerOf = node => {
+        const b = new THREE.Box3().setFromObject(node);
+        return b.isEmpty() ? node.getWorldPosition(new THREE.Vector3()) : b.getCenter(new THREE.Vector3());
+      };
+      update?.(0, 0);
+      scene.updateMatrixWorld(true);
+      const startPos = candidates.map(c => centerOf(c.node));
+      const maxDisp = candidates.map(() => 0);
+      for (const sampleT of [duration * 0.5, duration]) {
+        update?.(sampleT, sampleT);
+        scene.updateMatrixWorld(true);
+        candidates.forEach((c, idx) => {
+          const d = centerOf(c.node).distanceTo(startPos[idx]);
+          if (d > maxDisp[idx]) maxDisp[idx] = d;
+        });
+      }
+      update?.(0, 0);
+      scene.updateMatrixWorld(true);
+      const movers = candidates
+        .map((c, idx) => ({...c, disp: maxDisp[idx]}))
+        .filter(c => c.hasHook || c.disp > 1e-3)
+        .sort((a, b) => b.disp - a.disp)
+        .slice(0, 12);
+      const counts = new Map();
+      for (const {label} of movers) counts.set(label, (counts.get(label) ?? 0) + 1);
+      for (const [index, {label, node}] of movers.entries()) {
+        const key = counts.get(label) === 1 && !matches.has(label) ? label : `${label} [${index + 1}]`;
+        matches.set(key, [node]);
       }
     }
     if ((!camera && !matches.size && !probe.survey) || typeof update !== 'function' ||

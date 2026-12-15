@@ -14,7 +14,7 @@ from .evaluate import native_unrounded_score, score_workspace
 from .region_generation import refine_region, reviewed_source
 from .scene_adapter import ThreeSceneAdapter
 from .scene_records import DeliveryManifest, Finding, ScenePlan, SceneValidationReport, artifact, handoff, verify_artifact
-from .temporal import canal_timing
+from .temporal import canal_timing, scene_timing
 from .workspace import (
     Failure,
     copy_source,
@@ -44,7 +44,12 @@ def score_revision(run, workspace, revision, out, cfg, case):
     receipt = out / "score-ref.json"
     if receipt.exists():
         return read(verify_artifact(run, read(receipt)))
-    timing = canal_timing(work, out / "timing", cfg) if case["case_id"] == "scn_hard_canal_town" else None
+    if case["case_id"] == "scn_hard_canal_town" and (cfg.get("canal_evidence") == "canal-v2" or not cfg.get("general_timing")):
+        timing = canal_timing(work, out / "timing", cfg)
+    elif cfg.get("general_timing"):
+        timing = scene_timing(work, out / "timing", cfg)
+    else:
+        timing = None
     scoring = {**cfg, "codex": cfg.get("independent_judge", cfg["codex"])}
     score_workspace(scoring, work, out / "rating", 0, revision, True, temporal=timing)
     ref = artifact(run, work / "judge/r00/score.json")

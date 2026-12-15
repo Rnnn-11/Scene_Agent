@@ -1,0 +1,326 @@
+"""Engine-agnostic hierarchical World IR, prototype registry, terrain profile and backend routing."""
+import math
+import re
+from typing import Annotated, Literal
+
+from pydantic import Field, model_validator
+
+from ..contracts import Strict
+from ..workspace import Failure, canonical, digest
+
+MAX_DEPTH = 3
+HexColor = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
+
+
+class TerrainProfile(Strict):
+    """Deterministic scene-wide ground elevation model shared across planning, whitebox and authoring."""
+    kind: Literal['flat', 'slope', 'terrace', 'valley', 'zone_levels'] = 'flat'
+    base_y: float = 0.0
+    slope_x: float = 0.0
+    slope_z: float = 0.0
+    step_height: float = 0.0
+    step_run: float = Field(default=1.0, gt=0.0)
+    step_axis: Literal['x', 'z'] = 'z'
+    valley_axis: Literal['x', 'z'] = 'x'
+    valley_half_width: float = Field(default=4.0, gt=0.0)
+    valley_depth: float = 0.0
+    valley_bank_slope: float = Field(default=0.2, ge=0.0)
+    zone_levels: dict[str, float] = Field(default_factory=dict)
+
+    def elevation(self, x: float, z: float, region: str | None = None) -> float:
+        if region is not None and region in self.zone_levels:
+            return float(self.zone_levels[region])
+        if self.kind == 'flat' or self.kind == 'zone_levels':
+            return float(self.base_y)
+        if self.kind == 'slope':
+            return float(self.base_y + self.slope_x * x + self.slope_z * z)
+        if self.kind == 'terrace':
+            coord = x if self.step_axis == 'x' else z
+            return float(self.base_y + math.floor(coord / self.step_run) * self.step_height)
+        if self.kind == 'valley':
+            coord = abs(x if self.valley_axis == 'x' else z)
+            if coord <= self.valley_half_width:
+                return float(self.base_y - self.valley_depth)
+            rise = min(self.valley_depth, (coord - self.valley_half_width) * self.valley_bank_slope)
+            return float(self.base_y - self.valley_depth + rise)
+        return float(self.base_y)
+
+
+class Volume(Strict):
+    """Oriented 3D bounding proxy: solid occupancy or void/clearance reservation."""
+    id: str = Field(pattern=r'^[a-z][a-z0-9_/-]{0,63}$')
+    kind: Literal['solid', 'void']
+    role: str = Field(default='structure', min_length=1)
+    base: list[float] = Field(min_length=3, max_length=3)
+    size: list[float] = Field(min_length=3, max_length=3)
+    yaw: float = Field(default=0.0, ge=-360, le=360)
+    grounded: bool = True
+
+    @model_validator(mode='after')
+    def positive_size(self):
+        if min(self.size) <= 0:
+            raise ValueError('volume dimensions must be positive')
+        return self
+
+
+class ParametricStyle(Strict):
+    """General multi-style parametric attributes across architectural, interior and landscape archetypes."""
+    archetype: Literal[
+        'pitched_building', 'flat_building', 'hip_building', 'pavilion',
+        'wall_segment', 'furniture_set', 'lamp_fixture', 'tree_foliage',
+        'surface_patch', 'prop_solid',
+    ] = 'pitched_building'
+    material_family: Literal[
+        'masonry', 'plaster', 'timber', 'stone', 'glass_curtain',
+        'metal', 'fabric', 'foliage',
+    ] = 'masonry'
+    facade_detail: Literal[
+        'plain', 'shutters', 'planters', 'balconies', 'mullions',
+        'colonnade', 'awning', 'paneling',
+    ] = 'plain'
+    primary_color: HexColor = '#b89f87'
+    trim_color: HexColor = '#e6dfd3'
+    accent_color: HexColor = '#4a5c68'
+
+
+class Prototype(Strict):
+    """Reusable asset archetype shared by one or more spatial instances."""
+    id: str = Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')
+    authoring_mode: Literal['parametric', 'hero_code', 'motion_code']
+    category: str = Field(min_length=1)
+    brief: str = Field(min_length=1)
+    checks: list[str] = Field(min_length=1)
+    parametric: ParametricStyle | None = None
+    priority: int = Field(default=50, ge=0, le=100)
+    needs_visual_guide: bool = False
+
+    @model_validator(mode='after')
+    def check_contract(self):
+        if any(not c.strip() for c in self.checks):
+            raise ValueError('explicit non-empty checks required')
+        if self.authoring_mode == 'parametric' and self.parametric is None:
+            self.parametric = ParametricStyle()
+        if self.authoring_mode in ('hero_code', 'motion_code'):
+            self.needs_visual_guide = True
+        return self
+
+
+class RecursiveNode(Strict):
+    """One node in an adaptive L0-L3 world hierarchy."""
+    id: str = Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')
+    parent: str = Field(min_length=1)
+    region: str = Field(min_length=1)
+    depth: int = Field(ge=1, le=MAX_DEPTH)
+    layer: Literal['core', 'secondary', 'boundary', 'background']
+    accessible: bool
+    interior: bool = False
+    authoring_mode: Literal['group', 'parametric', 'hero_code', 'motion_code']
+    prototype_id: str | None = None
+    base: list[float] = Field(min_length=3, max_length=3)
+    size: list[float] = Field(min_length=3, max_length=3)
+    yaw: float = Field(default=0.0, ge=-360, le=360)
+    scale: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0], min_length=3, max_length=3)
+    support_y: float | None = None
+    grounded: bool = True
+    volumes: list[Volume] = Field(default_factory=list)
+    needs_subdivision: bool = False
+    brief: str = Field(min_length=1)
+    checks: list[str] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def validate_node(self):
+        if min(self.size) <= 0 or min(self.scale) <= 0:
+            raise ValueError('size and scale must be positive')
+        if any(not c.strip() for c in self.checks):
+            raise ValueError('non-empty checks required')
+        if self.accessible and self.layer == 'background':
+            raise ValueError('accessible objects cannot be marked background')
+        if self.authoring_mode == 'group':
+            if self.prototype_id is not None:
+                raise ValueError('group nodes cannot bind a prototype_id')
+        else:
+            if not self.prototype_id:
+                raise ValueError('leaf nodes require a prototype_id')
+            if self.needs_subdivision:
+                raise ValueError('only group nodes can request subdivision')
+        if self.needs_subdivision and self.depth >= MAX_DEPTH:
+            raise ValueError(f'cannot subdivide beyond max_depth={MAX_DEPTH}')
+        return self
+
+    def effective_volumes(self) -> list[Volume]:
+        """Return explicit solid/void volumes, or a single default solid matching base/size/yaw for leaves."""
+        if self.volumes:
+            return list(self.volumes)
+        if self.authoring_mode == 'group':
+            return []
+        scaled = [self.size[i] * self.scale[i] for i in range(3)]
+        return [Volume(
+            id=f'{self.id}/solid',
+            kind='solid',
+            role='structure',
+            base=list(self.base),
+            size=scaled,
+            yaw=self.yaw,
+            grounded=self.grounded,
+        )]
+
+
+class WorldIR(Strict):
+    """Complete engine-agnostic scene IR shared by Three.js and native Blender backends."""
+    style: str = Field(min_length=1)
+    interior: bool = False
+    terrain: TerrainProfile = Field(default_factory=TerrainProfile)
+    prototypes: list[Prototype] = Field(default_factory=list)
+    nodes: list[RecursiveNode] = Field(min_length=1, max_length=512)
+
+    def prototype_map(self) -> dict[str, Prototype]:
+        by_id = {}
+        for proto in self.prototypes:
+            if proto.id in by_id:
+                raise Failure('invalid_ir', f'duplicate prototype id: {proto.id}')
+            by_id[proto.id] = proto
+        return by_id
+
+    def validate_tree(self, plan, *, allow_pending_groups: bool = False) -> list[RecursiveNode]:
+        """Validate parent-child depth, region ownership, prototype bindings and return bottom-up order."""
+        regions = {r.id: r for r in plan.regions}
+        protos = self.prototype_map()
+        by_id = {}
+        for node in self.nodes:
+            if node.id in by_id or node.id in regions:
+                raise Failure('invalid_ir', f'ambiguous node id: {node.id}')
+            if node.region not in regions:
+                raise Failure('invalid_ir', f'unknown region {node.region} on {node.id}')
+            by_id[node.id] = node
+        children = {n.id: set() for n in self.nodes}
+        for node in self.nodes:
+            if node.parent == node.region:
+                if node.depth != 1:
+                    raise Failure('invalid_ir', f'region-root node {node.id} must have depth=1')
+            else:
+                parent = by_id.get(node.parent)
+                if parent is None or parent.region != node.region or parent.authoring_mode != 'group':
+                    raise Failure('invalid_ir', f'invalid parent {node.parent} for {node.id}')
+                if node.depth != parent.depth + 1:
+                    raise Failure('invalid_ir', f'depth mismatch on {node.id}: expected {parent.depth + 1}')
+                children[parent.id].add(node.id)
+            if node.authoring_mode != 'group':
+                proto = protos.get(node.prototype_id)
+                if proto is None:
+                    raise Failure('invalid_ir', f'unknown prototype {node.prototype_id} on {node.id}')
+                if proto.authoring_mode != node.authoring_mode:
+                    raise Failure('invalid_ir', f'authoring_mode mismatch between {node.id} and {proto.id}')
+        for node in self.nodes:
+            if node.authoring_mode == 'group' and not children[node.id]:
+                if not (allow_pending_groups and node.needs_subdivision):
+                    raise Failure('invalid_ir', f'empty group node: {node.id}')
+        pending = dict(by_id)
+        ordered = []
+        while pending:
+            ready = sorted(k for k in pending if not (children[k] & pending.keys()))
+            if not ready:
+                raise Failure('invalid_ir', 'cyclic parent ownership in WorldIR')
+            ordered.extend(pending.pop(k) for k in ready)
+        return ordered
+
+    def enforce_hero_quota(self, max_heroes: int) -> tuple['WorldIR', list[str]]:
+        """Keep hero/motion prototypes within budget by demoting lowest-priority hero_code prototypes."""
+        if max_heroes < 0:
+            raise Failure('invalid_budget', 'max_heroes must be non-negative')
+        custom = [p for p in self.prototypes if p.authoring_mode in ('hero_code', 'motion_code')]
+        if len(custom) <= max_heroes:
+            return self, []
+        # Motion prototypes are kept first; remaining slots go to highest-priority hero_code prototypes.
+        ranked = sorted(
+            custom,
+            key=lambda p: (0 if p.authoring_mode == 'motion_code' else 1, -p.priority, p.id),
+        )
+        keep_ids = {p.id for p in ranked[:max_heroes]}
+        demoted = sorted(p.id for p in custom if p.id not in keep_ids)
+        new_protos = []
+        for proto in self.prototypes:
+            if proto.id in demoted:
+                new_protos.append(proto.model_copy(update={
+                    'authoring_mode': 'parametric',
+                    'parametric': proto.parametric or ParametricStyle(),
+                    'needs_visual_guide': False,
+                }))
+            else:
+                new_protos.append(proto)
+        new_nodes = []
+        for node in self.nodes:
+            if node.prototype_id in demoted:
+                new_nodes.append(node.model_copy(update={'authoring_mode': 'parametric'}))
+            else:
+                new_nodes.append(node)
+        return self.model_copy(update={'prototypes': new_protos, 'nodes': new_nodes}), demoted
+
+    def fingerprint(self) -> str:
+        return digest(canonical(self.model_dump()))
+
+
+class BackendChoice(Strict):
+    backend: Literal['threejs', 'blender']
+    source: Literal['protocol', 'explicit', 'intent_route']
+    rationale: str = Field(min_length=1)
+    matched_cues: list[str] = Field(default_factory=list)
+
+
+_BLENDER_CUES = (
+    (r'\.blend\b|\bblender\b|\bcycles\b|\beevee\b', 'blender_or_cycles'),
+    (r'\b(h\.?264|mp4|1080p|4k|cinematic\s+render|photoreal(?:istic)?\s+raytrac)', 'offline_video_or_raytrace'),
+    (r'\b(rigged|armature|skeletal|snowboarder|cloth\s+sim|fluid\s+sim|powder\s+spray|smoke\s+sim|volumetric\s+fire)\b', 'rig_or_physics_sim'),
+    (r'骨骼|绑定|布料模拟|流体模拟|写实光追|离线渲染|电影级|\.blend|导出\s*mp4', 'zh_blender_physics_or_raytrace'),
+)
+_THREEJS_CUES = (
+    (r'\b(three\.?js|webgl|web\s*viewer|interactive\s+browser|real-?time\s+web)\b', 'realtime_web'),
+    (r'网页|浏览器|实时交互|three\.?js', 'zh_realtime_web'),
+)
+
+
+def choose_backend(
+    prompt: str,
+    intent=None,
+    *,
+    explicit: str | None = None,
+    protocol_language: str | None = None,
+) -> BackendChoice:
+    """Select native Blender Python or Three.js from prompt/intent, respecting protocol and explicit overrides."""
+    if protocol_language == 'scene_threejs':
+        return BackendChoice(
+            backend='threejs',
+            source='protocol',
+            rationale='Frozen comparison protocol requires scene_threejs.',
+        )
+    if protocol_language in ('scene_blender', 'blender_python'):
+        return BackendChoice(
+            backend='blender',
+            source='protocol',
+            rationale=f'Frozen comparison protocol requires {protocol_language}.',
+        )
+    if explicit in ('threejs', 'blender'):
+        return BackendChoice(
+            backend=explicit,
+            source='explicit',
+            rationale=f'Explicitly requested --backend {explicit}.',
+        )
+    corpus = prompt
+    if intent is not None:
+        items = intent.items if hasattr(intent, 'items') else intent.get('items', [])
+        extras = [i.text if hasattr(i, 'text') else str(i.get('text', '')) for i in items]
+        corpus = '\n'.join([prompt, *extras])
+    blender_hits = [name for pat, name in _BLENDER_CUES if re.search(pat, corpus, re.IGNORECASE)]
+    three_hits = [name for pat, name in _THREEJS_CUES if re.search(pat, corpus, re.IGNORECASE)]
+    if blender_hits and not three_hits:
+        return BackendChoice(
+            backend='blender',
+            source='intent_route',
+            rationale='Prompt requests offline raytracing, physics simulation, rigging, or native .blend/.mp4 delivery.',
+            matched_cues=blender_hits,
+        )
+    return BackendChoice(
+        backend='threejs',
+        source='intent_route',
+        rationale='Defaulting to real-time Three.js backend for interactive 3D world generation.',
+        matched_cues=three_hits,
+    )
