@@ -77,7 +77,7 @@ def score_workspace(cfg, ws, out, round, snap, live, repeat=0, *, temporal=None)
         ):
             raise Failure("fixture_mismatch", snap["revision"])
     harness = Harness(cfg["verse"])
-    local = cfg.get("diagnostic_local_judge") and round == 0
+    local = (cfg.get("local_judge") or cfg.get("diagnostic_local_judge")) and round == 0
     if local:
         from .world.local_judge import prepare
         evidence = prepare(ws, out, cfg)

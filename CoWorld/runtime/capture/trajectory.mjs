@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {launchCaptureBrowser} from './browser.mjs';
+import {browserOptions, launchCaptureBrowser} from './browser.mjs';
 
 const [workspace, defaultRuntime, output, probeFile] = process.argv.slice(2);
 const runtime = process.env.C3D_RUNTIME_JS || defaultRuntime;
@@ -30,7 +30,7 @@ try {
   await page.setRequestInterception(true);
   page.on('request', request => request.url().startsWith(host.base + '/') ||
     request.url().startsWith('data:') ? request.continue() : request.abort());
-  await page.goto(host.base + '/host');
+  await page.goto(host.base + '/host', browserOptions());
   await fs.mkdir(output, {recursive: true});
   const result = await page.evaluate(async (probe) => {
     const THREE = await import('three');

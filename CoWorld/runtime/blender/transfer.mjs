@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {launchCaptureBrowser} from '../capture/browser.mjs';
+import {browserOptions, launchCaptureBrowser} from '../capture/browser.mjs';
 const [ws,out,defaultRuntime]=process.argv.slice(2);
 const rt=process.env.C3D_RUNTIME_JS || defaultRuntime;
 const {serveDirs,launchBrowser,importMapHtml}=await import(pathToFileURL(path.join(rt,'lib/host_env.mjs')));
@@ -15,7 +15,7 @@ try {
   page=await runner.browser.newPage();
   await page.setRequestInterception(true);
   page.on('request',req=>req.url().startsWith(host.base+'/') || req.url().startsWith('data:') ? req.continue() : req.abort());
-  await page.goto(host.base+'/host');
+  await page.goto(host.base+'/host', browserOptions());
   const size=await page.evaluate(async()=>{
     const T=await import('three');
     const {GLTFLoader}=await import('three/addons/loaders/GLTFLoader.js');
