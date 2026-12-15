@@ -53,6 +53,7 @@ def parser():
     learn.add_argument("--from-run", action="append", required=True)
     learn.add_argument("--run", required=True)
     versions = gen.add_mutually_exclusive_group()
+    gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
     gen.add_argument("--max-calls", type=int, help="V4 total Codex call cap including the final judge.")
     status = sub.add_parser("status", help="Read lifecycle, generation, task and call progress.")
@@ -198,6 +199,8 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if a.specialists and not a.v4:
+            raise Failure("invalid_config", "--specialists requires --v4")
         if a.world_library:
             from .world.library import freeze
             if not (a.v3 or a.v4):
@@ -205,7 +208,7 @@ def execute(a):
             cfg["world_library"] = freeze(a.world_library)
         if a.v4:
             from .world.pipeline import execute as run_pipeline, settings
-            cfg = settings(cfg, backend=a.backend, max_calls=a.max_calls)
+            cfg = settings(cfg, backend=a.backend, max_calls=a.max_calls, specialists=a.specialists)
             return run_pipeline(runpath(a.run), a.prompt, cfg, resume=a.resume, live=a.live,
                                 prepare_only=a.prepare_only, case_id=a.case)
         if a.max_calls is not None:

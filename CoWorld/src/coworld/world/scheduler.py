@@ -1,12 +1,15 @@
 """Serial, content-bound task queue. The existing adapter owns live reservations and receipts."""
 import tempfile
+from functools import partial
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from ..adapters.codex import CodexAgent
 from ..contracts import Strict
 from ..scene_records import artifact, verify_artifact
 from ..workspace import Failure, canonical, digest, filehash, read, write
-from .compiler import FACADES, SDK, compile_modules
+from .compiler import FACADES, SDK, SPECIALISTS, compile_modules
 from .graph import World
 from .media import references
 from .syntax import check_module
@@ -23,7 +26,7 @@ def configure(cfg):
     return cfg
 
 
-def _call(run, cfg, name, stage, payload, images, schema):
+def _call(run, cfg, name, stage, payload, images, schema, *, validate=None):
     job = run / 'world/tasks' / name
     refs = [artifact(run, p).model_dump() for p in images]
     request = dict(stage=stage, payload=payload, images=refs, model=cfg['codex'],
@@ -37,7 +40,8 @@ def _call(run, cfg, name, stage, payload, images, schema):
         receipt = read(done)
         if receipt['key'] != key:
             raise Failure('stale_revision', name)
-        return schema.model_validate(read(verify_artifact(run, receipt['output'])))
+        cached = schema.model_validate(read(verify_artifact(run, receipt['output'])))
+        return (cached, validate(cached)) if validate else cached
     write(job/'request.json', request)
     write(job/'state.json', dict(status='running', key=key))
     try:
@@ -48,10 +52,23 @@ def _call(run, cfg, name, stage, payload, images, schema):
             with tempfile.TemporaryDirectory() as tmp:
                 response = agent.invoke(stage, Path(tmp), call, inputs, images=images,
                                         schema=schema.model_json_schema())
-            result = schema.model_validate(response)
+            try:
+                result = schema.model_validate(response)
+                validated = validate(result) if validate else None
+            except (ValidationError, Failure) as exc:
+                if not cfg.get('specialists'):
+                    raise
+                issue = dict(attempt=attempt, error=str(exc)[:1600], previous=response)
+                write(job / f'rejected-{attempt}.json', issue)
+                if attempt == 2:
+                    raise Failure('invalid_specialist_output', f'{name}: {issue["error"]}') from exc
+                inputs = {**payload, 'validation_feedback': issue}
+                continue
             if schema is not Module:
                 break
             source, error = check_module(result.source, job / f'syntax-{attempt}.json')
+            if (not error and stage == 'world_animation' and 'update' not in source):
+                error = 'Attach a deterministic userData.update(t, dt) to the returned Object3D.'
             if not error:
                 result = Module(source=source)
                 break
@@ -63,7 +80,7 @@ def _call(run, cfg, name, stage, payload, images, schema):
         write(job/'result.json', result.model_dump())
         write(done, dict(key=key, output=artifact(run,job/'result.json').model_dump()))
         write(job/'state.json', dict(status='generated', key=key))
-        return result
+        return (result, validated) if validate else result
     except Exception as exc:
         write(job/'state.json', dict(status='blocked', key=key, reason=str(exc)[:500]))
         raise
@@ -77,6 +94,15 @@ def schedule(run, plan, case, cfg, images):
     if cfg.get('world_library'):
         context['optional_recipes'] = cfg['world_library']
     layers = {}
+    designs, extra = None, []
+    if cfg.get('specialists'):
+        if not cfg.get('world4') or cfg['specialists'] != filehash(SPECIALISTS):
+            raise Failure('stale_revision', 'Specialist runtime changed')
+        context['delegation'] = (
+            'Plan non-overlapping, fully contained house volumes. Districts may adjust local poses '
+            'and decompose groups later. Use building for every suitable house, including rear rows. '
+            'The environment team owns key and fill lights, motion authors own moving objects. '
+            'The assembler owns routes, sky and terrain. Keep custom and motion tasks within the call ceiling.')
     if cfg.get('world4'):
         from .atlas import BRIEF, LayerWorld
         if cfg['facades_sha256'] != filehash(FACADES):
@@ -84,10 +110,19 @@ def schedule(run, plan, case, cfg, images):
         context['spatial_contract'] = BRIEF
         context['author_call_ceiling'] = max(0, cfg['budgets']['model_calls'] - 4
                                              - int(bool(cfg['layout_proposals'])))
-        layered = _call(run, cfg, 'director', 'world_director', context, images, LayerWorld)
+        if cfg.get('specialists'):
+            context['author_call_ceiling'] = max(0, context['author_call_ceiling'] - 2*len(plan.regions) - 2)
+            layered, _ = _call(run, cfg, 'director', 'world_director', context, images, LayerWorld,
+                               validate=lambda draft: draft.order(plan))
+        else:
+            layered = _call(run, cfg, 'director', 'world_director', context, images, LayerWorld)
         world, layers = layered.split()
     else:
         world = _call(run,cfg,'director','world_director',context,images,World)
+    if cfg.get('specialists'):
+        from .specialists import design_world
+
+        world, designs, extra = design_world(run, plan, case, world, layers, images, partial(_call, run, cfg))
     order = world.order(plan)
     base = run/'world'
     write(base/'graph.json',world.model_dump())
@@ -96,6 +131,9 @@ def schedule(run, plan, case, cfg, images):
     tasks, custom = [], {}
     for node in order:
         role = {'custom':'asset', 'motion':'motion', 'group':'district'}.get(node.kind,node.kind)
+        if designs:
+            role = {'motion': 'animation', 'building': 'building', 'group': 'district',
+                    'path': 'district', 'tree': 'environment'}.get(node.kind, 'asset')
         task = dict(id=node.id, role=role, parent=node.parent, region=node.region,
                     children=[p.id for p in order if p.parent==node.id],
                     module=node.path if node.kind!='group' else None, checks=node.checks)
@@ -108,9 +146,19 @@ def schedule(run, plan, case, cfg, images):
                            relations=plan.spatial_relations, requirements=case['must_have'],sdk=SDK.read_text())
             if layers:
                 payload['spatial_contract'] = dict(layer=layers[node.id], requirements=BRIEF)
-            custom[node.id] = _call(run,cfg,'author-'+node.id,'world_author',payload,local,Module).source
+            stage = 'world_author'
+            if designs:
+                payload['environment'] = designs['environment']
+                neighbors = next(r.neighbors for r in plan.regions if r.id == node.region)
+                payload['adjacent'] = [p.model_dump() for p in order
+                                       if p.region in neighbors]
+                if node.kind == 'motion':
+                    stage = 'world_animation'
+            custom[node.id] = _call(run, cfg, 'author-'+node.id, stage, payload, local, Module).source
+        if designs and node.kind == 'building':
+            task['checks'] = [*node.checks, *designs['buildings'][node.id]['checks']]
         tasks.append(task)
-    modules = compile_modules(world, plan, custom, facades=bool(layers))
+    modules = compile_modules(world, plan, custom, facades=bool(layers), designs=designs)
     for task in tasks:
         if task['module']:
             task['sha256'] = digest(modules[task['module']].encode())
@@ -119,11 +167,11 @@ def schedule(run, plan, case, cfg, images):
         path=base/'modules'/rel
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(source)
-    return [base/'graph.json',base/'queue.json', *([base/'layers.json'] if layers else []),*sorted((base/'modules').rglob('*.js')),
+    return [*extra, base/'graph.json',base/'queue.json', *([base/'layers.json'] if layers else []),*sorted((base/'modules').rglob('*.js')),
             *sorted((base/'tasks').glob('*/*.json'))]
 
 
-def mount(run,ws,payload,install_modules):
+def mount(run, ws, payload, install_modules, *, specialists=False):
     from .compiler import install
     base = run/'world/modules'
     modules = {p.relative_to(base).as_posix():p.read_text() for p in base.rglob('*.js')}
@@ -136,6 +184,15 @@ def mount(run,ws,payload,install_modules):
         "call const tickWorld=mountWorld(THREE,scene) once. Call tickWorld(t,dt) from update. "
         "Leave owned modules intact. Implement the remaining native assets, environment, zone structure, "
         "lighting and camera routes. Avoid duplicating mounted objects. Keep accessible buildings out of env.js.")
+    decisions = run / 'world/specialists.json'
+    if specialists:
+        design = read(decisions)
+        payload['world_assembly'].update(
+            environment=design['environment'],
+            districts=[dict(region=d['region'], rationale=d['design']['rationale']) for d in design['districts']],
+            lighting_contract='mountWorld installs the directional key and hemisphere fill. '
+            'Do not duplicate them. Use tickWorld.lighting.sun for shadows. Implement terrain, '
+            'sky, fog and reflection maps according to the environment design. Preserve component IDs.')
     return {rel:digest(source.encode()) for rel,source in modules.items()}
 
 

@@ -35,7 +35,7 @@ class LayerWorld(World):
         return plain, {p.id: p.layer for p in self.nodes}
 
 
-def ranked(world, layers, survey, skip):
+def ranked(world, layers, survey, skip, *, components=False):
     """Balance visits across districts and depth layers before revisiting the same cell."""
     nodes = [p for p in world.nodes if p.kind != 'group']
     regions, bands, cells = Counter(), Counter(), Counter()
@@ -45,10 +45,17 @@ def ranked(world, layers, survey, skip):
         bands[layers[p.id]] += 1
         cells[p.region, layers[p.id]] += 1
 
+    gaps = Counter()
+    if components:
+        from .quality import component_views
+        for p in nodes:
+            if p.accessible:
+                gaps[p.id] = sum(not views for views in component_views(p, survey).values())
+
     def priority(p):
         layer = layers[p.id]
         values = survey['objects'][p.oid]['views'].values()
-        return (regions[p.region], bands[layer], cells[p.region, layer],
+        return (regions[p.region], bands[layer], cells[p.region, layer], -gaps[p.id],
                 sum(x >= 512 for x in values), max(values, default=0),
                 layer == 'backdrop', p.id)
 
@@ -89,13 +96,21 @@ def summarize(world, layers, report):
 
 def within_part(old, new, part):
     """Only permit changes inside an existing ownership tree, preserving IDs and transforms."""
-    if old.keys() != new.keys() or part.oid not in old:
+    return within_parts(old, new, [part])
+
+
+def within_parts(old, new, parts):
+    if old.keys() != new.keys() or not parts or any(p.oid not in old for p in parts):
         return False
-    anchor = old[part.oid]
+    anchors = {p.oid: p for p in parts}
     for oid, row in old.items():
         edited = new[oid]
         if row == edited:
             continue
+        root = '/'.join(oid.split('/')[:2])
+        if root not in anchors:
+            return False
+        part, anchor = anchors[root], old[root]
         if any(row.get(k) != edited.get(k) for k in ('parent_id', 'zone_id', 'edit_paths', 'editable')):
             return False
         if row['zone_id'] != anchor['zone_id'] or part.path not in row.get('edit_paths', []):
@@ -164,6 +179,10 @@ def delivery_atlas(run, source, selected, cfg):
 
     frames, refs, used = [], [], set()
     objects = {p.oid: dict(views={}) for p in graph.nodes if p.kind != 'group'}
+    if cfg.get('specialists'):
+        from .quality import FACES, delivery_quality
+        objects.update({p.oid + '/' + face: dict(views={})
+                        for p in graph.nodes if p.kind == 'building' for face in FACES})
     for path in reports:
         report = read(path)
         if report['identity']['source'] != expected:
@@ -179,7 +198,7 @@ def delivery_atlas(run, source, selected, cfg):
                 frame[key] = artifact(run, image).model_dump()
             frames.append(frame)
             for oid in objects:
-                objects[oid]['views'][name] = report['objects'][oid]['views'].get(name, 0)
+                objects[oid]['views'][name] = report['objects'].get(oid, {}).get('views', {}).get(name, 0)
     result = summarize(graph, layers, dict(frames=frames, objects=objects))
     regions = {}
     for region, cells in result['cells'].items():
@@ -187,6 +206,10 @@ def delivery_atlas(run, source, selected, cfg):
         regions[region] = dict(observed_views=seen, visibility=(
             'observed' if all(c['observed'] == c['total'] for c in cells.values()) else 'unverified'))
     gallery = write_gallery(run, dict(frames=frames, regions=regions))
+    if cfg.get('specialists'):
+        quality = delivery_quality(run, selected, graph, layers, objects, revision, expected)
+        result['quality'] = quality
+        refs.append(quality)
     result.update(revision=revision, evidence=refs, gallery=artifact(run, gallery).model_dump())
     dest = run / 'coverage' / revision / 'delivery-atlas.json'
     write(dest, result)

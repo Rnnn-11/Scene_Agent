@@ -26,6 +26,28 @@ class Inspection(Strict):
     regions: list[Detail]
 
 
+class JointDetail(Detail):
+    partner: str | None = None
+
+
+class JointInspection(Strict):
+    regions: list[JointDetail]
+
+
+def paired_targets(primary, items, regions):
+    other = getattr(primary, 'partner', None)
+    if other is None:
+        return [primary]
+    peer = next((item for item in items if item.region == other), None)
+    if (peer is None or other == primary.region or peer.quality is None
+            or not peer.defect.strip() or not peer.action.strip()
+            or getattr(peer, 'partner', None) != primary.region
+            or any(regions[other][field] != regions[primary.region][field]
+                   for field in ('region', 'parent'))):
+        raise Failure('invalid_inspection', 'joint repair needs reciprocal evidence for siblings')
+    return [primary, peer]
+
+
 class Comparison(Strict):
     winner: Literal['A', 'B', 'tie', 'unverified']
     regression: bool
@@ -43,6 +65,8 @@ def review(cfg, log, stage, payload, images, schema):
 def weakest(out, report, plan, cfg):
     """Only rate regions with a second view and actual outer mask support."""
     usable = [rid for rid, r in report['regions'].items() if r['visibility'] == 'observed']
+    if cfg.get('specialists'):
+        usable.sort(key=lambda key: (report['regions'][key]['region'], report['regions'][key]['parent'], key))
     records, choices = [], []
     for i in range(0, len(usable), 3):
         group = usable[i:i+3]
@@ -58,8 +82,19 @@ def weakest(out, report, plan, cfg):
             regions[rid] = region
         payload = dict(regions=regions, views=list(images), relations=plan.spatial_relations,
                        capabilities=plan.capabilities, assumptions=plan.assumptions)
+        schema = Inspection
+        if cfg.get('specialists'):
+            schema = JointInspection
+            payload['review_contract'] = (
+                'Each region key is an object. Evaluate the assigned checks. Component views show '
+                'mask support only. Report unknown details honestly. Set partner to null unless '
+                'a single visible defect needs two sibling objects in this batch edited together. '
+                'Then each must name the other and cite its own supporting views.')
+            for region in regions.values():
+                region['components'] = {face: [v for v in names if v in images]
+                                        for face, names in region['components'].items()}
         answer = review(cfg, out / f'review-{i//3}', 'coverage_review', payload,
-                        list(images.values()), Inspection)
+                        list(images.values()), schema)
         if sorted(d.region for d in answer.regions) != sorted(group):
             raise Failure('invalid_inspection', 'each requested region must occur once')
         for item in answer.regions:
@@ -69,6 +104,7 @@ def weakest(out, report, plan, cfg):
                 raise Failure('invalid_inspection', 'cited view lacks measured support')
             if item.quality is not None and (len(cited) < 2 or not cited.intersection(region['outer_views'])):
                 raise Failure('invalid_inspection', 'two supporting views including an outer view are required')
+            paired_targets(item, answer.regions, regions)
             records.append(item.model_dump())
             if item.quality is not None and item.defect.strip() and item.action.strip():
                 choices.append(item)
@@ -107,6 +143,10 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         survey = run / 'coverage' / revision if layers else None
         before, scores, extra = inspect_assets(source, out, plan, world, cfg, skip,
                                               layers=layers, survey_dir=survey)
+        if cfg.get('specialists'):
+            for entry in read(run / 'world/queue.json')['tasks']:
+                if entry['id'] in scores:
+                    scores[entry['id']]['checks'] = entry['checks']
         plan = world.permissions(plan)
         packet = asset_packet(before,scores)
     else:
@@ -124,33 +164,44 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         return reject(f'Unverified reviewer evidence: {exc}')
     if issue is None:
         return reject('No actionable defect supported by multiple views')
-    node = next(n for n in world.nodes if n.id==issue.region) if world else None
+    issues = [issue]
+    if getattr(issue, 'partner', None):
+        items = JointInspection(regions=read(out / 'diagnosis.json')['regions']).regions
+        issues = paired_targets(issue, items, packet['regions'])
+    nodes = [next(n for n in world.nodes if n.id == item.region) for item in issues] if world else []
+    node = nodes[0] if nodes else None
     target = next(r for r in plan.regions if r.id == (node.region if node else issue.region))
     protected = {p for r in plan.regions for p in r.shared_resources}
     protected.update(p for r in plan.regions if r.id != target.id for p in r.editable_paths)
     allowed = sorted(set(target.editable_paths) - protected)
     if node:
-        allowed = [node.path] if node.path in allowed else []
+        allowed = [n.path for n in nodes] if all(n.path in allowed for n in nodes) else []
     if not allowed:
         return reject('Shared or unowned files require a separate proposal')
     task = RegionTask(plan_sha256=digest(canonical(plan.model_dump(exclude_unset=True))),
                       accepted_blockout_revision=revision, target_regions=[target.id],
                       allowed_operations=['Refine local geometry and materials in ' + ', '.join(allowed)],
                       protected_relations=plan.spatial_relations,
-                      completion=[issue.action, 'Preserve verified hard items and all neighbors'])
+                      completion=[*[item.action for item in issues], 'Preserve verified hard items and all neighbors'])
     views = {f['name']: f for f in before['frames']}
-    cited = list(dict.fromkeys(issue.views))
-    outer = packet['regions'][issue.region]['outer_views']
-    cited.sort(key=lambda name: name not in outer)
-    cited = cited[:3]
+    cited = []
+    support = {}
+    for item in issues:
+        outer = packet['regions'][item.region]['outer_views']
+        names = sorted(dict.fromkeys(item.views), key=lambda name: name not in outer)[:3]
+        support[item.region] = names
+        cited.extend(name for name in names if name not in cited)
+    problem = issue.model_dump() if len(issues) == 1 else dict(siblings=[i.model_dump() for i in issues])
     inputs = [dict(role='current peripheral view', view=name,
                    image=artifact(run, verify_artifact(out / 'before', views[name]['rgb'])).model_dump())
               for name in cited]
     inputs += visual_inputs(run, revision, region=target.id)
-    request = dict(task=task.model_dump(), problem=issue.model_dump(), images=inputs,
+    request = dict(task=task.model_dump(), problem=problem, images=inputs,
                    inspection=artifact(run, out / 'before/coverage.json').model_dump())
     if node:
         request['target'] = node.model_dump()
+        if len(nodes) > 1:
+            request['partners'] = [n.model_dump() for n in nodes[1:]]
     request_path = out / 'request.json'
     if request_path.exists() and read(request_path) != request:
         raise Failure('stale_revision', 'inspection repair inputs changed')
@@ -163,7 +214,7 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
             raise Failure('reconcile_required', 'unrecorded workspace changes')
     registry = read(verify_artifact(out / 'before', before['capture']))
     edit = edit_region(run, work, out / 'edit', cfg, plan, task, registry, inputs,
-                       defect=issue.model_dump(), permitted_files=allowed)
+                       defect=problem, permitted_files=allowed)
     write(out / 'edit-summary.json', edit.model_dump())
     pre = check_region_scope(plan, task, revision, source, work, registry, registry)
     write(out / 'source-scope.json', pre)
@@ -188,13 +239,20 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         old = {r['object_id']: r for r in registry['registry']}
         new = {r['object_id']: r for r in current['registry']}
         if cfg.get('world4'):
-            from .world.atlas import within_part
-            if not within_part(old, new, node):
+            from .world.atlas import within_parts
+            if not within_parts(old, new, nodes):
                 return reject('Edited objects escaped the authorized ownership tree')
         elif set(new)!=set(old) or any(old[k]!=new[k] for k in old if k!=node.oid):
             return reject('Object registry changed beyond the target')
-        if any(after['objects'][node.oid]['views'].get(name,0)<512 for name in cited):
-            return reject('Insufficient object visibility after editing')
+        for member in nodes:
+            if any(after['objects'][member.oid]['views'].get(name, 0) < 512 for name in support[member.id]):
+                return reject('Insufficient object visibility after editing')
+            if cfg.get('specialists'):
+                from .world.quality import component_views
+                earlier = component_views(member, before)
+                later = component_views(member, after)
+                if any(earlier[key] and not later[key] for key in earlier):
+                    return reject('Lost measured component coverage')
     if current['registry'] == registry['registry']:
         return reject('No measured object change')
     for rid, region in before['regions'].items():
@@ -211,7 +269,7 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         by_name = {f['name']: f for f in evidence['frames']}
         images.extend(verify_artifact(out / side, by_name[n]['rgb']) for n in cited)
     verdict = review(cfg, out / 'comparison', 'coverage_compare',
-                     dict(problem=issue.model_dump(), views_per_set=cited), images, Comparison)
+                     dict(problem=problem, views_per_set=cited), images, Comparison)
     write(out / 'comparison.json', dict(order=[s for s, _ in order], **verdict.model_dump()))
     if verdict.regression or verdict.winner != ('B' if order[1][0] == 'after' else 'A'):
         return reject('Local improvement not verified without regressions')

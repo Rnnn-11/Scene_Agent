@@ -14,7 +14,7 @@ from ..scene_records import Artifact, artifact, verify_artifact
 from ..workspace import Failure, canonical, digest, filehash, lock, read, verified, write
 from .atlas import delivery_atlas
 from .scheduler import configure
-from .compiler import FACADES
+from .compiler import FACADES, SPECIALISTS
 
 
 class Progress(Strict):
@@ -28,7 +28,7 @@ class Progress(Strict):
     passed: bool | None = None
 
 
-def settings(base, *, backend='threejs', max_calls=None, external=False):
+def settings(base, *, backend='threejs', max_calls=None, external=False, specialists=False):
     cfg = configure(deepcopy(base))
     total = cfg['budgets'].get('model_calls', 20) if max_calls is None else max_calls
     reserve = cfg['codex'].get('token_reserve', 32000)
@@ -38,6 +38,8 @@ def settings(base, *, backend='threejs', max_calls=None, external=False):
     cfg['budgets']['model_calls'] = total
     cfg.update(world4=True, facades_sha256=filehash(FACADES), delivery_backend=backend, external_final=external,
                canal_evidence='canal-v2', local_judge=True)
+    if specialists:
+        cfg['specialists'] = filehash(SPECIALISTS)
     cfg.setdefault('independent_judge', deepcopy(cfg['codex']))
     cfg['independent_judge']['shell_tool'] = False
     return cfg

@@ -250,7 +250,8 @@ def _generate(run, prompt, cfg, *, live, resume, prepare_only, case_id):
                     )
                 if cfg.get('world3'):
                     from .world.scheduler import mount
-                    protected.update(mount(run, ws, payload, not attempt or alternative))
+                    protected.update(mount(run, ws, payload, not attempt or alternative,
+                                           specialists=bool(cfg.get('specialists'))))
                     if cfg.get('world4'):
                         payload['spatial_layers'] = read(run / 'world/layers.json')
                         payload['perimeter_checks'] = (

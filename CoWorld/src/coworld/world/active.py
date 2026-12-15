@@ -27,7 +27,7 @@ def _blocked(eye, target, boxes):
     return False
 
 
-def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempted=None):
+def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempted=None, components=False):
     # Descendant meshes inside the target must not occlude their own anchor.
     anchors = {n.oid for n in world.nodes if n.kind != 'group'}
     bounds={r['object_id']:np.asarray(r['world_aabb_m'],float)
@@ -42,7 +42,7 @@ def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempt
     output=[]
     if layers is not None:
         from .atlas import ranked
-        queue = ranked(world, layers, survey, skip)
+        queue = ranked(world, layers, survey, skip, components=components)
     else:
         queue = (node for _, node in sorted(candidates)[:limit])
     sampled = 0
@@ -56,6 +56,7 @@ def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempt
         center=box.mean(0)
         span=max(.5,float(max(box[1]-box[0])))
         others=[b for oid,b in bounds.items() if oid!=node.oid]
+        detailed = components and node.kind == 'building'
         for face,angle in [('rear',180),('front',0),('side',90),('west',270)]:
             a=math.radians(node.yaw+angle)
             for height in (.15,.72,1.35):
@@ -64,8 +65,13 @@ def next_views(world, capture, survey, skip=(), limit=3, *, layers=None, attempt
                     output.append(dict(name='detail-'+node.id+'-'+face,position=eye.tolist(),
                         lookAt=center.tolist(),fov=50,far=max(200.,span*10),region=node.region))
                     break
-            if len([f for f in output if f['name'].startswith('detail-'+node.id+'-')])>=2:
+            if not detailed and len(output) - start >= 2:
                 break
+        if detailed:
+            eye = center + span*np.array([0., 1.5, .13])
+            if not _blocked(eye, center, others):
+                output.append(dict(name='detail-'+node.id+'-roof', position=eye.tolist(),
+                                   lookAt=center.tolist(), fov=50, far=max(200., span*10), region=node.region))
         if layers is not None and len(output) - start < 2:
             del output[start:]
         elif len(output) > start:
@@ -81,7 +87,7 @@ def inspect_assets(source, out, plan, world, cfg, skip=(), *, layers=None, surve
     check_bindings(world,plan,capture)
     attempted = []
     extra = next_views(world, capture, baseline, skip, cfg.get('active_assets', 3),
-                       layers=layers, attempted=attempted)
+                       layers=layers, attempted=attempted, components=bool(cfg.get('specialists')))
     before=inspect_scene(source,out/'before',plan,cfg,extra=extra)
     scores={}
     for n in world.nodes:
@@ -93,6 +99,11 @@ def inspect_assets(source, out, plan, world, cfg, skip=(), *, layers=None, surve
         scores[n.id]=dict(region=n.region,kind=n.kind,measurements=pixels,
             checks=n.checks,observed_views=views,outer_views=views,zone=n.id,
             visibility='observed' if len(views)>=2 else 'unverified')
+    if cfg.get('specialists'):
+        from .quality import component_views
+        for node in world.nodes:
+            if node.kind != 'group':
+                scores[node.id].update(parent=node.parent, components=component_views(node, before))
     index = dict(objects=scores, extra_views=extra, skipped=list(skip))
     if layers is not None:
         from .atlas import summarize

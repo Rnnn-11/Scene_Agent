@@ -132,6 +132,7 @@ def main():
     parser.add_argument("--native-python", type=Path, required=True, help="Its installed Python executable")
     parser.add_argument("--run", required=True, help="Name of a new run folder")
     versions = parser.add_mutually_exclusive_group()
+    parser.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
     versions.add_argument("--v4", action="store_true", help="Freeze layered search with independent canal-v2 evidence")
     parser.add_argument("--max-calls", type=int, help="V4 CoWorld total Codex cap including final judge")
     versions.add_argument("--v3", action="store_true", help="Freeze the hierarchical workflow with serial model transport")
@@ -147,6 +148,8 @@ def main():
     parser.add_argument("--image-weights", type=Path, help="Optional separate image model checkpoint directory")
     parser.add_argument("--wan-dependencies", type=Path, help="Optional extra Wan package directory")
     args = parser.parse_args()
+    if args.specialists and not args.v4:
+        parser.error("--specialists requires --v4")
     if args.max_calls is not None and not args.v4:
         parser.error("--max-calls requires --v4")
     if args.run in ("", ".", "..") or Path(args.run).name != args.run:
@@ -212,7 +215,7 @@ def main():
         cfg['world_repairs'] = args.world_repairs
     if args.v4:
         from coworld.world.pipeline import settings
-        cfg = settings(cfg, external=True, max_calls=args.max_calls)
+        cfg = settings(cfg, external=True, max_calls=args.max_calls, specialists=args.specialists)
         cfg['independent_judge']['timeout_s'] = 1200
     inputs = sorted(p for area in ("src/coworld", "runtime", "configs", "third_party/wan2.1")
                     for p in Path(area).rglob("*")

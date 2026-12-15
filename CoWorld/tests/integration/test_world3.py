@@ -8,7 +8,7 @@ from coworld.generation import generate_scene
 from coworld.workspace import read, write, verified
 
 
-@pytest.mark.parametrize("v4", [False, True])
+@pytest.mark.parametrize("v4", [False, True, "specialists"])
 def test_world3_garden(tmp_path, cfg, monkeypatch, v4):
     cfg=configure({**cfg,'max_repairs':0})
     calls=[]
@@ -31,10 +31,20 @@ def test_world3_garden(tmp_path, cfg, monkeypatch, v4):
             return dict(style='garden',nodes=[dict(**({'layer':'secondary'} if v4 else {}),id='pine',kind='tree',parent='garden',region='garden',
                base=[4.5,-.02,-3.],size=[.85,2.2,.85],yaw=0.,color='#456735',variant=2,
                accessible=True,brief='garden tree',checks=['visible crown'])])
+        elif stage == 'world_district' and v4 == 'specialists':
+            assert payload['assigned'][0]['id'] == 'pine'
+            second = dict(payload['assigned'][0], id='pine_b', base=[6.5,-.02,-3.], layer='secondary')
+            return dict(placements=[], additions=[second], rationale='Add a second pine.')
+        elif stage == 'world_environment' and v4 == 'specialists':
+            return dict(sky='#bfd9f1', ground='#90593a', key='#ffe1c0', key_strength=.4,
+                        fill_strength=.3, azimuth_deg=20., elevation_deg=38.,
+                        terrain_and_horizon='pond', checks=['sunlight on bridge'])
         elif stage=='scene_build':
+            if v4 == 'specialists':
+                assert payload['world_assembly']['environment']['key_strength'] == .4
             assert 'mountWorld' in payload['world_assembly']['contract']
             if v4:
-                assert payload['spatial_layers'] == {'pine': 'secondary'}
+                assert payload['spatial_layers']['pine'] == 'secondary'
             for src in [fixtures/'src',fixtures.parent/'common']:
                 shutil.copytree(src,root/'src',dirs_exist_ok=True)
             p=root/'src/scene.js'
@@ -42,13 +52,27 @@ def test_world3_garden(tmp_path, cfg, monkeypatch, v4):
                 'return {scene,cameras', 'mountWorld(THREE,scene);return {scene,cameras'))
         elif v4 and stage == 'coverage_review':
             assert payload['regions']['pine']['layer'] == 'secondary'
+            if v4 == 'specialists':
+                return dict(regions=[dict(region=k, partner=p, quality=55,
+                    views=payload['regions'][k]['outer_views'], defect='fixture color', action='tint both')
+                    for k,p in [('pine', 'pine_b'), ('pine_b', 'pine')]])
             return dict(regions=[dict(region='pine', quality=None, views=[], defect='', action='')])
+        elif v4 == 'specialists' and stage == 'scene_region':
+            paths = ['src/assets/cw3_pine.js', 'src/assets/cw3_pine_b.js']
+            assert payload['permissions'] == {'garden': paths}
+            for path in paths:
+                file = root / path
+                file.write_text(file.read_text().replace('#456735','#344a21'))
+            return dict(summary='tint both', scope_proposals=[])
+        elif v4 == 'specialists' and stage == 'coverage_compare':
+            assert len(kwargs['images']) == 8
+            return dict(winner='tie', regression=False, reason='fixture inconclusive')
         else:
             raise AssertionError(stage)
     monkeypatch.setattr('coworld.adapters.codex.CodexAgent.invoke',invoke)
     run=tmp_path/'garden'
     if v4:
-        return verify_lifecycle(run, cfg, monkeypatch, calls)
+        return verify_lifecycle(run, cfg, monkeypatch, calls, v4 == 'specialists')
     result=generate_scene(run,'Fixture garden',cfg,live=True)
     assert result['status']=='delivered'
     assert (verified(run,read(run/'head.json'))/'src/assets/cw3_pine.js').exists()
@@ -93,13 +117,13 @@ def verify_optimization(run,cfg,monkeypatch):
     assert complete_scene(run,cfg)==result
 
 
-def verify_lifecycle(run, cfg, monkeypatch, calls):
+def verify_lifecycle(run, cfg, monkeypatch, calls, specialists):
     from coworld.world import pipeline
     from coworld.scene_records import artifact
     from coworld.workspace import Failure
 
     backend = 'both' if shutil.which('blender') else 'threejs'
-    cfg = pipeline.settings(cfg, backend=backend)
+    cfg = pipeline.settings(cfg, backend=backend, specialists=specialists)
     attempts = []
 
     def score(root, source, revision, out, settings, case):
@@ -121,18 +145,26 @@ def verify_lifecycle(run, cfg, monkeypatch, calls):
     state = pipeline.status(run)
     assert state['pipeline']['stage'] == 'independent' and state['pipeline']['status'] == 'blocked'
     assert state['generation']['status'] == 'delivered'
-    assert calls == ['intent', 'scene_plan', 'world_director', 'scene_build', 'coverage_review']
+    roles = ['world_district', 'world_environment'] if specialists else []
+    repairs = ['scene_region', 'coverage_compare'] if specialists else []
+    assert calls == ['intent', 'scene_plan', 'world_director', *roles, 'scene_build', 'coverage_review', *repairs]
     result = pipeline.execute(run, None, cfg, resume=True, live=True)
     assert result['score'] == '0.75' and not result['passed'] and result['status'] == 'scored'
     summary = read(run / result['outputs']['coverage']['path'])
     assert summary['objects']['pine']['status'] == 'observed'
     assert 'detail-pine-rear' in summary['objects']['pine']['views']
     assert (run / 'inspection.html').is_file()
+    if specialists:
+        quality = read(run / summary['quality']['path'])
+        assert quality['regions']['garden'] == {'defect': 2}
+        assert len(quality['objects']['pine_b']['review']['evidence']) == 2
+        assert read(run / 'completion/active-00/decision.json')['status'] == 'retained_parent'
+        assert '#456735' in (run / 'delivery/workspace/src/assets/cw3_pine_b.js').read_text()
     assert len(attempts) == 3
     if backend == 'both':
         assert (run / 'blender' / result['revision'] / 'scene.blend').is_file()
     assert pipeline.execute(run, None, cfg, resume=True, live=True) == result
-    assert len(calls) == 5 and len(attempts) == 3
+    assert len(calls) == 5 + len(roles) + len(repairs) and len(attempts) == 3
     score_file = run / result['outputs']['independent']['path']
     score_file.write_text('{}')
     with pytest.raises(Failure, match='score.json'):
