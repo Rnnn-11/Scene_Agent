@@ -11,6 +11,8 @@ from pathlib import Path
 sys.path[:] = [p for p in sys.path if not p.startswith("/mnt/")] + [
     p for p in sys.path if p.startswith("/mnt/")
 ]
+# Pure bf16 inference does not use bitsandbytes; skip its import-time hardware probes (e.g. Gaudi check stalls).
+sys.modules.setdefault("bitsandbytes", None)
 
 import diffusers
 import torch
@@ -46,17 +48,28 @@ def main():
     print(f"[qwen-image-edit] device={device} free_mib={free_mib:.0f}", flush=True)
     with Image.open(args.image) as source:
         image = source.convert("RGB")
-    pipe = QwenImageEditPipeline.from_pretrained(
-        args.weights,
-        torch_dtype=torch.bfloat16,
-        local_files_only=True,
-    )
-    if free_mib >= 62000 or not hasattr(pipe, "enable_model_cpu_offload"):
-        pipe.to(device)
-        offload_mode = "gpu"
+    load_kwargs = {
+        "torch_dtype": torch.bfloat16,
+        "local_files_only": True,
+    }
+    if free_mib >= 65000 and device.index in (None, 0):
+        pipe = QwenImageEditPipeline.from_pretrained(
+            args.weights,
+            device_map="cuda",
+            **load_kwargs,
+        )
+        offload_mode = "gpu_direct"
     else:
-        pipe.enable_model_cpu_offload(gpu_id=device.index or 0)
-        offload_mode = "cpu_offload"
+        pipe = QwenImageEditPipeline.from_pretrained(
+            args.weights,
+            **load_kwargs,
+        )
+        if free_mib >= 62000 or not hasattr(pipe, "enable_model_cpu_offload"):
+            pipe.to(device)
+            offload_mode = "gpu"
+        else:
+            pipe.enable_model_cpu_offload(gpu_id=device.index or 0)
+            offload_mode = "cpu_offload"
     loaded = time.monotonic()
     print(
         f"[qwen-image-edit] loaded in {loaded - began:.1f}s ({offload_mode}), starting {args.steps} steps",

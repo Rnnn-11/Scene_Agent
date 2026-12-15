@@ -14,6 +14,8 @@ from unittest.mock import patch
 sys.path[:] = [p for p in sys.path if not p.startswith("/mnt/")] + [
     p for p in sys.path if p.startswith("/mnt/")
 ]
+# Pure bf16 inference does not use bitsandbytes; skip its import-time hardware probes (e.g. Gaudi check stalls).
+sys.modules.setdefault("bitsandbytes", None)
 
 import torch
 
