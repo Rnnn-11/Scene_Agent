@@ -6,10 +6,18 @@ import pytest
 
 from coworld.coverage_repair import JointDetail, paired_targets
 from coworld.scene_records import ScenePlan, verify_artifact
-from coworld.workspace import Failure, read
+from coworld.workspace import Failure, read, write
 from coworld.world.atlas import LayerWorld, within_parts
-from coworld.world.graph import World
-from coworld.world.massing import conflicts, intersects
+from coworld.world.graph import Part, World
+from coworld.world.massing import (
+    clearance_advisories,
+    conflicts,
+    intersects,
+    planned_cameras,
+    point_in_volume,
+    save_whitebox,
+    segment_hits_volume,
+)
 from coworld.world.pipeline import settings
 from coworld.world.quality import FACES, register_quality
 from coworld.world.scheduler import mount, schedule
@@ -42,8 +50,13 @@ def test_rotated_volumes_and_scope():
     assert intersects(a, b)
     b.base[1] = 9.
     assert not intersects(a, b)
-    b.base = [10., 0., 0.]
+    b.base = [0., 0., 9.]
     assert conflicts(world, plan, {'street'}) == [dict(kind='outside_region', ids=['b'])]
+    b.base = [10., 0., 0.]
+    assert conflicts(world, plan, {'street'}) == [
+        dict(kind='outside_region', ids=['b']),
+        dict(kind='motion_blocked', ids=['b', 'boat']),
+    ]
     for key in ['row', 'unknown']:
         with pytest.raises(Failure, match='foreign placement'):
             apply_district(world, plan, 'street', District(placements=[dict(id=key, x=0., z=0., yaw=0.)],
@@ -150,3 +163,71 @@ assert.equal(zone.getObjectByName('boat').children[0].position.z, 1.5);
     (tmp_path/'world/tasks/environment/result.json').write_text('{}')
     with pytest.raises(Failure, match='environment/result.json'):
         schedule(*args)
+
+
+def test_whitebox_route_motion_and_camera_clearance(tmp_path):
+    plan, graph = scene()
+    world, _ = graph.split()
+    lane = Part(
+        id='lane', parent='row', region='street', kind='path',
+        base=[0., 0., 5.], size=[12., 0.1, 3.], yaw=0., variant=0,
+        color='#888888', accessible=True, brief='quay walkway', checks=['clear width'],
+    )
+    bridge = Part(
+        id='bridge', parent='row', region='street', kind='custom',
+        base=[9., 0., 0.], size=[6., 5., 4.], yaw=0., variant=0,
+        color='#aa9988', accessible=True, brief='arched bridge', checks=['arch vault'],
+    )
+    world.nodes.extend([lane, bridge])
+
+    # Clear layout: buildings at z=0 (depth 4 -> z in [-2, 2]) do not block lane (z in [3.5, 6.5])
+    # and custom bridge overlapping motion boat is an advisory, not a false error.
+    cams = [
+        dict(name='QuayView', points=[[0., 2., 5.]]),
+        dict(name='Crane', points=[[0., 2., 8.], [0., 4., 5.]]),
+    ]
+    assert conflicts(world, plan, {'street'}, cameras=cams) == []
+    advisories = clearance_advisories(world)
+    assert len(advisories) == 1 and advisories[0]['kind'] == 'custom_motion_overlap'
+    assert advisories[0]['ids'] == ['bridge', 'boat']
+
+    # Building encroaching onto thin path slab triggers path_blocked (2.5m headroom).
+    world.nodes[1].base = [0., 0., 4.]  # building a at z=4 (z in [2, 6]) overlaps lane (z in [3.5, 6.5])
+    errs = conflicts(world, plan, {'street'}, cameras=cams)
+    assert dict(kind='path_blocked', ids=['a', 'lane']) in errs
+    assert dict(kind='camera_collision', ids=['a'], camera='QuayView') in errs
+    assert dict(kind='camera_collision', ids=['a'], camera='Crane') in errs
+
+    # Overhead span above 2.5m headroom does not block the walkway.
+    world.nodes[1].base = [0., 2.6, 4.]
+    assert not any(e['kind'] == 'path_blocked' for e in conflicts(world, plan, {'street'}))
+
+    # Rotated building camera trajectory clip check.
+    world.nodes[1].base = [-3., 0., 0.]
+    world.nodes[1].yaw = 45.
+    assert point_in_volume([-3., 2., 0.], world.nodes[1], margin=0.35)
+    assert segment_hits_volume([-8., 2., 0.], [2., 2., 0.], world.nodes[1], margin=0.35)
+    assert not segment_hits_volume([-8., 2., 6.], [2., 2., 6.], world.nodes[1], margin=0.35)
+
+    # plan.json camera extraction + whitebox review.json honest verified/unverified reporting.
+    write(tmp_path / 'planning/workspace/plan.json', {
+        'cameras': [
+            {'name': 'Arrival', 'position': [0., 2.5, 6.]},
+            {'name': 'Crane', 'position': [0., 2., 8.], 'keyframes': [{'position': [0., 4., 5.]}]},
+        ]
+    })
+    extracted = planned_cameras(tmp_path)
+    assert [c['name'] for c in extracted] == ['Arrival', 'Crane']
+    assert len(extracted[1]['points']) == 2
+
+    world.nodes[1].yaw = 0.
+    save_whitebox(tmp_path, world, plan)
+    review = read(tmp_path / 'world/whitebox/review.json')
+    assert review['checked_cameras'] == 2
+    assert 'route_clearance' in review['verified']
+    assert 'motion_volume_clearance' in review['verified']
+    assert 'camera_clearance' in review['verified']
+    assert 'animation' in review['unverified']
+    assert len(review['advisories']) == 1
+    assert review['advisories'][0]['kind'] == 'custom_motion_overlap'
+

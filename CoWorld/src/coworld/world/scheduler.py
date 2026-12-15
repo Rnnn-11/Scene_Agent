@@ -193,6 +193,11 @@ def mount(run, ws, payload, install_modules, *, specialists=False):
             lighting_contract='mountWorld installs the directional key and hemisphere fill. '
             'Do not duplicate them. Use tickWorld.lighting.sun for shadows. Implement terrain, '
             'sky, fog and reflection maps according to the environment design. Preserve component IDs.')
+        wb = run / 'world/whitebox/review.json'
+        if wb.is_file():
+            advisories = read(wb).get('advisories') or []
+            if advisories:
+                payload['world_assembly']['whitebox_advisories'] = advisories
     return {rel:digest(source.encode()) for rel,source in modules.items()}
 
 
