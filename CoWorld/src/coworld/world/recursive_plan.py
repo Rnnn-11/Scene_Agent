@@ -103,14 +103,15 @@ def plan_recursively(
     call,
     *,
     max_depth: int = MAX_DEPTH,
-    max_heroes: int = 6,
+    max_heroes: int | None = None,
     max_subdivisions: int = 12,
     remaining_calls=None,
     min_reserve: int = 12,
+    track_only: bool = True,
     cameras=None,
     support_tol: float = 0.15,
 ) -> tuple[WorldIR, dict, list[Path]]:
-    """Top-down adaptive recursive expansion with per-branch whitebox verification and budget guards."""
+    """Top-down adaptive recursive expansion with per-branch Solid/Void whitebox verification."""
     if not 1 <= max_depth <= MAX_DEPTH:
         raise Failure('invalid_config', f'max_depth must be between 1 and {MAX_DEPTH}')
     if cameras is None:
@@ -143,7 +144,7 @@ def plan_recursively(
             stop_reason = f'max_depth({max_depth})'
         elif len(expanded) >= max_subdivisions:
             stop_reason = f'max_subdivisions({max_subdivisions})'
-        elif remaining_calls is not None and remaining_calls() <= min_reserve:
+        elif not track_only and remaining_calls is not None and remaining_calls() <= min_reserve:
             stop_reason = f'budget_reserve({min_reserve})'
 
         if stop_reason is not None:
@@ -178,7 +179,7 @@ def plan_recursively(
             region_neighbors=siblings,
             planned_cameras=cameras,
             max_depth=max_depth,
-            max_hero_prototypes=max_heroes,
+            max_hero_prototypes=None if track_only else max_heroes,
         )
         task_name = f'subdivide-d{node.depth}-{node.id}'
         draft, ir = call(
@@ -202,7 +203,9 @@ def plan_recursively(
             if child.authoring_mode == 'group' and child.needs_subdivision:
                 queue.append(child.id)
 
-    ir, demoted = ir.enforce_hero_quota(max_heroes)
+    demoted = []
+    if not track_only and max_heroes is not None:
+        ir, demoted = ir.enforce_hero_quota(max_heroes)
     ir.validate_tree(plan, allow_pending_groups=False)
     final_errors = ir_conflicts(ir, plan, cameras=cameras, support_tol=support_tol)
     if final_errors:
@@ -212,8 +215,9 @@ def plan_recursively(
     ir_path = run / 'world/ir.json'
     audit_path = run / 'world/recursion-audit.json'
     audit = dict(
+        track_only=track_only,
         max_depth=max_depth,
-        max_heroes=max_heroes,
+        max_heroes=None if track_only else max_heroes,
         expanded=expanded,
         stopped=stopped,
         demoted_heroes=demoted,

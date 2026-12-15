@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .case_import import load_case
 from .generation import generate_scene
+from .ledger import Ledger, extract_codex_usage, is_track_only
 from .prompt_comparison import comparison_report
 from .scene_adapter import ThreeSceneAdapter
 from .scene_completion import complete_scene, score_revision
@@ -115,11 +116,46 @@ def _model_log(run, cell):
     files = sorted(p for p in cell.rglob("*") if p.is_file() and not p.is_symlink()
                    and (p.name in names or ("trajectories" in p.parts and p.suffix == ".jsonl")))
     path = cell / "model-log.json"
-    invocations = [p for p in files if p.name == "invocation.json"]
-    native = list(cell.glob("benchmark/runs/*/trajectories/**/invocation.json"))
-    model_calls = len(set(invocations + native))
+    invocations = sorted(set([p for p in files if p.name == "invocation.json"]
+                             + list(cell.glob("benchmark/runs/*/trajectories/**/invocation.json"))))
+    model_calls = len(invocations)
+    ledger = Ledger(cell / "ledger.sqlite")
+    for inv_path in invocations:
+        try:
+            inv = read(inv_path)
+        except Exception:
+            inv = {}
+        rel = str(inv_path.relative_to(cell))
+        role = (
+            "independent_judge"
+            if "independent" in inv_path.relative_to(cell).parts
+            else ("native" if cell.name == "native" else "coworld")
+        )
+        events_file = inv_path.with_name("events.jsonl")
+        if not events_file.is_file():
+            events_file = inv_path.with_name("events.raw.jsonl")
+        usage = extract_codex_usage(events_file.read_text().splitlines()) if events_file.is_file() else None
+        rec_path = inv_path.with_name("receipt.json")
+        key = read(rec_path).get("key") if rec_path.is_file() else None
+        key = key or digest(canonical([rel, inv.get("prompt_sha256"), inv.get("started_at")]))
+        status = "succeeded" if inv.get("exit") == 0 else ("uncertain" if inv.get("status") == "uncertain" else "failed")
+        ledger.record_usage(
+            key,
+            role=role,
+            stage=str(inv.get("stage") or "native"),
+            target_id=inv_path.parent.name,
+            model=inv.get("model"),
+            effort=inv.get("effort"),
+            usage=usage,
+            status=status,
+            elapsed_s=inv.get("elapsed_s"),
+            export=False,
+        )
+    jsonl_path, summary_path = ledger.export_usage(cell)
     write(path, {"invocations": [artifact(run, f).model_dump() for f in files],
-                 "logged_model_calls": model_calls, "billing_status": "not_obtained"})
+                 "logged_model_calls": model_calls, "billing_status": "not_obtained",
+                 "usage_ledger": artifact(run, jsonl_path).model_dump(),
+                 "usage_summary": artifact(run, summary_path).model_dump()})
     return path, model_calls
 
 
@@ -188,9 +224,12 @@ def run_comparison_side(run, protocol, group, side):
                 write(manifest, {**final, "reopen": artifact(run, reopen_path).model_dump(),
                                  "source_report": artifact(run, source_report).model_dump()})
                 scene = artifact(run, manifest).model_dump()
-                # Always budget one blind final assessment independently of search and internal reviews.
+                # Always run one blind final assessment independently of search and internal reviews.
                 (proof / ".shared-model-budget").touch()
-                scoring_cfg = {**cfg, "budgets": {**cfg["budgets"], "model_calls": 1}}
+                if is_track_only(cfg.get("budgets", {})):
+                    scoring_cfg = {**cfg, "budgets": {**cfg["budgets"], "mode": "track_only", "track_only": True}}
+                else:
+                    scoring_cfg = {**cfg, "budgets": {**cfg["budgets"], "model_calls": 1}}
                 score_revision(proof, source, final, proof, scoring_cfg, case)
                 judgment = artifact(run, proof / "workspace/judge/r00/score.json").model_dump()
                 gate_path = proof / "workspace/artifacts/gates.json"

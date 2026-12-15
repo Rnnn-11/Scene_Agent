@@ -7,6 +7,9 @@ from pydantic import Field, model_validator
 
 from ..contracts import Strict
 from ..workspace import Failure, canonical, digest
+from .prototype import InstanceVariation, PrototypeFamily, diagnose_repetition
+from .spatial import MEDIA_TARGETS, SpatialRelation, boundary_region_pairs
+from .style import StyleBible
 
 MAX_DEPTH = 3
 HexColor = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
@@ -84,8 +87,13 @@ class ParametricStyle(Strict):
 
 
 class Prototype(Strict):
-    """Reusable asset archetype shared by one or more spatial instances."""
+    """Reusable asset archetype shared by one or more spatial instances.
+
+    Native Three.js JS or Blender Python source files live in the backend workspace;
+    the IR tracks semantics, constraints, interface contract, source reference and sha256.
+    """
     id: str = Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')
+    family_id: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_]{0,47}$')
     authoring_mode: Literal['parametric', 'hero_code', 'motion_code']
     category: str = Field(min_length=1)
     brief: str = Field(min_length=1)
@@ -93,6 +101,9 @@ class Prototype(Strict):
     parametric: ParametricStyle | None = None
     priority: int = Field(default=50, ge=0, le=100)
     needs_visual_guide: bool = False
+    interface_spec: dict = Field(default_factory=dict)
+    source_ref: str | None = None
+    source_sha256: str | None = None
 
     @model_validator(mode='after')
     def check_contract(self):
@@ -121,7 +132,11 @@ class RecursiveNode(Strict):
     yaw: float = Field(default=0.0, ge=-360, le=360)
     scale: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0], min_length=3, max_length=3)
     support_y: float | None = None
+    support: str | None = None
     grounded: bool = True
+    material_variant: str | None = None
+    editable: bool = True
+    variation: InstanceVariation | None = None
     volumes: list[Volume] = Field(default_factory=list)
     needs_subdivision: bool = False
     brief: str = Field(min_length=1)
@@ -169,9 +184,21 @@ class WorldIR(Strict):
     """Complete engine-agnostic scene IR shared by Three.js and native Blender backends."""
     style: str = Field(min_length=1)
     interior: bool = False
+    coordinate_system: dict = Field(
+        default_factory=lambda: {'up': '+Y', 'units': 'meters', 'handedness': 'right'}
+    )
     terrain: TerrainProfile = Field(default_factory=TerrainProfile)
+    environment: dict = Field(default_factory=dict)
+    style_bible: StyleBible | None = None
+    prototype_families: list[PrototypeFamily] = Field(default_factory=list)
     prototypes: list[Prototype] = Field(default_factory=list)
     nodes: list[RecursiveNode] = Field(min_length=1, max_length=512)
+    materials: dict[str, dict] = Field(default_factory=dict)
+    spatial_relations: list[SpatialRelation] = Field(default_factory=list)
+    motion_graph: list[dict] = Field(default_factory=list)
+    camera_graph: list[dict] = Field(default_factory=list)
+    acceptance_criteria: list[dict] = Field(default_factory=list)
+    provenance: dict = Field(default_factory=dict)
 
     def prototype_map(self) -> dict[str, Prototype]:
         by_id = {}
@@ -214,6 +241,22 @@ class WorldIR(Strict):
             if node.authoring_mode == 'group' and not children[node.id]:
                 if not (allow_pending_groups and node.needs_subdivision):
                     raise Failure('invalid_ir', f'empty group node: {node.id}')
+        family_ids = set()
+        for fam in self.prototype_families:
+            if fam.id in family_ids:
+                raise Failure('invalid_ir', f'duplicate prototype family id: {fam.id}')
+            family_ids.add(fam.id)
+            for pid in fam.prototype_ids:
+                if pid not in protos:
+                    raise Failure('invalid_ir', f'family {fam.id} references unknown prototype {pid}')
+        for rel in self.spatial_relations:
+            if rel.subject not in by_id:
+                raise Failure('invalid_ir', f'spatial relation {rel.id} references unknown subject {rel.subject}')
+            if rel.target not in by_id and rel.target not in regions and rel.target not in MEDIA_TARGETS:
+                raise Failure('invalid_ir', f'spatial relation {rel.id} references unknown target {rel.target}')
+            for reg in rel.allowed_regions:
+                if reg not in regions:
+                    raise Failure('invalid_ir', f'spatial relation {rel.id} references unknown region {reg}')
         pending = dict(by_id)
         ordered = []
         while pending:
@@ -223,20 +266,21 @@ class WorldIR(Strict):
             ordered.extend(pending.pop(k) for k in ready)
         return ordered
 
-    def enforce_hero_quota(self, max_heroes: int) -> tuple['WorldIR', list[str]]:
-        """Keep hero/motion prototypes within budget by demoting lowest-priority hero_code prototypes."""
+    def enforce_hero_quota(self, max_heroes: int | None) -> tuple['WorldIR', list[str]]:
+        """Optional hero_code cap; None disables capping and motion_code prototypes are never demoted."""
+        if max_heroes is None:
+            return self, []
         if max_heroes < 0:
             raise Failure('invalid_budget', 'max_heroes must be non-negative')
-        custom = [p for p in self.prototypes if p.authoring_mode in ('hero_code', 'motion_code')]
-        if len(custom) <= max_heroes:
+        motion = [p for p in self.prototypes if p.authoring_mode == 'motion_code']
+        heroes = [p for p in self.prototypes if p.authoring_mode == 'hero_code']
+        allowed_heroes = max(0, max_heroes - len(motion))
+        if len(heroes) <= allowed_heroes:
             return self, []
-        # Motion prototypes are kept first; remaining slots go to highest-priority hero_code prototypes.
-        ranked = sorted(
-            custom,
-            key=lambda p: (0 if p.authoring_mode == 'motion_code' else 1, -p.priority, p.id),
-        )
-        keep_ids = {p.id for p in ranked[:max_heroes]}
-        demoted = sorted(p.id for p in custom if p.id not in keep_ids)
+        # Motion prototypes are strictly protected; only lowest-priority hero_code prototypes may be demoted.
+        ranked = sorted(heroes, key=lambda p: (-p.priority, p.id))
+        keep_ids = {p.id for p in motion} | {p.id for p in ranked[:allowed_heroes]}
+        demoted = sorted(p.id for p in heroes if p.id not in keep_ids)
         new_protos = []
         for proto in self.prototypes:
             if proto.id in demoted:

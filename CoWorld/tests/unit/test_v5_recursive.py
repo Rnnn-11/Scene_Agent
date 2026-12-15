@@ -227,7 +227,8 @@ def test_recursive_plan_retry_budget_stop_and_hero_quota(tmp_path):
 
     ir, audit, files = plan_recursively(
         tmp_path, plan, dict(prompt='A courtyard market', must_have=[]), initial, fake_call,
-        max_depth=3, max_heroes=2, remaining_calls=lambda: budget_left[0], min_reserve=12, cameras=[],
+        max_depth=3, max_heroes=2, remaining_calls=lambda: budget_left[0], min_reserve=12,
+        track_only=False, cameras=[],
     )
     assert calls == ['subdivide-d1-plaza_grp']
     assert len(audit['expanded']) == 1

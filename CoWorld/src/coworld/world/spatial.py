@@ -1,0 +1,77 @@
+"""Typed spatial relations that govern legal geometric contact, immersion, crossing and clearance."""
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from ..contracts import Strict
+
+RelationKind = Literal[
+    'supported_by',
+    'attached_to',
+    'embedded_in',
+    'contained_in',
+    'crosses',
+    'floats_on',
+    'adjacent_to',
+    'passes_through',
+    'clearance_from',
+]
+
+CROSS_REGION_RELATIONS = frozenset({'crosses', 'adjacent_to', 'attached_to', 'floats_on', 'passes_through'})
+MEDIA_TARGETS = frozenset({'terrain', 'ground', 'water'})
+
+
+class SpatialRelation(Strict):
+    """Explicit topological and physical relationship between two scene elements or a medium."""
+    id: str = Field(default='', max_length=64)
+    subject: str = Field(min_length=1, max_length=64)
+    relation: RelationKind
+    target: str = Field(min_length=1, max_length=64)
+    allowed_immersion_m: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    min_clearance_m: float | None = Field(default=None, ge=0.0)
+    allowed_regions: list[str] = Field(default_factory=list)
+    tolerance_m: float = Field(default=0.1, ge=0.0)
+    boundary_contract: bool = False
+    note: str = ''
+
+    @model_validator(mode='after')
+    def check_relation_params(self):
+        if self.subject == self.target:
+            raise ValueError('spatial relation subject and target must differ')
+        if self.allowed_immersion_m is not None:
+            lo, hi = self.allowed_immersion_m
+            if lo < 0 or hi < lo:
+                raise ValueError('allowed_immersion_m must satisfy 0 <= min <= max')
+        if self.relation == 'clearance_from' and self.min_clearance_m is None:
+            self.min_clearance_m = 0.25
+        if self.relation == 'floats_on' and self.allowed_immersion_m is None:
+            self.allowed_immersion_m = [0.05, 0.5]
+        if self.relation == 'embedded_in' and self.allowed_immersion_m is None:
+            self.allowed_immersion_m = [0.0, 1.5]
+        if not self.id:
+            self.id = f'{self.subject}__{self.relation}__{self.target}'[:64]
+        return self
+
+
+def boundary_region_pairs(ir) -> list[dict]:
+    """Return explicitly declared cross-region pairs eligible for Stage 5.5 joint boundary coordination."""
+    by_id = {n.id: n for n in ir.nodes}
+    pairs: dict[tuple[str, str], list[str]] = {}
+    for rel in ir.spatial_relations:
+        if not (rel.boundary_contract or rel.relation in CROSS_REGION_RELATIONS):
+            continue
+        regions: set[str] = set()
+        if rel.subject in by_id:
+            regions.add(by_id[rel.subject].region)
+        if rel.target in by_id:
+            regions.add(by_id[rel.target].region)
+        regions.update(rel.allowed_regions)
+        ordered = sorted(regions)
+        for i in range(len(ordered)):
+            for j in range(i + 1, len(ordered)):
+                pair = (ordered[i], ordered[j])
+                pairs.setdefault(pair, []).append(rel.id)
+    return [
+        {'regions': [a, b], 'relation_ids': sorted(set(rel_ids))}
+        for (a, b), rel_ids in sorted(pairs.items())
+    ]
