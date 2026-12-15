@@ -8,7 +8,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from .adapters.codex import CodexAgent
+from .adapters.codex import CodexAgent, invoke_with_transient_retry
 from .adapters.flux import LocalFlux
 from .adapters.image_api import ImageAPI
 from .adapters.wan import WanVace
@@ -102,7 +102,8 @@ def score_workspace(cfg, ws, out, round, snap, live, repeat=0, *, temporal=None)
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
             shutil.copytree(packet, folder, dirs_exist_ok=True)
-            answer = CodexAgent(cfg, True).invoke(
+            answer = invoke_with_transient_retry(
+                CodexAgent(cfg, True),
                 "judge",
                 folder,
                 out / "call",

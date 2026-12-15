@@ -1,11 +1,12 @@
 """One bounded peripheral repair of an already reopened, graded whole scene."""
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 
-from .adapters.codex import CodexAgent
+from .adapters.codex import CodexAgent, invoke_with_transient_retry
 from .contracts import Strict
 from .region_generation import edit_region, visual_inputs
 from .regions import check_region_scope
@@ -35,7 +36,8 @@ class Comparison(Strict):
 def review(cfg, log, stage, payload, images, schema):
     model = {**cfg.get('independent_judge', cfg['codex']), 'shell_tool': False}
     with tempfile.TemporaryDirectory() as tmp:
-        result = CodexAgent({**cfg, 'codex': model}, True).invoke(
+        result = invoke_with_transient_retry(
+            CodexAgent({**cfg, 'codex': model}, True),
             stage, Path(tmp), log, payload, images=images, schema=schema.model_json_schema())
     return schema.model_validate(result)
 
@@ -153,6 +155,12 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
         raise Failure('stale_revision', 'inspection repair inputs changed')
     write(request_path, request)
     work = out / 'workspace'
+
+    def reset_edit_workspace():
+        if work.exists():
+            shutil.rmtree(work)
+        copy_source(source, work)
+
     if not work.exists():
         copy_source(source, work)
     elif not (out / 'edit/pending.json').exists() and not (out / 'edit/receipt.json').exists():
@@ -160,6 +168,7 @@ def propose(run, parent, plan, cfg, adapter, *, out=None, skip=()):
             raise Failure('reconcile_required', 'unrecorded workspace changes')
     registry = read(verify_artifact(out / 'before', before['capture']))
     edit = edit_region(run, work, out / 'edit', cfg, plan, task, registry, inputs,
+                       reset_workspace=reset_edit_workspace,
                        defect=issue.model_dump(), permitted_files=allowed)
     write(out / 'edit-summary.json', edit.model_dump())
     pre = check_region_scope(plan, task, revision, source, work, registry, registry)

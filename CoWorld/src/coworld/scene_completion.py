@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic import Field
 
-from .adapters.codex import CodexAgent
+from .adapters.codex import CodexAgent, invoke_with_transient_retry
 from .blockout_review import review_blockout
 from .contracts import Strict
 from .evaluate import native_unrounded_score, score_workspace
@@ -222,14 +222,28 @@ def _complete(run, cfg, candidates, seen, *, blockout_cfg=None):
         dest = base / f"whole-repair-{step}"
         work = dest / "workspace"
         source = verified(run, parent["snapshot"])
-        if not work.exists():
+        def reset_repair_workspace():
+            if work.exists():
+                shutil.rmtree(work)
             copy_source(source, work)
             shutil.copyfile(run / "scene-plan.json", work / "scene-plan.json")
+
+        if not work.exists():
+            reset_repair_workspace()
         before = describe(source)
-        CodexAgent(cfg, True).invoke("scene_repair", work, dest / "call", {
-            "findings": score["improvement_plan"], "must_have": case["must_have"],
-            "acceptance": score["acceptance_results"], "previous_revision": parent["snapshot"]["revision"],
-        }, images=sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png")), edit=True)
+        invoke_with_transient_retry(
+            CodexAgent(cfg, True),
+            "scene_repair",
+            work,
+            dest / "call",
+            {
+                "findings": score["improvement_plan"], "must_have": case["must_have"],
+                "acceptance": score["acceptance_results"], "previous_revision": parent["snapshot"]["revision"],
+            },
+            images=sorted(verify_artifact(run, parent["score_ref"]).parent.glob("img_*.png")),
+            reset_workspace=reset_repair_workspace,
+            edit=True,
+        )
         materialize_internal_symlinks(work)
         after = describe(work)
         if (any(before[k] != after[k] for k in ("spec_sha256", "plan_sha256"))

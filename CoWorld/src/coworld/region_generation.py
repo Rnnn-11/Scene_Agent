@@ -1,6 +1,6 @@
 """Stage a region edit against a verified and accepted native blockout."""
 
-from .adapters.codex import CodexAgent
+from .adapters.codex import CodexAgent, invoke_with_transient_retry
 from .contracts import Strict
 from .regions import check_region_scope, issue_task
 from .scene_adapter import ThreeSceneAdapter
@@ -70,7 +70,7 @@ def visual_inputs(parent, revision, review=None, *, region=None):
     return inputs
 
 
-def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **context):
+def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, reset_workspace=None, **context):
     protected = {p for r in plan.regions for p in r.shared_resources}
     protected.update(p for r in plan.regions if r.id not in task.target_regions for p in r.editable_paths)
     permissions = {r.id: [p for p in r.editable_paths if p not in protected]
@@ -98,8 +98,10 @@ def edit_region(parent, workspace, log, cfg, plan, task, registry, inputs, **con
             "Images are in the listed order. Use current evidence for location and scale. "
             "Use admitted concepts for visual cues only. Never infer movement from a single frame."
         )
-    answer = CodexAgent(cfg, True).invoke(
+    answer = invoke_with_transient_retry(
+        CodexAgent(cfg, True),
         "scene_region", workspace, log, payload, images=images,
+        reset_workspace=reset_workspace,
         schema=RegionalEdit.model_json_schema(), edit=True)
     materialize_internal_symlinks(workspace)
     return RegionalEdit.model_validate(answer)

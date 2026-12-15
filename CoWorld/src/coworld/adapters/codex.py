@@ -230,3 +230,90 @@ class CodexAgent:
                 ledger.settle_agent(key, tokens, "succeeded")
             pending.unlink(missing_ok=True)
             return result
+
+
+TRANSIENT_FAILURE_TOKENS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "overloaded",
+)
+
+
+def is_transient_codex_failure(log: Path) -> bool:
+    """Return True only for a settled failed Codex call caused by transient rate-limit/gateway errors."""
+    if (log / "receipt.json").exists():
+        return False
+    inv_path = log / "invocation.json"
+    if not inv_path.is_file():
+        return False
+    try:
+        inv = read(inv_path)
+    except Exception:
+        return False
+    if inv.get("status") != "returned" or not inv.get("exit"):
+        return False
+    reasons = []
+    ev_path = log / "events.jsonl"
+    if ev_path.is_file():
+        for line in ev_path.read_text(errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("type") in ("error", "turn.failed") and rec.get("reason"):
+                reasons.append(str(rec["reason"]).lower())
+    err_path = log / "stderr.txt"
+    if err_path.is_file():
+        reasons.append(err_path.read_text(errors="replace").lower())
+    combined = "\n".join(reasons)
+    return any(tok in combined for tok in TRANSIENT_FAILURE_TOKENS)
+
+
+def invoke_with_transient_retry(
+    agent: CodexAgent,
+    stage: str,
+    root: Path,
+    log: Path,
+    payload,
+    *,
+    images=(),
+    reset_workspace=None,
+    max_retries: int = 3,
+    backoff_s: float | None = None,
+    **invoke_kwargs,
+):
+    """Retry Codex calls in fresh log slots on confirmed 429/5xx failures without altering prior ledger rows."""
+    if invoke_kwargs.get("edit") and reset_workspace is None:
+        max_retries = 0
+    if backoff_s is None:
+        backoff_s = float(agent.cfg.get("retry_backoff_s", 15.0))
+    for attempt in range(max_retries + 1):
+        slot = log if attempt == 0 else log.with_name(f"{log.name}-retry-{attempt}")
+        if attempt < max_retries and is_transient_codex_failure(slot):
+            continue
+        if (
+            attempt > 0
+            and reset_workspace is not None
+            and not (slot / "receipt.json").exists()
+            and not (slot / "pending.json").exists()
+        ):
+            reset_workspace()
+        try:
+            return agent.invoke(stage, root, slot, payload, images=images, **invoke_kwargs)
+        except Failure as exc:
+            if exc.code == "blocked_live" and attempt < max_retries and is_transient_codex_failure(slot):
+                delay = backoff_s * (attempt + 1)
+                print(
+                    f"Transient Codex failure in {slot.name} ({stage}); retrying in {delay:.0f}s "
+                    f"(attempt {attempt + 1}/{max_retries})",
+                    flush=True,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+
