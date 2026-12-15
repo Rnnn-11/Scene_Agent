@@ -167,7 +167,7 @@ V5 默认启用 `budgets.mode = "track_only"`：
 |---|---|---|
 | **M1** | ✅ 已完成 (`726db4e`) | `WorldIR` 基础 + 递归规划 + Solid/Void 白模 + 清理 6 处单题特化 |
 | **M1.5** | ✅ 已完成 (`c09b1d6`) | 彻底解除隐含次数预算 & Token-Only 全明细记账 + `SpatialRelation` + `PrototypeFamily` 与重复度诊断 + `StyleBible V0/V1` + `QualityMap` 与两阶段 `Priority` |
-| **M2** | ✅ 已完成 | `Qwen-Image-Edit` 常驻服务 + 诚实 `ReferenceValidator` + 多模态参考归档 + `WorldModelGuide` 扩展接口 |
-| **M3** | 🔄 下一步 | Three.js / 原生 Blender Python 对称 6 接口后端 + 实例掩码与多视角巡检 + Hero / Region / Boundary 精修 |
-| **M4** | ⏳ 待开始 | 完整 V5 流水线与断点自动恢复 + 双后端跨场景端到端离线回归 |
+| **M2** | ✅ 已完成 (`c271033`) | `Qwen-Image-Edit` 常驻服务 + 诚实 `ReferenceValidator` + 多模态参考归档 + `WorldModelGuide` 扩展接口 |
+| **M3** | ✅ 已完成 | Three.js / 原生 Blender Python 对称 6 接口后端 + 实例掩码与多视角巡检 + Hero / Region / Boundary 精修 |
+| **M4** | 🔄 下一步 | 完整流水线与自动恢复 + 双后端跨场景端到端离线回归 |
 | **M5** | ⏳ 待开始 | 小米服务器实测与 A / C / E / G 客观消融实验 |
