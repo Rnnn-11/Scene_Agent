@@ -5,7 +5,7 @@ umask 077
 unset TMPDIR
 
 tools_dir="$(cd "$(dirname "$0")" && pwd)"
-if [[ ${1:-} == --continue-v3 ]]; then
+if [[ ${1:-} == --continue-v3 || ${1:-} == --v4-freeze || ${1:-} == --v4-pair ]]; then
   # Do not execute cached tools from another user's /tmp directory.
   for folder in /tmp/coworld-smoke.8oVN2H /tmp/coworld-render.RK9u3Q /tmp/coworld-judge.LFfvJB6K; do
     if [[ -L "$folder" || ( -e "$folder" && ! -O "$folder" ) ]]; then
@@ -65,6 +65,15 @@ prepare_browser() {
   node "$tools_dir/check_browser.mjs"
 }
 
+if [[ ${1:-} == --v4-freeze ]]; then
+  shift
+  legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
+  export MIFY_CODEX_BIN="${MIFY_CODEX_BIN:-$legacy/Xiaomi-World/.bin/node/bin/codex}"
+  export PATH="$tools_dir/serial:$(dirname "$MIFY_CODEX_BIN"):$PATH"
+  "$C3D_PYTHON" -u "$tools_dir/prepare.py" --v4 "$@"
+  exit 0
+fi
+
 if [[ "${1:-}" == --inspect-coverage ]]; then
   shift
   legacy="${XIAOMI_RUNTIME_ROOT:-$PWD/../../Agent_tryout}"
@@ -96,6 +105,14 @@ for arg in "$@"; do
     break
   fi
 done
+
+if [[ ${1:-} == --v4-pair ]]; then
+  shift
+  export PATH="$tools_dir/serial:$PATH"
+  export COWORLD_NATIVE_SERIAL=1
+  "$C3D_PYTHON" -u -m coworld.cli run-pairs "$@"
+  exit 0
+fi
 
 if [[ ${1:-} == --continue-v3 ]]; then
   shift
