@@ -42,7 +42,7 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
-    gen.add_argument("--backend", choices=("auto","threejs","blender","both"), default="threejs")
+    gen.add_argument("--backend", choices=("auto", "blender"), default=None)
     export = sub.add_parser("export-blender", help="Export a complete native scene without API calls.")
     source3 = export.add_mutually_exclusive_group(required=True)
     source3.add_argument("--workspace", type=Path)
@@ -54,9 +54,9 @@ def parser():
     learn.add_argument("--run", required=True)
     versions = gen.add_mutually_exclusive_group()
     gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
-    versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 hierarchical adaptive dual-engine workflow (token-only accounting).")
+    versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 native Blender workflow (token-only accounting).")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
-    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G"), default="G", help="V5 ablation arm (default G: Full V5).")
+    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G"), default=None, help="V5 ablation arm (default G: Full V5).")
     gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
     gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
     gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
@@ -204,28 +204,29 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
-        if a.v5:
-            from .v5 import V5Config, V5Drivers, run_v5
+        if not (a.v3 or a.v4):
+            from .v5 import V5Config, run_v5
             if a.max_calls is not None:
                 raise Failure("invalid_config", "V5 uses token-only accounting (track_only); --max-calls is not used")
-            if a.backend == "both":
-                raise Failure("invalid_config", "V5 selects a single primary backend (auto, threejs, or blender)")
+            from .v5.live_drivers import make_live_drivers, model_settings
+            if a.backend not in (None,"auto","blender"):
+                raise Failure("incompatible_backend","V5 supports Blender only")
+            run = runpath(a.run)
+            frozen = read(run/"v5-config.json") if a.resume and (run/"v5-config.json").is_file() else {}
+            case = load_case(a.case) if a.case else frozen.get("case")
             v5_cfg = V5Config(
-                arm=a.ablation,
-                backend=a.backend,
-                qwen_weights=a.qwen_weights,
-                qwen_python=a.qwen_python,
-                qwen_mock=a.qwen_mock,
+                arm=a.ablation or frozen.get("arm","G"),case=case,
+                model_config_frozen=model_settings(cfg),
+                qwen_weights=a.qwen_weights or frozen.get("qwen_weights"),
+                qwen_python=a.qwen_python or frozen.get("qwen_python"),
+                qwen_mock=a.qwen_mock or frozen.get("qwen_mock",False),
             )
-            prompt_text = a.prompt
-            if a.case:
-                prompt_text = load_case(a.case)["prompt"]
-            if a.prepare_only:
-                stub = V5Drivers(plan_fn=lambda *_: (_ for _ in ()).throw(Failure("live_required", "prepare-only")))
-                return run_v5(runpath(a.run), prompt_text, v5_cfg, stub, resume=a.resume, prepare_only=True)
-            if not a.live:
-                raise Failure("live_required", "V5 execution requires --live or --prepare-only")
-            raise Failure("live_driver_required", "Pass live V5Drivers via coworld.v5.run_v5 or use --prepare-only")
+            prompt_text = a.prompt if a.prompt is not None else (case or {}).get("prompt")
+            if not a.prepare_only and not a.live:
+                raise Failure("live_required","V5 execution requires --live or --prepare-only")
+            return run_v5(run,prompt_text,v5_cfg,make_live_drivers(run,v5_cfg),
+                          resume=a.resume,prepare_only=a.prepare_only)
+        a.backend = a.backend or "threejs"
         if a.backend == "auto":
             raise Failure("invalid_config", "--backend auto requires --v5")
         if a.specialists and not a.v4:
@@ -458,7 +459,8 @@ def main():
         )
         sys.exit(1)
     finally:
-        if getattr(args, "run", None) and args.cmd not in ("status", "run-pairs", "eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
+        is_v5 = args.cmd=="generate" and not (args.v3 or args.v4)
+        if not is_v5 and getattr(args, "run", None) and args.cmd not in ("status", "run-pairs", "eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
             from .audit import summarize
 
             if args.run.isidentifier() or all(

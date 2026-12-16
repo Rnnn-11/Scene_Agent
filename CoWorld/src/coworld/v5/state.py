@@ -1,4 +1,5 @@
 """CoWorld V5 configuration, ablation profiles (C/D/E/F/G), and checkpointed lifecycle state."""
+
 from typing import Literal
 
 from pydantic import Field
@@ -22,6 +23,7 @@ V5Stage = Literal[
 
 class AblationFlags(Strict):
     """Exact capability toggles for ablation arms C, D, E, F and G."""
+
     arm: AblationArm
     use_global_anchor: bool
     use_hero_r2e: bool
@@ -76,8 +78,11 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
 
 class V5Config(Strict):
     """Token-only V5 run configuration (no call-count caps or fixed Hero limits)."""
+
     arm: AblationArm = 'G'
-    backend: Literal['auto', 'threejs', 'blender'] = 'auto'
+    backend: Literal['blender'] = 'blender'
+    model_config_frozen: dict = Field(default_factory=dict)
+    case: dict | None = None
     protocol_language: str | None = None
     budget_mode: Literal['track_only'] = 'track_only'
     max_depth: int = Field(default=3, ge=1, le=3)
@@ -86,7 +91,7 @@ class V5Config(Strict):
     max_failed_repairs: int = Field(default=2, ge=1, le=10)
     max_adaptive_rounds: int = Field(default=12, ge=1, le=64)
     target_score: float = Field(default=0.85, ge=0.0, le=1.0)
-    min_coverage: float = Field(default=0.50, ge=0.0, le=1.0)
+    min_coverage: float = Field(default=0.50, gt=0.0, le=1.0)
     min_gain_delta: float = Field(default=0.01, ge=0.0, le=1.0)
     promote_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
     qwen_weights: str | None = None
@@ -94,7 +99,9 @@ class V5Config(Strict):
     qwen_steps: int = Field(default=28, ge=1, le=100)
     qwen_mock: bool = False
     external_final: bool = False
-    blender_capture_size: list[int] = Field(default_factory=lambda: [256, 192], min_length=2, max_length=2)
+    blender_capture_size: list[int] = Field(
+        default_factory=lambda: [256, 192], min_length=2, max_length=2
+    )
     blender_capture_samples: int = Field(default=6, ge=1, le=64)
 
     def flags(self) -> AblationFlags:
@@ -103,7 +110,13 @@ class V5Config(Strict):
 
 class V5State(Strict):
     """Persistent checkpoint state enabling exact stage-level resume without duplicate work."""
-    schema_version: int = 1
+
+    schema_version: Literal[2] = 2
+    elapsed_s: float = 0.0
+    checkpoints: dict = Field(default_factory=dict)
+    snapshot: str | None = None
+    telemetry: dict = Field(default_factory=dict)
+    workspace_hash: str | None = None
     fingerprint: str
     status: Literal['prepared', 'running', 'blocked', 'submitted', 'scored'] = 'prepared'
     current_stage: V5Stage = 'stage0_intent'

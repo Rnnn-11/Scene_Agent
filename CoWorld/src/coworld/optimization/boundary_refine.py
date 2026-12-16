@@ -1,4 +1,5 @@
 """Stage 5.5 Cross-Region Coordination via explicit Boundary Contracts."""
+
 from pathlib import Path
 from typing import Callable
 
@@ -7,19 +8,16 @@ from pydantic import Field
 from ..contracts import Strict
 from ..workspace import Failure, write
 from ..world.ir import WorldIR, boundary_region_pairs
-from ..world.massing import ir_conflicts
 from .hero_refine import (
     BlindABVerdict,
     RefinementOutcome,
-    backup_files,
-    check_scope_diffusion,
-    restore_files,
-    snapshot_source_hashes,
+    transact,
 )
 
 
 class BoundaryContract(Strict):
     """Temporary scoped joint-edit grant strictly for explicitly related neighbor regions."""
+
     contract_id: str = Field(min_length=1)
     regions: list[str] = Field(min_length=2, max_length=2)
     relation_ids: list[str] = Field(min_length=1)
@@ -48,11 +46,30 @@ def issue_boundary_contract(
             continue
         proto_regions.setdefault(node.prototype_id, set()).add(node.region)
 
-    authorized = sorted({
-        prototype_refs[pid]['source_ref']
-        for pid, regs in proto_regions.items()
-        if regs.issubset(allowed_regions) and pid in prototype_refs
-    })
+    for pid in proto_regions:
+        if pid in prototype_refs and prototype_refs[pid]['source_ref'] != f'assets/{pid}.py':
+            raise Failure('invalid_source_ref', pid)
+    endpoints = {
+        nid
+        for rel in ir.spatial_relations
+        if rel.id in match['relation_ids']
+        for nid in (rel.subject, rel.target)
+    }
+    participants = {
+        n.prototype_id
+        for n in ir.nodes
+        if n.id in endpoints or n.region in endpoints or n.parent in endpoints
+    }
+    authorized = sorted(
+        {
+            prototype_refs[pid]['source_ref']
+            for pid, regs in proto_regions.items()
+            if regs.issubset(allowed_regions)
+            and pid in prototype_refs
+            and pid in participants
+            and all(n.editable for n in ir.nodes if n.prototype_id == pid)
+        }
+    )
     return BoundaryContract(
         contract_id=f'boundary__{target_pair[0]}__{target_pair[1]}',
         regions=target_pair,
@@ -77,6 +94,9 @@ def coordinate_boundary(
 ) -> RefinementOutcome:
     """Execute Stage 5.5 cross-region seam/alignment repair with dual-region & whole-scene revalidation."""
     contract = issue_boundary_contract(ir, region_a, region_b, prototype_refs)
+    neighbors = {r.id: r.neighbors for r in plan.regions}
+    if region_a not in neighbors.get(region_b, []) or region_b not in neighbors.get(region_a, []):
+        raise Failure('unauthorized_boundary_contract', 'expected adjacent regions')
     ws = Path(workspace)
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
@@ -90,102 +110,18 @@ def coordinate_boundary(
         'real_views': dict(before_cap.rgb_paths),
     }
 
-    before_hashes = snapshot_source_hashes(ws)
-    backup = backup_files(ws, list(before_hashes))
-    author_fn(packet, ws)
-    after_hashes = snapshot_source_hashes(ws)
-    changed, unauthorized = check_scope_diffusion(before_hashes, after_hashes, set(contract.authorized_paths))
-
-    if unauthorized:
-        restore_files(ws, backup, extra_created=changed)
-        if quality_map is not None and contract.contract_id in quality_map.entries:
-            quality_map.record_repair_outcome(
-                contract.contract_id, accepted=False, gain=0.0,
-                remaining_issues=[f'unauthorized_diffusion: {unauthorized}'],
-            )
-        return RefinementOutcome(
-            stage='boundary_refine',
-            target_id=contract.contract_id,
-            accepted=False,
-            reverted=True,
-            status='reverted_diffusion',
-            changed_files=changed,
-            unauthorized_files=unauthorized,
-        )
-
-    # Dual-region + whole-scene IR conflict & native gate revalidation.
-    dual_conflicts = ir_conflicts(ir, plan, regions=set(contract.regions))
-    whole_conflicts = ir_conflicts(ir, plan)
-    if backend.backend == 'blender' and (ws / 'scene.blend').is_file():
-        (ws / 'scene.blend').unlink()
-    gate = backend.validate_gates(ws, wd / 'after-gates', ir=ir)
-    gate_errors = list(gate.errors)
-    if dual_conflicts or whole_conflicts:
-        gate_errors.append(f'ir_conflicts: dual={len(dual_conflicts)}, whole={len(whole_conflicts)}')
-
-    if gate_errors:
-        restore_files(ws, backup, extra_created=changed)
-        if backend.backend == 'blender' and getattr(backend, 'blender_bin', None):
-            backend.validate_gates(ws, wd / 'restored-gates', ir=ir)
-        if quality_map is not None and contract.contract_id in quality_map.entries:
-            quality_map.record_repair_outcome(
-                contract.contract_id, accepted=False, gain=0.0, remaining_issues=gate_errors,
-            )
-        return RefinementOutcome(
-            stage='boundary_refine',
-            target_id=contract.contract_id,
-            accepted=False,
-            reverted=True,
-            status='reverted_gate',
-            changed_files=changed,
-            gate_errors=gate_errors,
-        )
-
-    after_cap = backend.capture_views_and_masks(ws, wd / 'after-views', ir=ir, interior=ir.interior)
-    verdict = ab_judge_fn(before_cap.rgb_paths, after_cap.rgb_paths, {
-        'stage': 'boundary_refine',
-        'target_id': contract.contract_id,
-        'regions': contract.regions,
-    })
-    write(wd / 'ab-verdict.json', verdict.model_dump())
-
-    if not verdict.accepted:
-        restore_files(ws, backup, extra_created=changed)
-        if backend.backend == 'blender' and getattr(backend, 'blender_bin', None):
-            if (ws / 'scene.blend').is_file():
-                (ws / 'scene.blend').unlink()
-            backend.validate_gates(ws, wd / 'restored-gates', ir=ir)
-        if quality_map is not None and contract.contract_id in quality_map.entries:
-            quality_map.record_repair_outcome(
-                contract.contract_id, accepted=False, gain=0.0, remaining_issues=list(verdict.remaining_issues),
-            )
-        return RefinementOutcome(
-            stage='boundary_refine',
-            target_id=contract.contract_id,
-            accepted=False,
-            reverted=True,
-            status='reverted_ab',
-            changed_files=changed,
-            ab_verdict=verdict,
-        )
-
-    if quality_map is not None and contract.contract_id in quality_map.entries:
-        quality_map.record_repair_outcome(
-            contract.contract_id,
-            accepted=True,
-            gain=verdict.gain,
-            geometry=verdict.geometry,
-            material=verdict.material,
-            spatial=verdict.spatial,
-            motion=verdict.motion,
-            remaining_issues=list(verdict.remaining_issues),
-        )
-    return RefinementOutcome(
+    return transact(
+        ir=ir,
+        plan=plan,
+        backend=backend,
+        ws=ws,
+        wd=wd,
+        packet=packet,
+        allowed=set(contract.authorized_paths),
+        author=author_fn,
+        judge=ab_judge_fn,
+        before=before_cap,
         stage='boundary_refine',
-        target_id=contract.contract_id,
-        accepted=True,
-        reverted=False,
-        status='accepted',
-        changed_files=changed,
-        ab_verdict=verdict,
+        target=contract.contract_id,
+        qm=quality_map,
     )

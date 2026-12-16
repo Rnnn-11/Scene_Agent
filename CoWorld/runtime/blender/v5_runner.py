@@ -1,5 +1,6 @@
-"""Portable headless Blender (2.8+ through 5.x) worker for CoWorld V5 build, Level-4 BVH validate, capture & reopen."""
-import importlib.util
+"""Blender worker. Build and evidence collection run in separate sandboxes."""
+
+import hashlib
 import json
 import math
 import sys
@@ -10,138 +11,326 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 AXIS = Matrix.Rotation(math.pi / 2, 4, 'X')
+ROOT = Path('/work')
+OUT = Path('/out')
 
 
-def _to_blender_vec(pt):
-    return AXIS @ Vector((float(pt[0]), float(pt[1]), float(pt[2])))
+def world(pt):
+    return AXIS @ Vector(pt)
 
 
-def _mesh_bvh(obj, depsgraph):
-    """Build world-space triangle BVH for an object, compatible with Blender 2.82 through 5.x."""
-    obj_eval = obj.evaluated_get(depsgraph)
-    mesh = obj_eval.to_mesh()
+def logical(pt):
+    return AXIS.inverted() @ pt
+
+
+def signature(obj):
+    tree = obj.node_tree
+    if not tree:
+        return list(getattr(obj, 'diffuse_color', getattr(obj, 'color', ())))
+
+    def value(x):
+        if hasattr(x, 'name'):
+            return x.name
+        return list(x) if hasattr(x, '__iter__') else str(x)
+
+    return [
+        [
+            n.type,
+            getattr(getattr(n, 'image', None), 'name', None),
+            [
+                value(i.default_value)
+                for i in list(n.inputs) + list(n.outputs)
+                if hasattr(i, 'default_value')
+            ],
+        ]
+        for n in tree.nodes
+    ] + [
+        [link.from_node.name, link.from_socket.name, link.to_node.name, link.to_socket.name]
+        for link in tree.links
+    ]
+
+
+def groups():
+    result = {}
+    for obj in bpy.context.scene.objects:
+        if obj.type == 'MESH' and not obj.hide_render:
+            result.setdefault(str(obj.get('coworld_id', '')), []).append(obj)
+    return result
+
+
+def geometry(obj, graph):
+    evaluated = obj.evaluated_get(graph)
+    mesh = evaluated.to_mesh()
     try:
-        if not mesh or len(mesh.polygons) == 0:
-            return None
         mesh.calc_loop_triangles()
-        mat = obj_eval.matrix_world
-        verts = [mat @ v.co for v in mesh.vertices]
-        tris = [tuple(lt.vertices) for lt in mesh.loop_triangles]
-        if not tris:
-            return None
-        return BVHTree.FromPolygons(verts, tris, epsilon=0.002)
+        points = [evaluated.matrix_world @ v.co for v in mesh.vertices]
+        triangles = [tuple(t.vertices) for t in mesh.loop_triangles if t.area > 1e-12]
+        if not triangles or not all(math.isfinite(v) for p in points for v in p):
+            raise ValueError('empty or invalid mesh ' + obj.name)
+        tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
+        bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
+        mats = [
+            (signature(s.material), list(s.material.diffuse_color)) if s.material else None
+            for s in obj.material_slots
+        ]
+        uv = [[tuple(pt.uv) for pt in layer.data] for layer in mesh.uv_layers]
+        key = hashlib.sha256(
+            repr(
+                (
+                    [tuple(p) for p in points],
+                    triangles,
+                    mats,
+                    uv,
+                    [p.material_index for p in mesh.polygons],
+                )
+            ).encode()
+        ).hexdigest()
+        return tree, points, bounds, key
     finally:
-        obj_eval.to_mesh_clear()
+        evaluated.to_mesh_clear()
 
 
-def _world_aabb(obj):
-    pts = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
-    lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
-    hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
-    return lo, hi
+def inside(tree, point):
+    # Ray parity also detects a closed surface entirely enclosed by another.
+    direction = Vector((1, 0.271, 0.613)).normalized()
+    hits = 0
+    while hits < 512:
+        hit, _, _, dist = tree.ray_cast(point, direction)
+        if hit is None:
+            break
+        if hits == 0 and dist < 1e-5:
+            return False
+        point = hit + direction * 0.00001
+        hits += 1
+    return hits % 2 == 1
 
 
-def _aabb_overlap(a, b, tol=0.003):
-    (alo, ahi), (blo, bhi) = a, b
+def overlap(a, b):
+    if any(min(x[1], y[1]) - max(x[0], y[0]) <= 0.001 for x, y in zip(a[2], b[2])):
+        return 0
+    return len(a[0].overlap(b[0])) or int(inside(a[0], b[1][0]) or inside(b[0], a[1][0]))
+
+
+def in_volume(p, v):
+    local = Matrix.Rotation(-math.radians(v['yaw']), 3, 'Y') @ (p - Vector(v['base']))
+    x, y, z = v['size']
     return (
-        min(ahi.x, bhi.x) > max(alo.x, blo.x) + tol
-        and min(ahi.y, bhi.y) > max(alo.y, blo.y) + tol
-        and min(ahi.z, bhi.z) > max(alo.z, blo.z) + tol
+        abs(local.x) <= x / 2 + 0.005
+        and -0.005 <= local.y <= y + 0.005
+        and abs(local.z) <= z / 2 + 0.005
     )
 
 
-def _node_mesh_groups():
-    """Group mesh objects by their CoWorld logical node id (stored in obj['coworld_id'])."""
-    groups = {}
-    for obj in bpy.data.objects:
-        if obj.type != 'MESH' or obj.hide_render:
-            continue
-        cid = obj.get('coworld_id')
-        if cid:
-            groups.setdefault(str(cid), []).append(obj)
-    return groups
+def void_mesh(v):
+    w, h, d = v['size']
+    rot = Matrix.Rotation(math.radians(v['yaw']), 3, 'Y')
+    points = [
+        world(Vector(v['base']) + rot @ Vector((x * w * 0.499, y * h, z * d * 0.499)))
+        for y in (0.001, 0.999)
+        for x, z in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+    ]
+    faces = [(0, 1, 2, 3), (7, 6, 5, 4)] + [(i, i + 4, (i + 1) % 4 + 4, (i + 1) % 4) for i in range(4)]
+    bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
+    return BVHTree.FromPolygons(points, faces), points, bounds
 
 
-def cmd_build(ws: Path, report_path: Path):
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    main_script = ws / 'scene_main.py'
-    sys.path.insert(0, str(ws))
-    spec = importlib.util.spec_from_file_location('coworld_v5_scene_main', str(main_script))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    info = mod.build_scene(bpy.context.scene)
-    blend_path = ws / 'scene.blend'
-    bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
-    report_path.write_text(json.dumps({
-        'status': 'pass',
-        'blend': str(blend_path),
-        'objects': len(bpy.data.objects),
-        'meshes': sum(1 for o in bpy.data.objects if o.type == 'MESH'),
-        'collections': [c.name for c in bpy.context.scene.collection.children],
-        'info': info,
-    }, indent=2), encoding='utf-8')
+def cameras():
+    return {
+        obj['track']: obj for obj in bpy.context.scene.objects if obj.type == 'CAMERA' and 'track' in obj
+    }
 
 
-def cmd_validate(ws: Path, spec_path: Path, report_path: Path):
-    blend_path = ws / 'scene.blend'
-    bpy.ops.wm.open_mainfile(filepath=str(blend_path))
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    req = json.loads(spec_path.read_text(encoding='utf-8')) if spec_path.is_file() else {}
-    exempt_pairs = {frozenset(pair) for pair in req.get('exempt_pairs', [])}
-    expected_nodes = set(req.get('expected_nodes', []))
-
-    groups = _node_mesh_groups()
-    missing = sorted(expected_nodes - set(groups))
-    node_ids = sorted(groups)
-    aabbs = {}
-    bvhs = {}
-    for nid, objs in groups.items():
-        box_list = [_world_aabb(o) for o in objs]
-        aabbs[nid] = (
-            Vector((min(b[0].x for b in box_list), min(b[0].y for b in box_list), min(b[0].z for b in box_list))),
-            Vector((max(b[1].x for b in box_list), max(b[1].y for b in box_list), max(b[1].z for b in box_list))),
-        )
-
-    conflicts = []
-    for i in range(len(node_ids)):
-        for j in range(i + 1, len(node_ids)):
-            a, b = node_ids[i], node_ids[j]
-            if frozenset((a, b)) in exempt_pairs:
+def validate(data):
+    scene = bpy.context.scene
+    nodes = {n['id']: n for n in data['instances']}
+    meshes = groups()
+    missing = sorted(set(nodes) ^ set(meshes))
+    errors, stamps, samples = [], {}, []
+    relations = data['ir']['spatial_relations']
+    contacts = {
+        frozenset((r['subject'], r['target'])): r
+        for r in relations
+        if r['relation'] in ('embedded_in', 'attached_to', 'floats_on')
+    }
+    voids = [
+        (n['id'], v, void_mesh(v)) for n in nodes.values() for v in n['bounds'] if v['kind'] == 'void'
+    ]
+    through = {(r['subject'], r['target']) for r in relations if r['relation'] == 'passes_through'}
+    supports = {r['subject']: r['target'] for r in relations if r['relation'] == 'supported_by'}
+    starts = {}
+    for frame in data['frames']:
+        scene.frame_set(frame)
+        graph = bpy.context.evaluated_depsgraph_get()
+        parts = {k: [geometry(o, graph) for o in v] for k, v in meshes.items()}
+        stamps[str(frame)] = {k: sorted(p[3] for p in v) for k, v in parts.items()}
+        sample = {'frame': frame, 'motion': {}, 'cameras': {}, 'support': {}, 'clearance': {}}
+        for nid in sorted(set(parts) & set(nodes)):
+            node = nodes[nid]
+            points = [logical(pt) for part in parts[nid] for pt in part[1]]
+            center = sum(points, Vector((0, 0, 0))) / len(points)
+            starts.setdefault(nid, center)
+            delta = center - starts[nid]
+            track = next((t for t in data['motion'] if t['node_id'] == nid), None)
+            if track:
+                distances = (
+                    tree[0].find_nearest(pt)[3]
+                    for other in parts
+                    if other != nid
+                    for tree in parts[other]
+                    for part in parts[nid]
+                    for pt in part[1]
+                )
+                sample['motion'][nid] = dict(
+                    center=list(center),
+                    displacement_m=delta.length,
+                    nearest_vertex_to_surface_m=min(distances, default=None),
+                )
+                if frame in track['frames']:
+                    expected = Vector(track['points'][track['frames'].index(frame)]) - Vector(
+                        track['points'][0]
+                    )
+                    if (delta - expected).length > 0.005:
+                        errors.append(dict(kind='motion_mismatch', ids=[nid], frame=frame))
+            else:
+                delta = Vector((0, 0, 0))
+            for owner, v, void in voids:
+                if v['role'] == 'motion_corridor' and owner == nid:
+                    continue
+                if (nid, owner) in through and v['role'] in (
+                    'portal',
+                    'passage',
+                    'motion_corridor',
+                    'opening',
+                    'channel',
+                ):
+                    continue
+                if any(overlap(part, void) for part in parts[nid]):
+                    errors.append(dict(kind='mesh_void_intrusion', ids=[nid, owner], frame=frame))
+            base = min(p.y for p in points)
+            support = supports.get(nid, node.get('support'))
+            sample['support'][nid] = dict(base_y=base)
+            if support in parts and node['grounded']:
+                contacts_below = [p for p in points if abs(p.y - base) < 0.002]
+                gap = min(
+                    part[0].find_nearest(world(p))[3] for p in contacts_below for part in parts[support]
+                )
+                sample['support'][nid]['gap_m'] = gap
+                if gap > 0.015:
+                    errors.append(dict(kind='support_gap', ids=[nid, support], frame=frame, gap_m=gap))
+            solids = [v for v in node['bounds'] if v['kind'] == 'solid']
+            if any(not any(in_volume(p - delta, v) for v in solids) for p in points):
+                errors.append(dict(kind='outside_envelope', ids=[nid], frame=frame))
+            for volume in solids:
+                subset = [p.y - delta.y for p in points if in_volume(p - delta, volume)]
+                if subset and volume.get('ground_y') is not None:
+                    gap = min(subset) - volume['ground_y']
+                    sample['support'][nid].setdefault('ground_gap_m', {})[volume['id']] = gap
+                    if abs(gap) > 0.015:
+                        errors.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
+                if not subset or (
+                    volume['grounded']
+                    and node['grounded']
+                    and abs(min(subset) - volume['base'][1]) > 0.015
+                ):
+                    errors.append(
+                        dict(kind='unsupported_or_missing_solid', ids=[nid], volume=volume['id'])
+                    )
+        for i, a in enumerate(sorted(parts)):
+            for b in sorted(parts)[i + 1 :]:
+                rel = contacts.get(frozenset((a, b)))
+                for left in parts[a]:
+                    for right in parts[b]:
+                        hits = overlap(left, right)
+                        if not hits:
+                            continue
+                        if rel:
+                            depths = [
+                                min(x[1], y[1]) - max(x[0], y[0]) for x, y in zip(left[2], right[2])
+                            ]
+                            lower, upper = rel['allowed_immersion_m'] or (0, 0)
+                            depth = depths[2] if rel['relation'] == 'floats_on' else min(depths)
+                            if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
+                                continue
+                        errors.append(
+                            dict(kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame)
+                        )
+        for rel in relations:
+            a, b = rel['subject'], rel['target']
+            if (
+                a not in parts
+                or b not in parts
+                or rel['relation']
+                not in (
+                    'clearance_from',
+                    'supported_by',
+                    'attached_to',
+                    'adjacent_to',
+                    'floats_on',
+                    'embedded_in',
+                )
+            ):
                 continue
-            if not _aabb_overlap(aabbs[a], aabbs[b]):
-                continue
-            if a not in bvhs:
-                bvhs[a] = [t for t in (_mesh_bvh(o, depsgraph) for o in groups[a]) if t is not None]
-            if b not in bvhs:
-                bvhs[b] = [t for t in (_mesh_bvh(o, depsgraph) for o in groups[b]) if t is not None]
-            hit_pairs = 0
-            for ba in bvhs[a]:
-                for bb in bvhs[b]:
-                    hit_pairs += len(ba.overlap(bb))
-                    if hit_pairs > 0:
-                        break
-                if hit_pairs > 0:
-                    break
-            if hit_pairs > 0:
-                conflicts.append({'kind': 'l4_mesh_overlap', 'ids': [a, b], 'triangle_hits': hit_pairs})
-
-    passed = (len(missing) == 0 and len(conflicts) == 0)
-    report_path.write_text(json.dumps({
-        'status': 'pass' if passed else 'fail',
-        'objects': len(bpy.data.objects),
-        'verified_nodes': len(node_ids),
-        'missing_nodes': missing,
-        'l4_mesh_check': {
-            'status': 'verified' if len(conflicts) == 0 else 'failed',
-            'source': 'blender_bvhtree',
-            'conflicts': conflicts,
-        },
-    }, indent=2), encoding='utf-8')
+            distance = min(
+                t[0].find_nearest(p)[3]
+                for x, y in ((a, b), (b, a))
+                for t in parts[x]
+                for other in parts[y]
+                for p in other[1]
+            )
+            sample['clearance'][rel['id']] = distance
+            if rel['relation'] == 'clearance_from':
+                failed = distance + 0.001 < rel['min_clearance_m']
+            else:
+                failed = distance > rel['tolerance_m'] + 0.001 and not any(
+                    overlap(left, right) for left in parts[a] for right in parts[b]
+                )
+            if failed:
+                errors.append(dict(kind='mesh_clearance', ids=[a, b], measured_m=distance, frame=frame))
+        if set(cameras()) != set(range(len(data['cameras']))):
+            errors.append(dict(kind='missing_camera'))
+        for i, cam in cameras().items():
+            p = cam.matrix_world.translation
+            path = data['cameras'][i]
+            if frame in path['frames']:
+                planned = path['points'][path['frames'].index(frame)]
+                if (world(planned) - p).length > 0.001:
+                    errors.append(dict(kind='camera_mismatch', camera=i, frame=frame))
+            clearance = min(t[0].find_nearest(p)[3] for objects in parts.values() for t in objects)
+            sample['cameras'][str(i)] = dict(position=list(logical(p)), clearance_m=clearance)
+            if clearance < 0.35 or any(inside(t[0], p) for objects in parts.values() for t in objects):
+                errors.append(dict(kind='camera_collision', camera=i, frame=frame))
+        samples.append(sample)
+    for track in data['motion']:
+        if not any(
+            s['motion'].get(track['node_id'], {}).get('displacement_m', 0) > 0.0001 for s in samples
+        ):
+            errors.append(dict(kind='no_displacement', ids=[track['node_id']]))
+    passed = bool(meshes) and not missing and not errors
+    return dict(
+        status='pass' if passed else 'fail',
+        missing_nodes=missing,
+        verified_nodes=len(meshes),
+        signatures=stamps,
+        samples=samples,
+        environment=repr(
+            (
+                signature(scene.world),
+                [
+                    (o.data.type, list(o.data.color), o.data.energy, list(map(tuple, o.matrix_world)))
+                    for o in scene.objects
+                    if o.type == 'LIGHT'
+                ],
+            )
+        ),
+        l4_mesh_check=dict(
+            source='blender_bvhtree', status='verified' if passed else 'failed', conflicts=errors
+        ),
+    )
 
 
 def _point_camera(cam_obj, pos, target, fov_deg):
-    p = _to_blender_vec(pos)
-    t = _to_blender_vec(target)
+    p = world(pos)
+    t = world(target)
     cam_obj.location = p
     direction = t - p
     if direction.length < 1e-6:
@@ -164,17 +353,13 @@ def _make_id_material(name, rgb01):
 
 
 def _id_to_rgb255(idx: int):
-    # Deterministic non-zero RGB code in [16..240] spaced cleanly across channels.
-    r = ((idx * 67) % 200) + 32
-    g = ((idx * 131) % 200) + 32
-    b = ((idx * 197) % 200) + 32
-    return (r, g, b)
+    if not 1 <= idx <= 63**3:
+        raise ValueError('mask capacity exceeded')
+    return tuple(4 * (1 + (idx - 1) // (63**i) % 63) for i in range(3))
 
 
-def cmd_capture(ws: Path, spec_path: Path, out_dir: Path, report_path: Path):
-    blend_path = ws / 'scene.blend'
-    bpy.ops.wm.open_mainfile(filepath=str(blend_path))
-    req = json.loads(spec_path.read_text(encoding='utf-8'))
+def capture(req):
+    out_dir = OUT
     cameras = req.get('cameras', [])
     width = int(req.get('width', 256))
     height = int(req.get('height', 192))
@@ -196,24 +381,44 @@ def cmd_capture(ws: Path, spec_path: Path, out_dir: Path, report_path: Path):
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
 
+    temporal = {}
+    tracks = {obj['track']: obj for obj in scene.objects if 'track' in obj}
+
+    def select(cam):
+        scene.frame_set(cam['frame'])
+        if cam.get('track') is None:
+            scene.camera = cam_obj
+            _point_camera(cam_obj, cam['position'], cam['target'], cam['fov'])
+        else:
+            scene.camera = tracks[cam['track']]
+        bpy.context.view_layer.update()
+        temporal[cam['name']] = dict(
+            frame=cam['frame'], position=list(logical(scene.camera.matrix_world.translation))
+        )
+
     rgb_paths = {}
     for cam in cameras:
-        _point_camera(cam_obj, cam['position'], cam['target'], cam.get('fov', 50.0))
-        rgb_file = out_dir / f"{cam['name']}_rgb.png"
+        select(cam)
+        rgb_file = out_dir / f'{cam["name"]}_rgb.png'
         scene.render.filepath = str(rgb_file)
         bpy.ops.render.render(write_still=True)
         rgb_paths[cam['name']] = str(rgb_file)
 
     # Instance mask pass: flat emission ID colors with zero bounces & Raw color management.
-    groups = _node_mesh_groups()
-    id_palette = {}
-    for idx, nid in enumerate(sorted(groups), start=1):
-        rgb255 = _id_to_rgb255(idx)
-        id_palette[nid] = list(rgb255)
-        id_mat = _make_id_material(f'__coworld_id_{idx}', [c / 255.0 for c in rgb255])
-        for obj in groups[nid]:
+    id_palette, owners = {}, {}
+    for nid, objects in sorted(groups().items()):
+        for obj in objects:
+            idx = len(id_palette) + 1
+            rgb = _id_to_rgb255(idx)
+            id_palette[obj.name] = list(rgb)
+            owners[obj.name] = nid
+            mat = _make_id_material('Mask', [c / 255.0 for c in rgb])
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
             obj.data.materials.clear()
-            obj.data.materials.append(id_mat)
+            obj.data.materials.append(mat)
+            for face in obj.data.polygons:
+                face.material_index = 0
 
     if scene.world and scene.world.use_nodes:
         bg = scene.world.node_tree.nodes.get('Background')
@@ -224,54 +429,46 @@ def cmd_capture(ws: Path, spec_path: Path, out_dir: Path, report_path: Path):
     scene.cycles.max_bounces = 0
     scene.cycles.diffuse_bounces = 0
     scene.cycles.glossy_bounces = 0
-    scene.cycles.use_adaptive_sampling = False if hasattr(scene.cycles, 'use_adaptive_sampling') else False
-    try:
-        scene.view_settings.view_transform = 'Raw'
-    except Exception:
-        pass
+    if hasattr(scene.cycles, 'use_adaptive_sampling'):
+        scene.cycles.use_adaptive_sampling = False
+    scene.view_settings.view_transform = 'Raw'
     scene.render.dither_intensity = 0.0
 
     mask_paths = {}
     for cam in cameras:
-        _point_camera(cam_obj, cam['position'], cam['target'], cam.get('fov', 50.0))
-        mask_file = out_dir / f"{cam['name']}_mask.png"
+        select(cam)
+        mask_file = out_dir / f'{cam["name"]}_mask.png'
         scene.render.filepath = str(mask_file)
         bpy.ops.render.render(write_still=True)
         mask_paths[cam['name']] = str(mask_file)
 
-    report_path.write_text(json.dumps({
-        'status': 'pass',
-        'rgb_paths': rgb_paths,
-        'mask_paths': mask_paths,
-        'id_palette': id_palette,
-        'resolution': [width, height],
-    }, indent=2), encoding='utf-8')
-
-
-def cmd_reopen(blend_path: Path, report_path: Path):
-    bpy.ops.wm.open_mainfile(filepath=str(blend_path))
-    groups = _node_mesh_groups()
-    report_path.write_text(json.dumps({
-        'status': 'pass',
-        'objects': len(bpy.data.objects),
-        'meshes': sum(1 for o in bpy.data.objects if o.type == 'MESH'),
-        'coworld_nodes': sorted(groups),
-    }, indent=2), encoding='utf-8')
+    return dict(
+        rgb_paths=rgb_paths,
+        mask_paths=mask_paths,
+        id_palette=id_palette,
+        owners=owners,
+        temporal=temporal,
+    )
 
 
 def main():
-    argv = sys.argv[sys.argv.index('--') + 1:]
-    cmd = argv[0]
-    if cmd == 'build':
-        cmd_build(Path(argv[1]), Path(argv[2]))
-    elif cmd == 'validate':
-        cmd_validate(Path(argv[1]), Path(argv[2]), Path(argv[3]))
-    elif cmd == 'capture':
-        cmd_capture(Path(argv[1]), Path(argv[2]), Path(argv[3]), Path(argv[4]))
-    elif cmd == 'reopen':
-        cmd_reopen(Path(argv[1]), Path(argv[2]))
+    action = sys.argv[-1]
+    sys.dont_write_bytecode = True
+    if action == 'build':
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sys.path.insert(0, str(ROOT))
+        import scene_main
+
+        scene_main.build_scene(bpy.context.scene)
+        bpy.ops.wm.save_as_mainfile(filepath=str(OUT / 'scene.blend'))
+        report = dict(status='built')
     else:
-        raise SystemExit(f'Unknown command: {cmd}')
+        bpy.ops.wm.open_mainfile(filepath=str(ROOT / 'scene.blend'), use_scripts=False)
+        if action == 'validate':
+            report = validate(json.loads((ROOT / 'world-ir-meta.json').read_text()))
+        else:
+            report = capture(json.loads((ROOT / 'request.json').read_text()))
+    (OUT / 'report.json').write_text(json.dumps(report, allow_nan=False))
 
 
 if __name__ == '__main__':

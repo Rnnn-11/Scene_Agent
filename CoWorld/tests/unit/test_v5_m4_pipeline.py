@@ -1,10 +1,11 @@
-"""End-to-end offline regression tests for CoWorld V5 M4: Three.js + native Blender, resume, ablations & CLI."""
+"""End-to-end offline regression tests for CoWorld V5 M4: native Blender, resume, ablations & CLI."""
 import shutil
 from pathlib import Path
 
 import pytest
 
 from coworld import cli
+from coworld.ledger import Ledger
 from coworld.optimization import BlindABVerdict
 from coworld.scene_records import ScenePlan
 from coworld.v5 import V5Config, V5Drivers, run_v5
@@ -22,6 +23,16 @@ from coworld.world.ir import (
     WorldIR,
 )
 from coworld.world.recursive_plan import Subdivision
+
+
+@pytest.fixture(autouse=True)
+def fixed_order(monkeypatch):
+    monkeypatch.setattr('coworld.optimization.hero_refine.secrets.choice',lambda labels:labels[1])
+
+
+def sources(ir,*_):
+    code = (Path(__file__).parents[1]/'fixtures/v5_builder.py').read_text()
+    return {p.id:code for p in ir.prototypes if p.authoring_mode!='parametric'}
 
 
 def _plan(regions):
@@ -51,15 +62,16 @@ def _style_v0(lang: str):
     )
 
 
-def test_v5_end_to_end_outdoor_threejs_with_crash_resume_and_ablations(tmp_path):
-    """Full outdoor Three.js Arm G (with simulated Stage 4 crash + clean resume) and Arm C comparison."""
-    prompt = 'An interactive WebGL terraced courtyard with a focal stone archway and rear row of masonry houses.'
+@pytest.mark.skipif(shutil.which('blender') is None, reason='Blender executable not installed')
+def test_v5_end_to_end_outdoor_blender_with_crash_resume_and_ablations(tmp_path):
+    """Full outdoor Blender Arm G (with simulated Stage 4 crash + clean resume) and Arm C comparison."""
+    prompt = 'A terraced courtyard with a focal stone archway and rear row of masonry houses.'
     counters = {'plan': 0, 'subdivide': 0, 'hero': 0, 'boundary': 0, 'judge': 0}
     should_crash = [True]
 
     def plan_fn(p_text, b_choice, run_dir, ledger):
         counters['plan'] += 1
-        assert b_choice['backend'] == 'threejs'
+        assert b_choice['backend'] == 'blender'
         ledger.record_usage(
             'stage1-plan', role='coworld', stage='scene_plan', target_id='world',
             model='mock-llm', effort='high',
@@ -133,35 +145,36 @@ def test_v5_end_to_end_outdoor_threejs_with_crash_resume_and_ablations(tmp_path)
 
     def author_hero_fn(packet, ws):
         counters['hero'] += 1
-        if should_crash[0]:
+        if should_crash[0] and counters['hero']==2:
             should_crash[0] = False
             raise RuntimeError('simulated_network_drop')
         src = ws / packet['source_ref']
-        src.write_text(src.read_text(encoding='utf-8') + f"\n// hero refined {packet['prototype_id']} #{counters['hero']}\n", encoding='utf-8')
+        src.write_text(src.read_text().replace('#923924','#127881').replace('#4a5c68','#213485'))
 
     def author_boundary_fn(packet, ws):
         counters['boundary'] += 1
         rel = packet['contract']['authorized_paths'][0]
         src = ws / rel
-        src.write_text(src.read_text(encoding='utf-8') + "\n// stage 5.5 boundary seam aligned\n", encoding='utf-8')
+        src.write_text(src.read_text().replace('#127881','#964732'))
 
     def ab_judge_fn(before_views, after_views, meta):
         # Strictly verify real 3D views only (never Qwen reference paths).
         assert all('reference' not in p for p in [*before_views.values(), *after_views.values()])
-        return BlindABVerdict(winner='after', accepted=True, gain=0.18, geometry=0.90, material=0.89, spatial=0.94, remaining_issues=[])
+        return BlindABVerdict(winner='B', accepted=True, gain=0.18, geometry=0.90, material=0.89, spatial=0.96, remaining_issues=[])
 
-    def independent_judge_fn(deliverable_dir, ir, run_dir, ledger):
+    def independent_judge_fn(brief,views,dynamic):
         counters['judge'] += 1
+        ledger = Ledger(run_g/'ledger.sqlite')
         ledger.record_usage(
             'stage7-independent-judge', role='independent_judge', stage='judge', target_id='final',
             model='mock-llm', effort='high',
             usage={'input_tokens': 8000, 'output_tokens': 1200},
             status='succeeded', elapsed_s=2.1,
         )
-        return {'overall': 0.91, 'passed': True, 'must_pass_rate': 1.0, 'motion_pass_rate': None}
+        return {'overall': 0.91, 'passed': True, 'findings':[dict(index=0,passed=True,views=[next(iter(views))],evidence='visible silhouette')], 'motion_pass_rate': None}
 
     drivers = V5Drivers(
-        plan_fn=plan_fn,
+        plan_fn=plan_fn, coarse_hero_fn=sources,
         subdivide_call=subdivide_call,
         inspect_fn=inspect_fn,
         author_hero_fn=author_hero_fn,
@@ -169,13 +182,14 @@ def test_v5_end_to_end_outdoor_threejs_with_crash_resume_and_ablations(tmp_path)
         ab_judge_fn=ab_judge_fn,
         independent_judge_fn=independent_judge_fn,
     )
-    cfg_g = V5Config(arm='G', backend='auto')
+    cfg_g = V5Config(arm='G', qwen_mock=True,promote_threshold=.32,blender_capture_samples=2)
     run_g = tmp_path / 'run_arm_g'
 
     # 1. First execution crashes mid-Stage 4 -> state saved as blocked after Stage 3.
     with pytest.raises(RuntimeError, match='simulated_network_drop'):
         run_v5(run_g, prompt, cfg_g, drivers)
     blocked = read(run_g / 'v5-state.json')
+    assert len(blocked['refinement_outcomes'])==1 and blocked['refinement_outcomes'][0]['accepted']
     assert blocked['status'] == 'blocked'
     assert blocked['current_stage'] == 'stage4_hero'
     assert blocked['completed_stages'] == ['stage0_intent', 'stage1_plan', 'stage2_coarse', 'stage3_anchor']
@@ -184,9 +198,18 @@ def test_v5_end_to_end_outdoor_threejs_with_crash_resume_and_ablations(tmp_path)
     # 2. Resume completes Stage 4 -> 5 -> 5.5 -> 6 -> 7 WITHOUT re-running Stage 0-3!
     done_g = run_v5(run_g, None, cfg_g, drivers, resume=True)
     assert done_g['status'] == 'scored' and done_g['current_stage'] == 'done'
+    assert counters['hero']==3
+    assert run_v5(run_g,None,cfg_g,drivers,resume=True)==done_g
+    assert done_g['elapsed_s']>blocked['elapsed_s']
     assert counters['plan'] == 1 and counters['subdivide'] == 1  # Never re-run on resume!
     assert counters['boundary'] >= 1 and counters['judge'] == 1
-    assert done_g['stop_decision']['reason'] == 'target_reached'
+    assert done_g['stop_decision']['should_stop']
+    assert done_g['stop_decision']['accepted']==(done_g['stop_decision']['reason']=='target_reached')
+    with pytest.raises(Failure,match='configuration'):
+        run_v5(run_g,None,cfg_g.model_copy(update={'model_config_frozen':{'model':'changed'}}),drivers,resume=True)
+    (Path(done_g['workspace'])/'scene_main.py').write_text('modified')
+    with pytest.raises(Failure,match='workspace'):
+        run_v5(run_g,None,cfg_g,drivers,resume=True)
     assert (run_g / 'experiment-report.json').is_file()
     assert (run_g / 'usage_ledger.jsonl').is_file()
     usage = read(run_g / 'usage_summary.json')
@@ -200,13 +223,13 @@ def test_v5_end_to_end_outdoor_threejs_with_crash_resume_and_ablations(tmp_path)
     # 3. Run Arm C (code-only V5): zero Hero/Region/Boundary edits, zero Qwen calls, still runs Stage 6 & 7!
     counters_c = {'hero': 0, 'judge': 0}
     drivers_c = V5Drivers(
-        plan_fn=plan_fn,
+        plan_fn=plan_fn, coarse_hero_fn=sources,
         subdivide_call=subdivide_call,
         inspect_fn=inspect_fn,
         author_hero_fn=lambda pkt, w: counters_c.__setitem__('hero', counters_c['hero'] + 1),
-        independent_judge_fn=lambda d, ir, r, l: (counters_c.__setitem__('judge', counters_c['judge'] + 1) or {'overall': 0.80, 'passed': True, 'must_pass_rate': 0.92}),
+        independent_judge_fn=lambda brief, views, dynamic: (counters_c.__setitem__('judge', counters_c['judge'] + 1) or {'overall': 0.80, 'passed': True, 'findings':[dict(index=0,passed=True,views=[next(iter(views))],evidence='visible facade')]}),
     )
-    done_c = run_v5(tmp_path / 'run_arm_c', prompt, V5Config(arm='C', backend='auto'), drivers_c)
+    done_c = run_v5(tmp_path / 'run_arm_c', prompt, V5Config(arm='C', backend='blender'), drivers_c)
     assert done_c['status'] == 'scored' and done_c['ablation_arm'] == 'C'
     assert counters_c['hero'] == 0 and counters_c['judge'] == 1
     assert done_c['anchor_result'] is None and done_c['refinement_outcomes'] == []
@@ -260,6 +283,7 @@ def test_v5_end_to_end_indoor_native_blender_with_qwen_mock_daemon(tmp_path):
             }
         # After Stage 5 zero-token recapture, oak_desk becomes verified and passes!
         return {
+            'accent_chair': dict(geometry=.91,material=.9,spatial=.95),
             'oak_desk': {'evidence_coverage': 0.88, 'view_count': 4, 'geometry': 0.90, 'material': 0.88, 'spatial': 0.95, 'issues': []},
         }
 
@@ -269,26 +293,28 @@ def test_v5_end_to_end_indoor_native_blender_with_qwen_mock_daemon(tmp_path):
         assert packet['qwen_reference']['whitebox_has_priority'] is True
         assert packet['style_bible']['version'] == 'V1' and packet['style_bible']['locked'] is True
         src = ws / packet['source_ref']
-        src.write_text(src.read_text(encoding='utf-8') + '\n# native bpy hero refined\n', encoding='utf-8')
+        src.write_text(src.read_text().replace('#923924','#127881').replace('#4a5c68','#213485'))
 
     def ab_judge_fn(before_views, after_views, meta):
         assert len(before_views) == 4 and len(after_views) == 4
         assert all('reference' not in p for p in [*before_views.values(), *after_views.values()])
-        return BlindABVerdict(winner='after', accepted=True, gain=0.16, geometry=0.91, material=0.90, spatial=0.95, remaining_issues=[])
+        return BlindABVerdict(winner='B', accepted=True, gain=0.16, geometry=0.91, material=0.90, spatial=0.95, remaining_issues=[])
 
-    def independent_judge_fn(deliverable_dir, ir, run_dir, ledger):
-        assert (deliverable_dir / 'scene.blend').is_file()
+    def independent_judge_fn(brief,views,dynamic):
+        assert brief['prompt']==prompt and views and not dynamic
+        assert all(p.suffix=='.png' for p in Path(next(iter(views.values()))).parent.iterdir())
+        ledger=Ledger(run_dir/'ledger.sqlite')
         ledger.record_usage(
             'indoor-judge', role='independent_judge', stage='judge', target_id='final',
             model='mock-llm', effort='high',
             usage={'input_tokens': 7500, 'output_tokens': 1100},
             status='succeeded', elapsed_s=1.8,
         )
-        return {'overall': 0.92, 'passed': True, 'must_pass_rate': 1.0}
+        return {'overall': 0.92, 'passed': True, 'findings':[dict(index=0,passed=True,views=[next(iter(views))],evidence='visible silhouette')]}
 
     cfg = V5Config(
         arm='G',
-        backend='auto',
+        backend='blender',
         qwen_mock=True,
         qwen_steps=2,
         blender_capture_size=[128, 96],
@@ -296,7 +322,7 @@ def test_v5_end_to_end_indoor_native_blender_with_qwen_mock_daemon(tmp_path):
     )
     run_dir = tmp_path / 'run_indoor_blender'
     res = run_v5(run_dir, prompt, cfg, V5Drivers(
-        plan_fn=plan_fn,
+        plan_fn=plan_fn, coarse_hero_fn=sources,
         inspect_fn=inspect_fn,
         author_hero_fn=author_hero_fn,
         ab_judge_fn=ab_judge_fn,

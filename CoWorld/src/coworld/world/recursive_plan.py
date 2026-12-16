@@ -6,11 +6,13 @@ from pydantic import Field
 
 from ..contracts import Strict
 from ..workspace import Failure, write
-from .ir import MAX_DEPTH, ParametricStyle, Prototype, RecursiveNode, WorldIR
+from .ir import SpatialRelation, PrototypeFamily, MAX_DEPTH, ParametricStyle, Prototype, RecursiveNode, WorldIR
 from .massing import ir_conflicts, planned_cameras, save_ir_whitebox
 
 
 class Subdivision(Strict):
+    spatial_relations: list[SpatialRelation] = Field(default_factory=list)
+    prototype_families: list[PrototypeFamily] = Field(default_factory=list)
     prototypes: list[Prototype] = Field(default_factory=list, max_length=16)
     children: list[RecursiveNode] = Field(min_length=1, max_length=24)
     rationale: str = Field(min_length=1)
@@ -58,9 +60,11 @@ def apply_subdivision(
     if len(updated_nodes) > 512:
         raise Failure('invalid_subdivision', 'world IR capacity exceeded (512 nodes)')
 
-    revised = ir.model_copy(update={'prototypes': merged_protos, 'nodes': updated_nodes})
+    revised = ir.model_copy(update={'prototypes': merged_protos, 'nodes': updated_nodes,
+                                    'spatial_relations': ir.spatial_relations + subdivision.spatial_relations,
+                                    'prototype_families': ir.prototype_families + subdivision.prototype_families})
     revised.validate_tree(plan, allow_pending_groups=True)
-    errors = ir_conflicts(revised, plan, {parent.region}, cameras=cameras, support_tol=support_tol)
+    errors = ir_conflicts(revised, plan, cameras=cameras, support_tol=support_tol)
     if errors:
         raise Failure('invalid_subdivision', str(errors[:12]))
     return revised
@@ -188,8 +192,8 @@ def plan_recursively(
             context,
             [],
             Subdivision,
-            validate=lambda d, nid=node_id: apply_subdivision(
-                ir, plan, nid, d, cameras=cameras, support_tol=support_tol
+            validate=lambda d, nid=node_id, current=ir: apply_subdivision(
+                current, plan, nid, d, cameras=cameras, support_tol=support_tol
             ),
         )
         expanded.append(dict(

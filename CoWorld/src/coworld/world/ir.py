@@ -7,8 +7,8 @@ from pydantic import Field, model_validator
 
 from ..contracts import Strict
 from ..workspace import Failure, canonical, digest
-from .prototype import InstanceVariation, PrototypeFamily, diagnose_repetition
-from .spatial import MEDIA_TARGETS, SpatialRelation, boundary_region_pairs
+from .prototype import InstanceVariation, PrototypeFamily, diagnose_repetition as diagnose_repetition
+from .spatial import MEDIA_TARGETS, SpatialRelation, boundary_region_pairs as boundary_region_pairs
 from .style import StyleBible
 
 MAX_DEPTH = 3
@@ -89,7 +89,7 @@ class ParametricStyle(Strict):
 class Prototype(Strict):
     """Reusable asset archetype shared by one or more spatial instances.
 
-    Native Three.js JS or Blender Python source files live in the backend workspace;
+    Native Blender Python source files live in the backend workspace;
     the IR tracks semantics, constraints, interface contract, source reference and sha256.
     """
     id: str = Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')
@@ -162,13 +162,20 @@ class RecursiveNode(Strict):
             raise ValueError(f'cannot subdivide beyond max_depth={MAX_DEPTH}')
         return self
 
+    def effective_size(self):
+        size = [a*b for a,b in zip(self.size, self.scale)]
+        if self.variation:
+            size[0] *= self.variation.width_scale
+            size[1] *= self.variation.height_scale
+        return size
+
     def effective_volumes(self) -> list[Volume]:
         """Return explicit solid/void volumes, or a single default solid matching base/size/yaw for leaves."""
         if self.volumes:
             return list(self.volumes)
         if self.authoring_mode == 'group':
             return []
-        scaled = [self.size[i] * self.scale[i] for i in range(3)]
+        scaled = self.effective_size()
         return [Volume(
             id=f'{self.id}/solid',
             kind='solid',
@@ -181,7 +188,7 @@ class RecursiveNode(Strict):
 
 
 class WorldIR(Strict):
-    """Complete engine-agnostic scene IR shared by Three.js and native Blender backends."""
+    """Complete scene IR for native Blender."""
     style: str = Field(min_length=1)
     interior: bool = False
     coordinate_system: dict = Field(
@@ -219,6 +226,44 @@ class WorldIR(Strict):
             if node.region not in regions:
                 raise Failure('invalid_ir', f'unknown region {node.region} on {node.id}')
             by_id[node.id] = node
+        for region in regions:
+            if not re.fullmatch(r'[a-zA-Z0-9_-]+', region):
+                raise Failure('invalid_ir', 'unsafe region identifier')
+        for proto in protos:
+            if proto in ('parametric_kit', '__init__'):
+                raise Failure('invalid_ir', 'reserved prototype id')
+        if not allow_pending_groups:
+            for node in self.nodes:
+                if node.authoring_mode != 'group' and not any(v.kind=='solid' for v in node.effective_volumes()):
+                    raise Failure('invalid_ir', 'leaf requires a solid')
+                if node.support and node.support not in by_id and node.support not in MEDIA_TARGETS:
+                    raise Failure('invalid_ir','unknown support')
+        seen = set()
+        for motion, tracks in ((True,self.motion_graph),(False,self.camera_graph)):
+            for track in tracks:
+                points = track.get('points')
+                if not isinstance(points,list) or len(points)<(2 if motion else 1):
+                    raise Failure('invalid_ir','invalid trajectory length')
+                for pt in points + ([] if motion else [track.get('target')]):
+                    if not isinstance(pt,list) or len(pt)!=3 or not all(
+                            type(v) in (float,int) and math.isfinite(v) for v in pt):
+                        raise Failure('invalid_ir','invalid trajectory point')
+                frames = track.get('frames',[1+24*i for i in range(len(points))])
+                if not isinstance(frames,list) or len(frames)!=len(points) or any(
+                        type(f)!=int or f<1 or f>100000 for f in frames) or frames!=sorted(set(frames)):
+                    raise Failure('invalid_ir','invalid trajectory frames')
+                if motion:
+                    nid=track.get('node_id')
+                    if not isinstance(nid,str) or nid in seen or len(set(map(tuple,points)))<2:
+                        raise Failure('invalid_ir','invalid motion binding or stationary path')
+                    if not allow_pending_groups and (nid not in by_id or by_id[nid].authoring_mode=='group'
+                            or math.dist(points[0],by_id[nid].base)>.001):
+                        raise Failure('invalid_ir','track must start at a leaf base')
+                    seen.add(nid)
+                else:
+                    fov=track.get('fov',50)
+                    if type(fov) not in (int,float) or not 10<fov<140 or track['target'] in points:
+                        raise Failure('invalid_ir','invalid camera pose')
         children = {n.id: set() for n in self.nodes}
         for node in self.nodes:
             if node.parent == node.region:
@@ -304,67 +349,16 @@ class WorldIR(Strict):
 
 
 class BackendChoice(Strict):
-    backend: Literal['threejs', 'blender']
+    backend: Literal['blender']
     source: Literal['protocol', 'explicit', 'intent_route']
     rationale: str = Field(min_length=1)
     matched_cues: list[str] = Field(default_factory=list)
 
 
-_BLENDER_CUES = (
-    (r'\.blend\b|\bblender\b|\bcycles\b|\beevee\b', 'blender_or_cycles'),
-    (r'\b(h\.?264|mp4|1080p|4k|cinematic\s+render|photoreal(?:istic)?\s+raytrac)', 'offline_video_or_raytrace'),
-    (r'\b(rigged|armature|skeletal|snowboarder|cloth\s+sim|fluid\s+sim|powder\s+spray|smoke\s+sim|volumetric\s+fire)\b', 'rig_or_physics_sim'),
-    (r'骨骼|绑定|布料模拟|流体模拟|写实光追|离线渲染|电影级|\.blend|导出\s*mp4', 'zh_blender_physics_or_raytrace'),
-)
-_THREEJS_CUES = (
-    (r'\b(three\.?js|webgl|web\s*viewer|interactive\s+browser|real-?time\s+web)\b', 'realtime_web'),
-    (r'网页|浏览器|实时交互|three\.?js', 'zh_realtime_web'),
-)
-
-
-def choose_backend(
-    prompt: str,
-    intent=None,
-    *,
-    explicit: str | None = None,
-    protocol_language: str | None = None,
-) -> BackendChoice:
-    """Select native Blender Python or Three.js from prompt/intent, respecting protocol and explicit overrides."""
-    if protocol_language == 'scene_threejs':
-        return BackendChoice(
-            backend='threejs',
-            source='protocol',
-            rationale='Frozen comparison protocol requires scene_threejs.',
-        )
-    if protocol_language in ('scene_blender', 'blender_python'):
-        return BackendChoice(
-            backend='blender',
-            source='protocol',
-            rationale=f'Frozen comparison protocol requires {protocol_language}.',
-        )
-    if explicit in ('threejs', 'blender'):
-        return BackendChoice(
-            backend=explicit,
-            source='explicit',
-            rationale=f'Explicitly requested --backend {explicit}.',
-        )
-    corpus = prompt
-    if intent is not None:
-        items = intent.items if hasattr(intent, 'items') else intent.get('items', [])
-        extras = [i.text if hasattr(i, 'text') else str(i.get('text', '')) for i in items]
-        corpus = '\n'.join([prompt, *extras])
-    blender_hits = [name for pat, name in _BLENDER_CUES if re.search(pat, corpus, re.IGNORECASE)]
-    three_hits = [name for pat, name in _THREEJS_CUES if re.search(pat, corpus, re.IGNORECASE)]
-    if blender_hits and not three_hits:
-        return BackendChoice(
-            backend='blender',
-            source='intent_route',
-            rationale='Prompt requests offline raytracing, physics simulation, rigging, or native .blend/.mp4 delivery.',
-            matched_cues=blender_hits,
-        )
-    return BackendChoice(
-        backend='threejs',
-        source='intent_route',
-        rationale='Defaulting to real-time Three.js backend for interactive 3D world generation.',
-        matched_cues=three_hits,
-    )
+def choose_backend(prompt: str, intent=None, *, explicit=None, protocol_language=None) -> BackendChoice:
+    """Keep legacy protocols distinct from native Blender runs."""
+    if explicit not in (None, 'blender', 'auto') or protocol_language not in (None, 'scene_blender', 'blender_python'):
+        raise Failure('incompatible_backend', 'V5 requires a native Blender protocol')
+    return BackendChoice(backend='blender', source='protocol' if protocol_language else
+                         'explicit' if explicit == 'blender' else 'intent_route',
+                         rationale='V5 publishes editable native Blender scenes.')

@@ -30,21 +30,14 @@ def _plan(regions):
     )
 
 
-def test_backend_routing_respects_protocol_explicit_and_intent():
-    locked = choose_backend('Photorealistic Blender Cycles .blend with snow spray', protocol_language='scene_threejs')
-    assert locked.backend == 'threejs' and locked.source == 'protocol'
-
-    override = choose_backend('A cozy village street', explicit='blender')
-    assert override.backend == 'blender' and override.source == 'explicit'
-
-    auto_blender = choose_backend(
-        'Recreate the snowboarder with rigged character, powder spray simulation, and deliver an editable .blend + 1080p mp4.'
-    )
-    assert auto_blender.backend == 'blender' and auto_blender.source == 'intent_route'
-    assert auto_blender.matched_cues
-
-    auto_three = choose_backend('An interactive courtyard market with stone stalls, lanterns, and warm sunset lighting.')
-    assert auto_three.backend == 'threejs' and auto_three.source == 'intent_route'
+def test_backend_routing_is_native_only():
+    assert choose_backend('A studio').backend == 'blender'
+    assert choose_backend('A street', explicit='blender').source == 'explicit'
+    assert choose_backend('A studio', protocol_language='scene_blender').source == 'protocol'
+    with pytest.raises(Failure):
+        choose_backend('A street', protocol_language='scene_threejs')
+    with pytest.raises(Failure):
+        choose_backend('A studio', explicit='threejs')
 
 
 def test_solid_void_whitebox_indoor_doorway_and_portal(tmp_path):

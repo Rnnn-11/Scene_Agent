@@ -1,0 +1,1 @@
+Return only JSON matching response_schema. Inspect the actual renders in view order against the supplied scene and requirements. Score visible instances, prototypes and regions (region/id) independently on a 0 to 1 scale. Describe concrete visible defects. Omit unsupported targets. Never infer quality from absence of evidence.

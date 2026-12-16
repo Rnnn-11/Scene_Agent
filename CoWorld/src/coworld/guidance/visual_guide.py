@@ -7,6 +7,7 @@ from PIL import Image
 from pydantic import Field
 
 from ..contracts import Strict
+from ..workspace import Failure, canonical, digest, filehash, read, write
 from ..world.style import StyleBible
 from .reference_validator import (
     AdmissionDecision,
@@ -144,14 +145,31 @@ def run_visual_guidance(
         style_fallback=style_fallback,
     )
     target_out = dest / 'target.png'
-    metrics = daemon.edit(
-        image=source_image,
-        prompt=prompt_spec.rendered_prompt,
-        out=target_out,
-        steps=steps,
-        seed=seed,
-        extra_images=extra_images,
-    )
+    # Blender PNG timestamps change on recapture. Bind guidance to actual pixel content.
+    def image_hash(path):
+        with Image.open(path) as image:
+            return [image.size,digest(image.convert('RGB').tobytes())]
+
+    inputs = [source_image,*extra_images]
+    key = digest(canonical([prompt_spec.model_dump(),seed,steps or getattr(daemon,'default_steps',None),
+                            str(getattr(daemon,'weights',None)),getattr(daemon,'mock',None),
+                            [image_hash(path) for path in inputs]]))
+    receipt = dest/'generation.json'
+    if receipt.exists():
+        previous=read(receipt)
+        if previous['key']!=key or not target_out.is_file() or previous['target']!=filehash(target_out):
+            raise Failure('stale_revision','visual guidance inputs or target changed')
+        metrics=previous['metrics']
+    else:
+        metrics = daemon.edit(
+            image=source_image,
+            prompt=prompt_spec.rendered_prompt,
+            out=target_out,
+            steps=steps,
+            seed=seed,
+            extra_images=extra_images,
+        )
+        write(receipt,dict(key=key,target=filehash(target_out),metrics=metrics))
     validation, admission = validate_reference(
         source_image,
         target_out,

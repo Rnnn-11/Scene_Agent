@@ -1,10 +1,10 @@
-"""Offline tests for CoWorld V5 M3: symmetric Three.js & native Blender backends, L4 BVH, masks, and refinement loops."""
+"""Offline tests for CoWorld V5 M3: native Blender, L4 BVH, masks, and refinement loops."""
 import shutil
 from pathlib import Path
 
 import pytest
 
-from coworld.backends import BlenderNativeBackend, ThreeJSBackend, build_inspection_cameras, make_backend
+from coworld.backends import BlenderNativeBackend, build_inspection_cameras, make_backend
 from coworld.guidance import QwenDaemonClient
 from coworld.optimization import (
     BlindABVerdict,
@@ -26,6 +26,16 @@ from coworld.world.ir import (
     StyleBible,
     WorldIR,
 )
+
+
+@pytest.fixture(autouse=True)
+def fixed_order(monkeypatch):
+    monkeypatch.setattr('coworld.optimization.hero_refine.secrets.choice',lambda labels:labels[1])
+
+
+def sources(ir,*_):
+    code = (Path(__file__).parents[1]/'fixtures/v5_builder.py').read_text()
+    return {p.id:code for p in ir.prototypes if p.authoring_mode!='parametric'}
 
 
 def _plan(regions):
@@ -142,25 +152,26 @@ def _sample_indoor_scene():
     return ir, plan
 
 
-def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
+@pytest.mark.skipif(shutil.which('blender') is None, reason='Blender executable not installed')
+def test_blender_outdoor_and_refinement_guards(tmp_path):
     ir, plan = _sample_outdoor_scene()
-    backend = make_backend('threejs')
-    assert isinstance(backend, ThreeJSBackend)
+    backend = make_backend('blender')
+    assert isinstance(backend, BlenderNativeBackend)
 
     # 1. render_proxy
     proxy = backend.render_proxy(ir, plan, tmp_path / 'proxy')
     assert Path(proxy['obj']).is_file() and Path(proxy['review']).is_file()
 
     # 2. compile_parametric + 3. assemble
-    ws = tmp_path / 'ws_three'
-    asm = backend.assemble(ir, plan, ws)
-    assert (ws / 'src/scene.js').is_file()
+    ws = tmp_path / 'ws_outdoor'
+    asm = backend.assemble(ir, plan, ws,sources(ir))
+    assert (ws / 'scene_main.py').is_file()
     assert set(asm.mounted_nodes) == {'house_w', 'pavilion_e', 'tree_n'}
     assert 'central_pavilion' in asm.prototype_refs
 
-    # 4. validate_gates (real `node --check` on every emitted ES module!)
-    gates = backend.validate_gates(ws, tmp_path / 'gates_three', ir=ir)
-    assert gates.passed is True and gates.checks['js_syntax']['status'] == 'pass'
+    # 4. validate_gates
+    gates = backend.validate_gates(ws, tmp_path / 'gates_outdoor', ir=ir)
+    assert gates.passed is True and gates.checks['py_syntax']['status'] == 'pass'
 
     # 5. capture_views_and_masks (checks exterior, indoor ring, and 4-view Hero camera rigs)
     cap_ext = backend.capture_views_and_masks(ws, tmp_path / 'cap_ext', ir=ir)
@@ -170,8 +181,8 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
     assert [c.role for c in cap_hero.cameras] == ['hero_front', 'hero_back', 'hero_side', 'hero_top']
 
     # 6. export_deliverable
-    deliv = backend.export_deliverable(ws, tmp_path / 'deliverable_three')
-    assert deliv.status == 'reopened' and deliv.primary_file == 'workspace/src/scene.js'
+    deliv = backend.export_deliverable(ws, tmp_path / 'deliverable_outdoor')
+    assert deliv.status == 'reopened' and deliv.primary_file == 'scene.blend'
 
     # Stage 4 Hero Refinement safety gates:
     hero_ref = asm.prototype_refs['central_pavilion']['source_ref']
@@ -185,14 +196,14 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
 
     # Gate A: Anti-diffusion rejects unauthorized edit to courtyard_house and restores BOTH files!
     def rogue_author(packet, workspace):
-        (workspace / hero_ref).write_text(orig_hero + '\n// refined\n', encoding='utf-8')
-        (workspace / other_ref).write_text(orig_other + '\n// unauthorized!\n', encoding='utf-8')
+        (workspace / hero_ref).write_text(orig_hero + '\n# refined\n', encoding='utf-8')
+        (workspace / other_ref).write_text(orig_other + '\n# unauthorized!\n', encoding='utf-8')
 
     res_diff = refine_hero_prototype(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'hero_diff',
         prototype_id='central_pavilion', source_ref=hero_ref,
         author_fn=rogue_author,
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.1),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.1),
         quality_map=qm,
     )
     assert res_diff.status == 'reverted_diffusion' and res_diff.reverted is True
@@ -202,13 +213,13 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
 
     # Gate B: Syntax break reverts automatically via validate_gates!
     def broken_syntax_author(packet, workspace):
-        (workspace / hero_ref).write_text('export function build( { broken syntax', encoding='utf-8')
+        (workspace / hero_ref).write_text('def build( { broken syntax', encoding='utf-8')
 
     res_gate = refine_hero_prototype(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'hero_gate',
         prototype_id='central_pavilion', source_ref=hero_ref,
         author_fn=broken_syntax_author,
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.1),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.1),
         quality_map=qm,
     )
     assert res_gate.status == 'reverted_gate' and res_gate.reverted is True
@@ -218,13 +229,13 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
     def valid_author(packet, workspace):
         assert packet['prototype_id'] == 'central_pavilion'
         assert packet['style_bible'] is not None
-        (workspace / hero_ref).write_text(orig_hero + '\n// refined detail pass\n', encoding='utf-8')
+        (workspace / hero_ref).write_text(orig_hero.replace('#923924','#107e86'), encoding='utf-8')
 
     res_ab_no = refine_hero_prototype(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'hero_ab_no',
         prototype_id='central_pavilion', source_ref=hero_ref,
         author_fn=valid_author,
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='before', accepted=False, gain=0.0, remaining_issues=['flat cornice']),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='A', accepted=False, gain=0.0, remaining_issues=['flat cornice']),
         quality_map=qm,
     )
     assert res_ab_no.status == 'reverted_ab' and (ws / hero_ref).read_text(encoding='utf-8') == orig_hero
@@ -233,10 +244,10 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'hero_ab_ok',
         prototype_id='central_pavilion', source_ref=hero_ref,
         author_fn=valid_author,
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.15, geometry=0.88, material=0.86, spatial=0.92),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.15, geometry=0.88, material=0.86, spatial=0.92),
         quality_map=qm,
     )
-    assert res_ab_ok.status == 'accepted' and '// refined detail pass' in (ws / hero_ref).read_text(encoding='utf-8')
+    assert res_ab_ok.status == 'accepted' and '#107e86' in (ws / hero_ref).read_text(encoding='utf-8')
     assert qm.entries['central_pavilion'].geometry.score == 0.88
 
     # Stage 5.5 Boundary Contract: unrelated region pair (west, far_north) MUST be rejected!
@@ -252,35 +263,35 @@ def test_threejs_backend_six_symmetric_methods_and_refinement_guards(tmp_path):
     res_bnd_rogue = coordinate_boundary(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'bnd_rogue',
         region_a='west', region_b='east', prototype_refs=asm.prototype_refs,
-        author_fn=lambda pkt, w: (w / north_ref).write_text('// rogue touch\n', encoding='utf-8'),
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.1),
+        author_fn=lambda pkt, w: (w / north_ref).write_text('# rogue touch\n', encoding='utf-8'),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.1),
     )
     assert res_bnd_rogue.status == 'reverted_diffusion' and north_ref in res_bnd_rogue.unauthorized_files
 
     res_bnd_ok = coordinate_boundary(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'bnd_ok',
         region_a='west', region_b='east', prototype_refs=asm.prototype_refs,
-        author_fn=lambda pkt, w: (w / other_ref).write_text(orig_other + '\n// aligned seam\n', encoding='utf-8'),
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.08, spatial=0.95),
+        author_fn=lambda pkt, w: (w / other_ref).write_text(orig_other.replace('#4a5c68','#156421'), encoding='utf-8'),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.08, spatial=0.95),
     )
-    assert res_bnd_ok.status == 'accepted' and '// aligned seam' in (ws / other_ref).read_text(encoding='utf-8')
+    assert res_bnd_ok.status == 'accepted' and '#156421' in (ws / other_ref).read_text(encoding='utf-8')
 
     # Stage 5 Region Refinement: west can edit courtyard_house, cannot edit far_north!
     cur_west = (ws / other_ref).read_text(encoding='utf-8')
     res_reg_rogue = refine_region(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'reg_rogue',
         region_id='west', prototype_refs=asm.prototype_refs,
-        author_fn=lambda pkt, w: (w / north_ref).write_text('// cross-region leak\n', encoding='utf-8'),
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.1),
+        author_fn=lambda pkt, w: (w / north_ref).write_text('# cross-region leak\n', encoding='utf-8'),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.1),
     )
     assert res_reg_rogue.status == 'reverted_diffusion'
     res_reg_ok = refine_region(
         ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'reg_ok',
         region_id='west', prototype_refs=asm.prototype_refs,
-        author_fn=lambda pkt, w: (w / other_ref).write_text(cur_west + '\n// region west polish\n', encoding='utf-8'),
-        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='after', accepted=True, gain=0.07, material=0.90),
+        author_fn=lambda pkt, w: (w / other_ref).write_text(cur_west.replace('#156421','#2246b1'), encoding='utf-8'),
+        ab_judge_fn=lambda b, a, m: BlindABVerdict(winner='B', accepted=True, gain=0.07, material=0.90),
     )
-    assert res_reg_ok.status == 'accepted' and '// region west polish' in (ws / other_ref).read_text(encoding='utf-8')
+    assert res_reg_ok.status == 'accepted' and '#2246b1' in (ws / other_ref).read_text(encoding='utf-8')
 
 
 @pytest.mark.skipif(shutil.which('blender') is None, reason='Blender executable not installed')
@@ -293,7 +304,7 @@ def test_blender_native_backend_real_indoor_bvh_masks_and_hero_refine(tmp_path):
     ws = tmp_path / 'ws_blender'
     proxy = backend.render_proxy(ir, plan, tmp_path / 'proxy_b')
     assert Path(proxy['obj']).is_file()
-    asm = backend.assemble(ir, plan, ws)
+    asm = backend.assemble(ir, plan, ws,sources(ir))
     assert (ws / 'scene_main.py').is_file() and (ws / 'scene.blend').is_file()
 
     # 4. Real Level-4 Blender BVHTree mesh validation passes for separated desk & chair!
@@ -319,18 +330,18 @@ def test_blender_native_backend_real_indoor_bvh_masks_and_hero_refine(tmp_path):
         ]
     })
     ws_bad = tmp_path / 'ws_blender_bad'
-    backend.assemble(bad_ir, plan, ws_bad)
+    backend.assemble(bad_ir, plan, ws_bad,sources(ir))
     bad_gates = backend.validate_gates(ws_bad, tmp_path / 'gates_bad', ir=bad_ir)
     assert bad_gates.passed is False
     assert bad_gates.l4_mesh_check['status'] == 'failed'
     assert any(c['kind'] == 'l4_mesh_overlap' for c in bad_gates.l4_mesh_check['conflicts'])
 
-    # Adding SpatialRelation(contained_in) legally exempts chair tucked under desk at Level 4!
+    # Containment cannot excuse a real intersection.
     exempt_ir = bad_ir.model_copy(update={
         'spatial_relations': [SpatialRelation(subject='chair_01', relation='contained_in', target='desk_01')]
     })
     exempt_gates = backend.validate_gates(ws_bad, tmp_path / 'gates_exempt', ir=exempt_ir)
-    assert exempt_gates.passed is True and exempt_gates.l4_mesh_check['conflicts'] == []
+    assert not exempt_gates.passed and exempt_gates.l4_mesh_check['conflicts']
 
     # Full Stage 4 Hero Refinement on real Blender + mock Qwen daemon (verifying Qwen never leaks to Blind A/B!).
     chair_ref = asm.prototype_refs['studio_chair']['source_ref']
@@ -341,13 +352,13 @@ def test_blender_native_backend_real_indoor_bvh_masks_and_hero_refine(tmp_path):
         seen_judge_paths.extend(before_views.values())
         seen_judge_paths.extend(after_views.values())
         assert all('reference' not in p for p in seen_judge_paths)
-        return BlindABVerdict(winner='after', accepted=True, gain=0.12, geometry=0.89, material=0.87, spatial=0.94)
+        return BlindABVerdict(winner='B', accepted=True, gain=0.12, geometry=0.89, material=0.87, spatial=0.94)
 
     with QwenDaemonClient(mock=True, steps=2) as daemon:
         hero_out = refine_hero_prototype(
             ir=ir, plan=plan, backend=backend, workspace=ws, work_dir=tmp_path / 'hero_blender',
             prototype_id='studio_chair', source_ref=chair_ref,
-            author_fn=lambda pkt, w: (w / chair_ref).write_text(orig_chair + '\n# refined native bpy chair\n', encoding='utf-8'),
+            author_fn=lambda pkt, w: (w / chair_ref).write_text(orig_chair.replace('#923924','#226644'), encoding='utf-8'),
             ab_judge_fn=judge_real_only,
             daemon=daemon,
         )

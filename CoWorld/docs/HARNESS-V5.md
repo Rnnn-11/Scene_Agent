@@ -1,173 +1,89 @@
-# CoWorld V5：通用分层多模态双引擎 Harness 方案（定稿）
+# CoWorld V5 原生 Blender 工作流
 
-> **通用性铁律**：遵循仓库根 [AGENTS.md](../../AGENTS.md) 约束——严禁在核心规划、建模、白模校验、巡检、动态取证与对照框架中写死单道题目或单一场景/建筑风格假设。
+`coworld generate` 默认进入 V5。建模使用 `bpy`，渲染使用 Cycles，主交付文件为可编辑的 `scene.blend`。V5 无需 Node、Chrome 或 Three.js。显式指定 `--v3`、`--v4` 可重放历史工作流。原官方协议绑定历史引擎，V5 的独立 Blender 报告不能用来宣称原协议的对照胜负。
 
----
+## 准备与验证
 
-## 一、五层核心架构（L0–L4）
+从 CoWorld 目录运行。需要 Python 3.13、Blender、Linux 和支持用户及网络命名空间的 bubblewrap。生产调用另需可用的 Codex CLI。图像引导组使用本地 Qwen-Image-Edit 权重。离线测试将模型替换为测试驱动，实际运行 Blender。
 
-```text
-┌─────────────────────────────────────────────────────┐
-│                User Prompt                          │
-└───────────────────────┬─────────────────────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│ L0  Director · 全局决策层                            │
-│ Intent / ScenePlan / BackendChoice / StyleBible V0→1│
-└───────────────────────┬─────────────────────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│ L1  World IR · 世界表示层（唯一结构真源）              │
-│ Region / PrototypeFamily / Prototype / Instance     │
-│ Solid / Void / SpatialRelation / Terrain / Motion   │
-│ Materials / CameraGraph / Acceptance / Provenance   │
-└───────────────────────┬─────────────────────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│ L2  Agent System · 生成与自适应优化层                 │
-│ RecursivePlanner / Builder / Reviewer / Coordinator │
-│ Qwen-Image-Edit / ReferenceValidator / WorldModel   │
-│ QualityMap / Two-Stage Priority Scheduler           │
-└───────────────────────┬─────────────────────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│ L3  Scene Backend · 对称引擎执行层                    │
-│    Three.js Adapter          Blender Adapter        │
-│    JavaScript / WebGL        Python / bpy           │
-└───────────────────────┬─────────────────────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│ L4  Evidence & Evaluation · 证据与独立评价层          │
-│ Gates / Masks / Repetition / A/B / GlobalBest       │
-│ TemporalEvidence / TokenLedger / IndependentJudge   │
-└─────────────────────────────────────────────────────┘
+```bash
+python -m pip install -e '.[test]'
+blender --version
+bwrap --version
+coworld generate --ablation C --prompt 'A furnished studio' --run studio-01 --prepare-only
+coworld status --run studio-01
+python -m pytest -q --import-mode=importlib -m 'not live' tests/unit/test_v5*.py
 ```
 
----
+`--prepare-only` 只冻结输入。获得实际调用授权后，可使用同一配置和 `generate --run studio-01 --resume --live` 继续。注册案例使用 `--case`，程序核对历史内容哈希，保留原题、全部必选项、尺寸和约束。用原题做 Blender 诊断不改变历史协议。指定不兼容的协议语言会失败。
 
-## 二、完整生成与优化流程（Stage 0 – Stage 7）
+## 各组的执行差异
 
-```text
-Stage 0  Intent 原文锚定 + BackendChoice (Three.js vs 原生 Blender Python)
-            │
-Stage 1  ScenePlan + StyleBible V0（初版风格规范，防粗模阶段风格分裂）
-            ├── 自适应递归空间分解 (L0→L1→L2→按需L3, 工程护栏 max_depth=3)
-            ├── 三级原型结构: PrototypeFamily → Prototype (A/B/C) → Instance (+ VariationSpec)
-            ├── 一阶段初始 Hero 选择（语义重要性 + 实例覆盖 + 空间位置；动态数量，永不降级动态原型）
-            └── Solid / Void + SpatialRelation 白模验证 (Level 1 AABB → Level 2 OBB → Level 3 组合+关系豁免)
-            │
-Stage 2  全局粗模建模与组装
-            ├── parametric 家族 → 对称后端 compile_parametric() 确定性编译多风格模块 + 重复度诊断
-            ├── hero_code / motion_code 原型 → 初版手写代码（守白模边界）
-            └── assemble() + 工程门禁 + 多视角渲染 + instance_mask 导出
-            │
-Stage 3  Qwen 全局风格锚定 + 初始 QualityMap
-            ├── 渲染初版 3D 粗模主视角 → Qwen-Image-Edit 生成 style_anchor.png
-            ├── ReferenceValidator 准入审查（不伪造深度/掩码，缺失证据标 unverified）
-            ├── 锁版 StyleBible V1
-            └── 生成初始 QualityMap + 二阶段 Hero 优先级重算（允许后排等薄弱对象动态升级为 Hero）
-            │
-Stage 4  Hero / Motion 原型多视角精修
-            ├── 输入: 当前源码 + 白模约束 + StyleBible V1 + 邻居信息 + 真实正/背/侧/顶四视角 + Qwen 目标图
-            ├── ReferenceValidator 五级准入 (Geometry+Appearance / Appearance / Material / Lighting / Rejected)
-            └── Level 4 真实网格/BVH复验 + 真实 3D 双盲 A/B → 更新 QualityMap
-            │
-Stage 5  QualityMap 驱动的自适应区域优化
-            ├── 证据不足 (unverified) → 先零 Token 补拍多视角，确认缺陷后再精修
-            ├── 按收益排序选择薄弱区域/原型 → 真实场景上下文 Qwen Render-to-Edit → 受限精修 → 真实 3D A/B
-            └── 满足四种停止条件之一退出（target_reached / converged / evidence_exhausted / repair_exhausted）
-            │
-Stage 5.5 跨区域协调（Boundary Contract）
-            └── 仅向 WorldIR.spatial_relations 显式声明跨区关系的相邻区对授予临时联合编辑权限
-                → 联合空间检查 → 修复接缝/连贯性 → 双区与整场复验
-            │
-Stage 6  L0 整场最终优化、通用动态取证、Global Best 与原生交付 (Three.js / 原生 .blend)
-            │
-Stage 7  隔离外层独立盲评（强制执行，绝不回传修复或混入 Qwen/内部图）+ Experiment Report
+| 组 | 新增的步骤 |
+| --- | --- |
+| C | 纯代码建模、工程门禁、渲染与独立评价 |
+| D | 全局参考准入、从参考图取色并锁定风格、全局编辑候选 |
+| E | Hero 与动态原型的多视角精修 |
+| F | 具备独占源码的区域精修 |
+| G | 按实测覆盖和缺陷调整优先级、补拍与修复、跨区联合编辑 |
+
+默认组为 G。D 至 G 启动前检查 `--qwen-weights` 目录中的 `model_index.json`，可用 `--qwen-python` 指定推理环境。`--qwen-mock` 显式标记离线图像替身，**仍会在搭配 CLI 的 `--live` 时调用 Codex**。纯离线端到端验证应使用上述 pytest 命令。参考没有通过准入时保留拒绝记录，后续编辑只使用准入允许的证据。
+
+## 从原文到交付
+
+1. **意图与规划**。逐条检查原文引文及字符偏移。递归规划器按组细分，检查区域、父子关系、原型族、实体、通道、地形支撑和相机路径。显式体积使用绝对世界坐标，默认实体使用实例尺寸、缩放和变体。坐标系为右手、+Y 向上、米制。
+2. **组装与隔离**。参数化模块由编译器生成，定制原型必须提供源码。模块导出 `build(instance_spec, collection, root_origin)`，返回挂在 `root_origin` 下的锚点，每个网格标记 `coworld_id`。实例输入的尺寸已计入缩放。生成代码只在隔离进程内执行，输入只读，临时输出单独挂载，网络和宿主凭证隔离。源码、IR、worker 与成品哈希用于判断重建。缺少 Blender 或隔离能力时直接失败。
+3. **重开与取证**。独立进程重开场景，检查预期节点、评估后网格、BVH、实体边界、贴地、通道和净空。`contained_in` 与 `passes_through` 无法豁免真实实体穿插。每个网格有独立的掩码编码，同一实例的像素按视角汇总。单视角对象至少 512 像素、构件至少 64 像素。对低覆盖实例补拍，仍不足的证据标记为 `unverified`。巡检只能提供评分和缺陷，原型和区域采用最弱实例的有效视角数。
+4. **时序**。`camera_graph` 使用 `points`、固定 `target` 和可选 `fov`。`motion_graph` 绑定叶节点 `node_id`，首点为原始底座位置。两者均可指定严格递增的整数 `frames`，默认从第 1 帧起每隔 24 帧插值。重开后在关键帧和相邻关键帧的中间帧采样真实画面、网格中心位移、相机位置和净空。采样结果只证明所测时刻。
+5. **候选选择**。每次编辑在独立副本上执行，按文件白名单、网格和材质指纹、灯光、轨迹与整场门禁复核。区域共享原型受保护，跨区候选需要对应的空间关系和双向邻接。A/B 使用随机顺序、相同机位和去元数据的真实渲染。空改、相同画面、回归、失败或无明确胜者均保持父版本。
+6. **交付和终评**。重新打开交付副本并生成最终图集。独立评委的输入限于匿名原题、重开渲染和时序事实。每个必选项需要结论、理由和存在的图像编号。分数须在 0 到 1 之间。空评语、漏项、重复索引、伪造证据或矛盾结论会阻断评分。程序接口设置 `external_final=True` 时状态为 `submitted`，不产生模型评分。
+
+## 恢复与审计
+
+模型调用按顺序执行。V5 使用 `track_only`，总 Token 为输入与输出之和，缓存和推理分别属于对应子集。缺失用量记为 `unknown`，供应商成本记为 `not_obtained`。调用失败或超时保留已返回的用量，同一调用键只记一次。未确认的调用保留 pending 记录，禁止自动重发。递归深度、补拍、失败修复及自适应轮次都有工程上限。V5 不接受 `--max-calls`。
+
+| 运行目录中的路径 | 用途 |
+| --- | --- |
+| `v5-config.json`、`v5-state.json` | 冻结配置、输入指纹、累计耗时、阶段和当前版本 |
+| `receipts/`、`versions/` | 内容寻址的任务回执、快照和场景版本 |
+| `world/` | 规划、IR、白模和重复度诊断 |
+| `reference/`、`optimization/`、`inspection/` | 内部参考、候选、盲评回执及巡检 |
+| `deliverable/scene.blend`、`deliverable/manifest.json` | 可编辑场景、配套源码及文件哈希 |
+| `atlas/`、`quality.json` | 重开渲染、掩码、时序证据与覆盖状态 |
+| `usage_ledger.jsonl`、`usage_summary.json` | 调用明细与按角色、阶段汇总的用量 |
+| `independent/verdict.json`、`experiment-report.json` | 终评与独立 Blender 运行报告 |
+
+使用 `--resume` 恢复时校验配置、模板、Blender worker、版本与成品哈希。变更这些输入应使用新运行名。历史快照和内部参考不会作为终评附件。
+
+## 离线验收记录
+
+2026-12-16 在 `feat/coworld-v5-recursive` 当前工作树分批执行，使用 Python 3.13.12、Blender 2.82 和 bubblewrap 0.4.0。按测试用例去重后 **195 项通过**。未运行 live 标记的测试，未调用真实 Codex、Qwen 或小米服务。模型返回值用于测试控制流，不计入正式对照。
+
+| 范围 | 通过 | 核验内容 |
+| --- | ---: | --- |
+| V5 | 36 | 室内外重开、Cycles、225 个共享网格实例、低覆盖补拍与清单、动态采样、越权编辑、匿名评审、C 至 G 分组、崩溃续跑和重复恢复 |
+| 其余单测及三组历史实验脚本 | 113 | 包含恢复、预览及独立评审恢复 |
+| 旧版集成 | 41 | 首批通过 39 项，两项轨迹测试超时，指定本机 Chrome 后单独复测均通过 |
+| Native 授权 | 5 | 锁定的独立 Python 环境、模拟凭据、串行及失败处理 |
+
+V5 测试使用前文命令。最终图集逐实例与构件记录覆盖，交付清单的 `unverified` 列出补拍后仍未达标的实例 ID 或 `实例 ID/构件 ID`。另在 CLI 直接验证了默认 V5 的准备、状态查询和再次准备，恢复前后的 JSON 输出完全一致。
+
+室外回归用例在同一台相机下验证墙面材质修改。两张图均为 Blender 实际渲染，仅用于确认可见改动和视角一致性。
+
+| 修改前 | 修改后 |
+| --- | --- |
+| ![墙面修改前](assets/v5/hero-before.png) | ![墙面修改后](assets/v5/hero-after.png) |
+
+以下命令仅用于历史回归。将 `NATIVE` 指向版本 `42677226a856f645304439f7f28a0529cfa028f5` 的本地检出，使用已安装的历史依赖。缺少默认的 Native 路径时，预览测试会跳过。本次显式指定了下列路径并复测通过。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/../experiments/official-canal"
+export PUPPETEER_EXECUTABLE_PATH="$(readlink -f "$(command -v google-chrome)")"
+export C3D_RUNTIME_JS="$NATIVE/harness/runtime_js"
+export CANAL_TEST_LIB="$NATIVE/harness/codeverse3d/languages/scene_threejs/starter/src/lib"
+python -m pytest -q -rs --import-mode=importlib -m 'not live' tests/unit \
+    --ignore-glob='*test_v5*' ../experiments/official-canal/test_{continue_v3,preview_pair,resume_judge}.py
+python -m pytest -q --import-mode=importlib -m 'not live' tests/integration
+python -m pytest -q --import-mode=importlib tests/integration/test_capture.py -k trajectory
+PYTHONPATH="$NATIVE/harness" "$NATIVE/.venv/bin/python" ../experiments/official-canal/test_native_auth.py
 ```
-
----
-
-## 三、核心契约与 10 项关键设计
-
-### 1. 统一 `WorldIR` 与后端产物边界（`world/ir.py`）
-- **IR 管理**：`Intent`、`ScenePlan`、`CoordinateSystem`、`Terrain`、`Environment`、`StyleBible`、`Regions`、`PrototypeFamilies`、`Prototypes`（语义、接口契约、`source_ref`、`source_sha256`）、`Instances`（含 `transform`、`solid/void`、`support`、`material_variant`、`variation`、`editable`）、`Materials`、`SpatialRelations`、`MotionGraph`、`CameraGraph`、`AcceptanceCriteria`、`Provenance`。
-- **后端管理**：Hero / Motion 的原生 Three.js JavaScript 或 Blender Python (`bpy`) 源码属于后端原生产物，IR 仅保存其语义、空间约束、接口、源码路径引用与内容哈希，避免 IR 退化为文件路径表。
-
-### 2. `SpatialRelation` 合法豁免与四级几何校验（`world/spatial.py`, `world/massing.py`）
-- 9 类通用空间关系：`supported_by`、`attached_to`、`embedded_in`、`contained_in`、`crosses`、`floats_on`、`adjacent_to`、`passes_through`、`clearance_from`。
-- 支持显式参数（如 `floats_on` 的 `allowed_immersion_m: [0.1, 0.35]`、`crosses` 的 `allowed_regions`、`clearance_from` 的 `min_clearance_m`），避免将船入水、树扎根、门窗嵌墙、地基入土、桥跨多区、椅入桌下误判为非法穿模。
-- **四级验证**：Level 1（AABB 快速筛选）→ Level 2（OBB 旋转包围盒）→ Level 3（组合 Solid/Void + `SpatialRelation` 规则）→ Level 4（精模生成后由后端引擎原生网格/射线/BVH 复验）。
-
-### 3. 三级原型结构与确定性重复度诊断（`world/prototype.py`）
-- `PrototypeFamily → Prototype (A/B/C) → Instance`，每个实例支持 7 维 `InstanceVariation`（几何尺度/楼层、屋顶形态、立面开窗、材质色板、风化磨损、构件装饰、室内暗示）与确定性种子。
-- `diagnose_repetition()` 纯确定性检查相邻同类实例的轮廓、屋顶、材质与开窗相似度，零 Token 发现“复制粘贴感”并写入 `QualityMap`。
-
-### 4. 两阶段 Hero 优先级与动态升级（`optimization/priority.py`）
-- **阶段 1（规划阶段，尚无渲染）**：基于 `语义/需求重要性 + 原型实例覆盖 + 空间位置 + 动态标记` 选择初始 Hero，数量随场景复杂度动态决定，永不因配额降级 `motion_code`。
-- **阶段 2（粗模渲染后）**：结合真实像素覆盖与巡检缺陷重算：
-  `Priority = 0.25*req + 0.20*visual_defect + 0.15*multiview_vis + 0.15*instance_coverage + 0.15*spatial_undercoverage + 0.10*motion_importance`
-  允许后排建筑等低覆盖薄弱对象在发现质量缺陷后动态升级为 Hero。
-
-### 5. 诚实的 `ReferenceValidator`（M2，`guidance/reference_validator.py`）
-- **严禁伪造几何证据**：Qwen-Image-Edit 输出通常仅为 RGB 图，无可靠深度/实例掩码时必须明确标记为 `unverified`，仅在具备可靠几何证据时验证深度与轮廓一致性。
-- 默认语义：**Qwen 指导外观、材质与细节；白模始终拥有结构约束最高优先级**。
-- 五级准入：`Geometry + Appearance` / `Appearance Only` / `Material Only` / `Lighting Only` / `Rejected`（自动回退 Code-only），完整归档 `source.png / target.png / instance_mask.png / depth.png / prompt.json / validation.json / admission.json`。
-
-### 6. 多视角 Hero 精修输入 & 7. 两阶段 `StyleBible`（`world/style.py`）
-- Hero 精修默认输入：`当前源码 + 白模约束 + StyleBible V1 + 邻居信息 + 真实正/背/侧/顶四视角 + Qwen 目标图`。
-- `StyleBible` 包含 10 项规范（建筑语系、几何词汇、材质谱、色板、光照、天气、细节密度、做旧风化、植被、禁用特征），阶段 1 出 `V0`，阶段 3 经准入锚点图锁版为 `V1`。
-
-### 8. 阶段 5.5 跨区域协调 & 9. 持续 `QualityMap`（`optimization/quality_map.py`）
-- `QualityMap` 严格区分 **`unverified` 与低分**；证据不足的对象先零 Token 补拍再判断缺陷。
-- **四种显式停止原因**（防止无限循环，且非达标停止绝不自动判通过，必须保留未解决问题清单）：
-  - `target_reached`：关键维度达标且无未解决硬问题；
-  - `converged`：连续两轮有效增益低于阈值；
-  - `evidence_exhausted`：补拍达到上限仍无法获得新证据；
-  - `repair_exhausted`：同一缺陷反复修复失败。
-
-### 10. 双引擎公平性分轨
-- 官方 3DCodeVerse Harness 对照：严格锁定 **Three.js vs Three.js**；
-- 多后端通用性验证：Three.js + 原生 Blender Python 分别独立报告；
-- 写实离线渲染轨道：Blender 对标同级别离线渲染基线。
-
----
-
-## 四、Token-Only 记账协议（彻底取消调用次数预算）
-
-V5 默认启用 `budgets.mode = "track_only"`：
-- **取消**：模型调用次数上限、Token 消耗上限、终评调用次数预留、固定 Hero 数量上限（独立终评强制执行）。
-- **保留**：递归最大深度（`max_depth=3`）、同类错误防死循环重试上限、质量收敛停止条件，以及历史 V3/V4 冻结实验的向后兼容。
-- **统一账本导出**（保留 `ledger.sqlite`，自动导出同目录 `usage_ledger.jsonl` 与 `usage_summary.json`）：
-  - 每次调用记录：`role`（`coworld` / `native` / `independent_judge`）、`stage`、`target_id`、`model`、`effort`、`input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_tokens`、`total_tokens`、`elapsed_s`、`status`。
-  - 记账硬规则：
-    1. `total_tokens = input_tokens + output_tokens`（`cached_input_tokens` 与 `reasoning_tokens` 为子集，严禁重复计入）；
-    2. 中断恢复、缓存复用按唯一调用 `key` 幂等更新，严禁重复记账；
-    3. 缺失用量显式标记为 `"unknown"`，禁止伪造记为 `0`；
-    4. CoWorld、Native、独立评委统一记录并按角色分别汇总。
-
----
-
-## 五、消融实验设计（首批四组，不预设胜负）
-
-| 组别 | 系统配置 | 核心验证目标 |
-|---|---|---|
-| **A** | 3DCodeVerse Native（重新冻结独立生成） | 原生基线（历史 0.8430 仅保留作诊断参考） |
-| **C** | V5 纯代码（递归规划 + Solid/Void + SpatialRelation + 三级原型） | 结构化规划与原型复用机制收益 |
-| **E** | C + 全局风格锚定 + Hero Render-to-Edit | 多模态上下文视觉引导收益 |
-| **G** | 完整 V5（E + 区域优化 + QualityMap + 阶段 5.5 跨区协调） | 质量闭环与跨区协调收益 |
-
-> 实验原则：不预设 `G > E > C > A` 必然成立，如实记录每一组得分、12 项必选通过率、前后排质量差、可达区域完整率、建筑重复度、几何冲突率、动态通过率、Qwen 准入率、参考修改成功率、候选保留率及完整 Token / GPU / 墙钟耗时，允许发现无收益或负收益机制。
-
----
-
-## 六、分阶段实施里程碑（M1 – M5）
-
-| 里程碑 | 状态 | 核心内容 |
-|---|---|---|
-| **M1** | ✅ 已完成 (`726db4e`) | `WorldIR` 基础 + 递归规划 + Solid/Void 白模 + 清理 6 处单题特化 |
-| **M1.5** | ✅ 已完成 (`c09b1d6`) | 彻底解除隐含次数预算 & Token-Only 全明细记账 + `SpatialRelation` + `PrototypeFamily` 与重复度诊断 + `StyleBible V0/V1` + `QualityMap` 与两阶段 `Priority` |
-| **M2** | ✅ 已完成 (`c271033`) | `Qwen-Image-Edit` 常驻服务 + 诚实 `ReferenceValidator` + 多模态参考归档 + `WorldModelGuide` 扩展接口 |
-| **M3** | ✅ 已完成 (`2b927a3`) | Three.js / 原生 Blender Python 对称 6 接口后端 + 实例掩码与多视角巡检 + Hero / Region / Boundary 精修 |
-| **M4** | ✅ 已完成 | 完整流水线与自动恢复 + 双后端跨场景端到端离线回归 |
-| **M5** | 🔄 待实测 | 小米服务器实测与 A / C / E / G 客观消融实验 |

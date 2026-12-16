@@ -69,11 +69,10 @@ def boundary_region_pairs(ir) -> list[dict]:
         elif rel.target in known_regions:
             regions.add(rel.target)
         regions.update(rel.allowed_regions)
-        ordered = sorted(regions)
-        for i in range(len(ordered)):
-            for j in range(i + 1, len(ordered)):
-                pair = (ordered[i], ordered[j])
-                pairs.setdefault(pair, []).append(rel.id)
+        owner = by_id[rel.subject].region
+        for other in regions - {owner}:
+            pair = tuple(sorted((owner,other)))
+            pairs.setdefault(pair,[]).append(rel.id)
     return [
         {'regions': [a, b], 'relation_ids': sorted(set(rel_ids))}
         for (a, b), rel_ids in sorted(pairs.items())

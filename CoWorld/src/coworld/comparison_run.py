@@ -137,8 +137,16 @@ def _model_log(run, cell):
         usage = extract_codex_usage(events_file.read_text().splitlines()) if events_file.is_file() else None
         rec_path = inv_path.with_name("receipt.json")
         key = read(rec_path).get("key") if rec_path.is_file() else None
+        pending = inv_path.with_name("pending.json")
+        key = key or inv.get("key") or (read(pending).get("key") if pending.is_file() else None)
         key = key or digest(canonical([rel, inv.get("prompt_sha256"), inv.get("started_at")]))
-        status = "succeeded" if inv.get("exit") == 0 else ("uncertain" if inv.get("status") == "uncertain" else "failed")
+        if not usage or usage.get("total_tokens") is None:
+            usage = inv.get("usage") or usage
+        status = inv.get("status")
+        if status not in ("failed", "succeeded", "uncertain"):
+            status = "uncertain" if inv.get("exit") is None else ("succeeded" if inv["exit"] == 0 else "failed")
+        if inv.get("exit") not in (None,0):
+            status = "failed"
         ledger.record_usage(
             key,
             role=role,

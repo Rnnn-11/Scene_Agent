@@ -123,6 +123,7 @@ class CodexAgent:
         pending = log / "pending.json"
         if pending.exists():
             raise Failure("reconcile_required", f"Unresolved model invocation: {pending}")
+        version = subprocess.check_output(["codex", "--version"], text=True).strip()
         if ledger:
             ledger.reserve_agent(key, self.cfg.get("token_reserve", 32000), self.limits, metadata=meta)
         argv = [
@@ -159,7 +160,7 @@ class CodexAgent:
             started = time.monotonic()
             invocation = dict(started_at=datetime.now(timezone.utc).isoformat(), stage=stage, model=self.cfg["model"],
                 effort=self.cfg["effort"], prompt_sha256=digest(prompt.encode()),
-                version=subprocess.check_output(["codex", "--version"], text=True).strip(),
+                version=version, key=key,
                 images=[i.name for i in images], image_sha256=image_hashes,
                 status="running", actual_model="unverified", billing_receipt="not_obtained")
             if self.cfg.get("shell_tool") is False:
@@ -171,10 +172,11 @@ class CodexAgent:
                                        stderr=stderr, timeout=self.cfg["timeout_s"])
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError) as exc:
                 elapsed = time.monotonic() - started
-                write(log / "invocation.json", {**invocation, "status": "uncertain",
+                partial = extract_codex_usage((log / "events.raw.jsonl").read_text(errors="replace").splitlines())
+                write(log / "invocation.json", {**invocation, "status": "uncertain", "usage": partial,
                                                "error_type": type(exc).__name__, "elapsed_s": elapsed})
                 if ledger:
-                    ledger.settle_agent(key, None, "uncertain", usage=None, metadata={**meta, "elapsed_s": elapsed})
+                    ledger.settle_agent(key, partial["total_tokens"], "uncertain", usage=partial, metadata={**meta, "elapsed_s": elapsed})
                 raise
             (log / "stderr.txt").write_text(re.sub(
                 r"(sk-[\w-]+|Bearer [^ ]+)", "[redacted]", (log / "stderr.txt").read_text()))
@@ -204,7 +206,7 @@ class CodexAgent:
                 {
                     **invocation,
                     "exit": p.returncode,
-                    "status": "returned",
+                    "status": "failed",
                     "elapsed_s": elapsed,
                     "usage": {
                         k: ("unknown" if v is None else v)
@@ -220,19 +222,26 @@ class CodexAgent:
                 raise Failure(
                     "corrupt_artifact", "an attachment changed during the call"
                 )
-            if p.returncode or not out.exists():
+            if p.returncode or not out.exists() or any(e.get("type")=="turn.failed" for e in events):
                 if ledger:
                     ledger.settle_agent(
                         key,
                         tokens,
-                        "uncertain" if tokens is None else "failed",
+                        "failed",
                         usage=usage_summary,
                         metadata={**meta, "elapsed_s": elapsed},
                     )
                 raise Failure(
                     "blocked_live", f"Codex {stage} failed; see {log}/invocation.json"
                 )
-            result = json.loads(out.read_text()) if schema else out.read_text()
+            try:
+                result = json.loads(out.read_text()) if schema else out.read_text()
+                if not schema and not result.strip():
+                    raise ValueError("blank answer")
+            except (OSError, ValueError) as exc:
+                if ledger:
+                    ledger.settle_agent(key,tokens,"failed",usage=usage_summary,metadata={**meta,"elapsed_s":elapsed})
+                raise Failure("invalid_response",stage) from exc
             write(log / "result.json", result)
             edited = (
                 {
@@ -260,5 +269,6 @@ class CodexAgent:
                 ledger.settle_agent(
                     key, tokens, "succeeded", usage=usage_summary, metadata={**meta, "elapsed_s": elapsed}
                 )
+            write(log / "invocation.json", {**read(log / "invocation.json"),"status":"succeeded"})
             pending.unlink(missing_ok=True)
             return result

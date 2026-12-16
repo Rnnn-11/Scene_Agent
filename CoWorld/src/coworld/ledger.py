@@ -20,7 +20,7 @@ def is_track_only(limits) -> bool:
     """Return True when budget accounting is token-only without call/token caps."""
     if not isinstance(limits, dict):
         return False
-    return bool(limits.get("track_only") or limits.get("mode") == "track_only")
+    return bool(limits.get("track_only") or limits.get("budget_mode", limits.get("mode")) == "track_only")
 
 
 def _opt_int(value):
@@ -37,7 +37,7 @@ def _single_usage(entry: dict) -> dict:
     cached = _opt_int(entry.get("cached_input_tokens"))
     if cached is None and isinstance(entry.get("input_tokens_details"), dict):
         cached = _opt_int(entry["input_tokens_details"].get("cached_tokens"))
-    reasoning = _opt_int(entry.get("reasoning_tokens"))
+    reasoning = _opt_int(entry.get("reasoning_tokens", entry.get("reasoning_output_tokens")))
     if reasoning is None and isinstance(entry.get("output_tokens_details"), dict):
         reasoning = _opt_int(entry["output_tokens_details"].get("reasoning_tokens"))
     # Total tokens strictly equals input + output; cached and reasoning are subsets.
@@ -96,7 +96,7 @@ def extract_codex_usage(events) -> dict:
                 continue
         if (
             isinstance(item, dict)
-            and item.get("type") == "turn.completed"
+            and item.get("type") in ("turn.completed","turn.failed")
             and isinstance(item.get("usage"), dict)
         ):
             usages.append(item["usage"])
@@ -303,11 +303,11 @@ class Ledger:
                     target_id=COALESCE(excluded.target_id, usage_events.target_id),
                     model=COALESCE(excluded.model, usage_events.model),
                     effort=COALESCE(excluded.effort, usage_events.effort),
-                    input_tokens=excluded.input_tokens,
-                    cached_input_tokens=excluded.cached_input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
-                    total_tokens=excluded.total_tokens,
+                    input_tokens=COALESCE(excluded.input_tokens,usage_events.input_tokens),
+                    cached_input_tokens=COALESCE(excluded.cached_input_tokens,usage_events.cached_input_tokens),
+                    output_tokens=COALESCE(excluded.output_tokens,usage_events.output_tokens),
+                    reasoning_tokens=COALESCE(excluded.reasoning_tokens,usage_events.reasoning_tokens),
+                    total_tokens=COALESCE(excluded.total_tokens,usage_events.total_tokens),
                     elapsed_s=COALESCE(excluded.elapsed_s, usage_events.elapsed_s),
                     status=excluded.status,
                     updated_at=excluded.updated_at""",
@@ -361,11 +361,11 @@ class Ledger:
                     target_id=COALESCE(excluded.target_id, usage_events.target_id),
                     model=COALESCE(excluded.model, usage_events.model),
                     effort=COALESCE(excluded.effort, usage_events.effort),
-                    input_tokens=excluded.input_tokens,
-                    cached_input_tokens=excluded.cached_input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
-                    total_tokens=excluded.total_tokens,
+                    input_tokens=COALESCE(excluded.input_tokens,usage_events.input_tokens),
+                    cached_input_tokens=COALESCE(excluded.cached_input_tokens,usage_events.cached_input_tokens),
+                    output_tokens=COALESCE(excluded.output_tokens,usage_events.output_tokens),
+                    reasoning_tokens=COALESCE(excluded.reasoning_tokens,usage_events.reasoning_tokens),
+                    total_tokens=COALESCE(excluded.total_tokens,usage_events.total_tokens),
                     elapsed_s=COALESCE(excluded.elapsed_s, usage_events.elapsed_s),
                     status=excluded.status,
                     updated_at=excluded.updated_at""",
@@ -440,6 +440,7 @@ class Ledger:
         }
         summary = {
             "schema_version": 1,
+            "billing_status": "not_obtained",
             "accounting_rules": {
                 "total_tokens": "input_tokens + output_tokens",
                 "subset_fields": ["cached_input_tokens", "reasoning_tokens"],

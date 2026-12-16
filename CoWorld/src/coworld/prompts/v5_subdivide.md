@@ -1,0 +1,1 @@
+Return only subdivision JSON matching response_schema. Honor the original prompt, mandatory items, prototypes and spatial relations. Place children within the parent region and envelope at the next depth, in absolute +Y-up coordinates. Keep solids clear of reserved voids and camera paths.

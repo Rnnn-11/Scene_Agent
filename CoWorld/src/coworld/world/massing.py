@@ -241,11 +241,12 @@ def save_whitebox(run, world, plan, *, cameras=None):
 def _contained_in_box(vol, container, tol=0.001):
     """Return True if all 8 corners of oriented volume vol lie inside oriented box container."""
     y0, y1 = vol.base[1], vol.base[1] + vol.size[1]
-    cy0, cy1 = container.base[1], container.base[1] + container.size[1]
+    size = container.effective_size()
+    cy0, cy1 = container.base[1], container.base[1] + size[1]
     if y0 < cy0 - tol or y1 > cy1 + tol:
         return False
-    hw = container.size[0] / 2 + tol
-    hd = container.size[2] / 2 + tol
+    hw = size[0] / 2 + tol
+    hd = size[2] / 2 + tol
     for cx, cz in _corners(vol.base, vol.size, vol.yaw):
         u, _, v = _to_local((cx, y0, cz), container)
         if abs(u) > hw or abs(v) > hd:
@@ -322,14 +323,14 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
     relations = getattr(ir, 'spatial_relations', ()) or ()
     rels_by_subject: dict[str, list] = {}
     exempt_solid_pairs: set[frozenset[str]] = set()
-    exempt_void_pairs: set[frozenset[str]] = set()
+    exempt_void_pairs: set[tuple[str, str]] = set()
     for rel in relations:
         rels_by_subject.setdefault(rel.subject, []).append(rel)
-        if rel.relation in ('embedded_in', 'floats_on', 'attached_to', 'contained_in', 'passes_through'):
+        if rel.relation in ('embedded_in', 'floats_on', 'attached_to', 'contained_in'):
             if rel.target in by_id:
                 exempt_solid_pairs.add(frozenset((rel.subject, rel.target)))
         if rel.relation == 'passes_through' and rel.target in by_id:
-            exempt_void_pairs.add(frozenset((rel.subject, rel.target)))
+            exempt_void_pairs.add((rel.subject, rel.target))
 
     solids = []
     voids = []
@@ -353,8 +354,10 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
                 allowed_reg_ids.update(rel.allowed_regions)
                 if rel.target in limits:
                     allowed_reg_ids.add(rel.target)
+                elif rel.target in by_id:
+                    allowed_reg_ids.add(by_id[rel.target].region)
             allowed_reg_ids.add(node.region)
-            permitted = [limits[rid] for rid in allowed_reg_ids if rid in limits] if len(allowed_reg_ids) > 1 else list(limits.values())
+            permitted = [limits[rid] for rid in allowed_reg_ids if rid in limits]
             if any(not any(_point_in_region(x, z, r) for r in permitted)
                    for x, z in _corners(vol.base, vol.size, vol.yaw)):
                 errors.append(dict(kind='outside_region', ids=[node.id], volume=vol.id))
@@ -438,7 +441,7 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
         for nv, vv in voids:
             if vv.role == 'motion_corridor' and ns.id == nv.id:
                 continue
-            if frozenset((ns.id, nv.id)) in exempt_void_pairs:
+            if (ns.id, nv.id) in exempt_void_pairs and vv.role in ('portal', 'passage', 'motion_corridor', 'opening', 'channel'):
                 continue
             if _obb_intersects(vs.base, vs.size, vs.yaw, vv.base, vv.size, vv.yaw):
                 errors.append(dict(
@@ -467,7 +470,7 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
                     measured_m=round(min_sep, 4),
                     min_clearance_m=rel.min_clearance_m,
                 ))
-        elif rel.relation == 'adjacent_to':
+        elif rel.relation in ('adjacent_to', 'attached_to', 'supported_by', 'embedded_in', 'floats_on'):
             if min_sep > rel.tolerance_m + 1e-4:
                 errors.append(dict(
                     kind='adjacency_gap',

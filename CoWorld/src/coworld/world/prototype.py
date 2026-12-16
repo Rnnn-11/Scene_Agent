@@ -69,7 +69,7 @@ def _instance_signature(node, proto, family_id):
         'id': node.id,
         'prototype_id': node.prototype_id,
         'family_id': family_id,
-        'size': [round(node.size[i] * node.scale[i], 2) for i in range(3)],
+        'size': [round(node.effective_size()[i], 2) for i in range(3)],
         'roof': roof,
         'color': str(color).lower(),
         'facade': facade,

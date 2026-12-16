@@ -1,0 +1,203 @@
+"""Reopened scene evidence. Model responses never supply mask measurements."""
+
+import math
+import tempfile
+from pathlib import Path
+
+from PIL import Image
+from pydantic import Field, ValidationError
+
+from ..backends import build_inspection_cameras
+from ..contracts import Strict
+from ..optimization import QualityEntry, QualityMap
+from ..optimization.hero_refine import anonymous_views
+from ..workspace import Failure, filehash, write
+
+
+def _merge(row, extra, threshold):
+    row['per_view'].update(extra['per_view'])
+    values = row['per_view'].values()
+    row.update(
+        pixels=sum(values),
+        views=sum(p > 0 for p in values),
+        verified_views=sum(p >= threshold for p in values),
+        status='verified' if max(values) >= threshold else 'unverified',
+    )
+
+
+def inspect_views(backend, ws, out, ir, cfg):
+    cap = backend.capture_views_and_masks(ws, out, ir=ir, interior=ir.interior)
+    width, height = cfg.blender_capture_size
+    total = width * height * len(cap.cameras)
+    for attempt in range(cfg.max_capture_attempts):
+        focus = []
+        for nid, row in cap.coverage.items():
+            if row['verified_views'] >= 2 and all(
+                p['status'] == 'verified' for p in row['components'].values()
+            ):
+                continue
+            _, cams = build_inspection_cameras(ir, hero_target=nid)
+            for i, c in enumerate(cams):
+                if attempt:
+                    x, y, z = [a - b for a, b in zip(c.position, c.target)]
+                    angle = math.radians(37 * attempt)
+                    c.position = [
+                        c.target[0] + x * math.cos(angle) + z * math.sin(angle),
+                        c.target[1] - abs(y) * 0.36,
+                        c.target[2] + z * math.cos(angle) - x * math.sin(angle),
+                    ]
+                c.name = f'focus_{attempt}_{nid}_{i}'
+                focus.append(c)
+        if not focus:
+            break
+        w, h = max(width, 256), max(height, 192)
+        for start in range(0, len(focus), 32):
+            extra = backend.capture_views_and_masks(
+                ws,
+                out / f'focus-{attempt}-{start}',
+                ir=ir,
+                cameras=focus[start : start + 32],
+                width=w,
+                height=h,
+            )
+            total += w * h * len(extra.cameras)
+            cap.cameras.extend(extra.cameras)
+            cap.rgb_paths.update(extra.rgb_paths)
+            cap.mask_paths.update(extra.mask_paths)
+            cap.temporal.update(extra.temporal)
+            for nid, row in cap.coverage.items():
+                more = extra.coverage[nid]
+                _merge(row, more, 512)
+                row['coverage_ratio'] = row['pixels'] / total
+                for name, part in row['components'].items():
+                    _merge(part, more['components'][name], 64)
+                    part['coverage_ratio'] = part['pixels'] / total
+    write(out / 'capture-bundle.json', cap.model_dump())
+    return cap
+
+
+def unverified_targets(cap):
+    """List coverage gaps on the final reopened scene, including small components."""
+    missing = []
+    for node_id, row in cap.coverage.items():
+        if row['status'] == 'unverified':
+            missing.append(node_id)
+        missing.extend(
+            f'{node_id}/{part_id}'
+            for part_id, part in row['components'].items()
+            if part['status'] == 'unverified'
+        )
+    return sorted(missing)
+
+
+def quality_map(ir, cfg, cap, updates):
+    qm = QualityMap(
+        target_score=cfg.target_score,
+        min_coverage=cfg.min_coverage,
+        min_gain_delta=cfg.min_gain_delta,
+        max_capture_attempts=cfg.max_capture_attempts,
+        max_failed_repairs=cfg.max_failed_repairs,
+    )
+    groups = {}
+    motion = {t['node_id'] for t in ir.motion_graph}
+    for node in ir.nodes:
+        if node.prototype_id:
+            for key in (node.prototype_id, 'region/' + node.region):
+                groups.setdefault(key, []).append(node)
+    for key, nodes in groups.items():
+        region = key.startswith('region/')
+        proto = ir.prototype_map().get(key)
+        views = min(cap.coverage[n.id]['verified_views'] for n in nodes)
+        evidence = min(1.0, views / 2)
+        visibility = min(cap.coverage[n.id]['views'] for n in nodes) / len(cap.cameras)
+        qm.upsert(
+            QualityEntry(
+                target_id=key,
+                target_kind='region' if region else 'prototype',
+                requirement_importance=proto.priority / 100 if proto else 0.5,
+                instance_coverage=len(nodes) / len(cap.coverage),
+                multiview_visibility=visibility,
+                is_motion=any(n.id in motion or n.authoring_mode == 'motion_code' for n in nodes),
+            )
+        )
+        # A missing instance assessment can inherit a prototype inspection, never its visibility.
+        rows = [updates.get(key) or updates.get(n.id) or updates.get(n.prototype_id, {}) for n in nodes]
+        scores = {}
+        for dim in ('geometry', 'material', 'spatial', 'motion'):
+            vals = [item.get(dim) for item in rows]
+            if all(v is not None for v in vals) and views:
+                if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in vals):
+                    raise Failure('invalid_inspection', dim)
+                scores[dim] = min(vals)
+        qm.record_evidence(
+            key,
+            evidence_coverage=evidence,
+            view_count=views,
+            issues=sorted({issue for item in rows for issue in item.get('issues', [])}),
+            **scores,
+        )
+        if not views:
+            qm.entries[key].capture_attempts = cfg.max_capture_attempts
+    return qm
+
+
+def lock_style(style, anchor):
+    path = Path(anchor.bundle_dir) / 'target.png'
+    with Image.open(path) as img:
+        palette = img.convert('RGB').quantize(colors=6)
+        colors = [
+            '#' + bytes(rgb).hex() for _, rgb in sorted(palette.convert('RGB').getcolors(), reverse=True)
+        ]
+    return style.promote_to_v1(str(path), color_palette=colors, anchor_sha256=filehash(path))
+
+
+class Finding(Strict):
+    index: int = Field(ge=0)
+    passed: bool
+    evidence: str = Field(min_length=1)
+    views: list[str] = Field(min_length=1)
+
+
+class Verdict(Strict):
+    overall: float = Field(ge=0.0, le=1.0)
+    passed: bool
+    findings: list[Finding] = Field(min_length=1)
+    motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+def judge_final(driver, brief, cap, samples):
+    if not driver:
+        raise Failure('missing_independent_judge', 'independent judge required')
+    with tempfile.TemporaryDirectory() as folder:
+        views = anonymous_views(cap.rgb_paths, Path(folder), 'render')
+        dynamic = []
+        labels = dict(zip(cap.rgb_paths, views))
+        for frame in samples:
+            if frame['motion'] or frame['cameras']:
+                dynamic.append(
+                    dict(
+                        frame=frame['frame'],
+                        motion=[
+                            dict(object_index=i, **frame['motion'][key])
+                            for i, key in enumerate(sorted(frame['motion']))
+                        ],
+                        cameras=list(frame['cameras'].values()),
+                        views=[
+                            labels[name]
+                            for name, item in cap.temporal.items()
+                            if item['frame'] == frame['frame'] and name.startswith('shot_')
+                        ],
+                    )
+                )
+        try:
+            verdict = Verdict.model_validate(driver(brief, views, dynamic))
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise Failure('invalid_score', 'invalid independent judgment') from exc
+        rows = verdict.findings
+        if sorted(r.index for r in rows) != list(range(len(brief['must_have']) or 1)) or any(
+            not r.evidence.strip() or set(r.views) - views.keys() for r in rows
+        ):
+            raise Failure('invalid_score', 'missing or unsupported item findings')
+        if verdict.passed and not all(r.passed for r in rows):
+            raise Failure('invalid_score', 'failed mandatory item')
+        return dict(verdict.model_dump(), must_pass_rate=sum(r.passed for r in rows) / len(rows))

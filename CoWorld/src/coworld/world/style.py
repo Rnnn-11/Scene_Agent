@@ -10,6 +10,7 @@ class StyleBible(Strict):
     """Structured cross-scene visual language shared by coarse build, Qwen prompts, and refinement."""
     version: Literal['V0', 'V1'] = 'V0'
     locked: bool = False
+    anchor_sha256: str | None = None
     anchor_ref: str | None = None
     architecture_language: str = Field(min_length=1)
     geometry_vocabulary: list[str] = Field(min_length=1, max_length=24)

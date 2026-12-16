@@ -102,7 +102,9 @@ class QwenDaemonClient:
             argv.extend(["--weights", str(self.weights)])
 
         env = {
-            **os.environ,
+            **{k:v for k,v in os.environ.items() if k in (
+                "HOME","PATH","LANG","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES","CUDA_HOME",
+                "HF_HOME","TMPDIR","PYTORCH_CUDA_ALLOC_CONF","XDG_CACHE_HOME")},
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "OMP_NUM_THREADS": "4",
@@ -202,7 +204,7 @@ class QwenDaemonClient:
                     "backend": self.telemetry["backend"],
                     "device": self.ready_info.get("device"),
                     "class_name": self.ready_info.get("class_name"),
-                    "charged_usd": 0,
+                    "charged_usd": "not_obtained",
                     "llm_tokens": 0,
                     "geometry_eligible": False,
                 }
