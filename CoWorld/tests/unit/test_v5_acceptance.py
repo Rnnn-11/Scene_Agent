@@ -533,6 +533,7 @@ for operation in (
     assert sentinel.read_text() == 'private'
     assert backend.validate_gates(ws, tmp_path / 'checks', ir=ir).passed
     assert backend.capture_views_and_masks(ws, tmp_path / 'cap', ir=ir).coverage['unit_0']['pixels']
+    assert '[V5] exiting Landlock worker' in (tmp_path / 'cap/capture.log').read_text()
     for mode in ('bwrap', 'none'):
         with pytest.raises(Failure, match='(bubblewrap|sandbox)'):
             BlenderNativeBackend(dict(blender_binary=executable, sandbox=mode))._require_blender()

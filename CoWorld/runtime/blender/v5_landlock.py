@@ -138,6 +138,7 @@ if __name__ == '__main__':
     confine_files(exe, worker, inputs, outputs, scratch, resources)
     confine_syscalls()
     print('[V5] sandbox ready, starting Blender', flush=True)
+    os.environ['COWORLD_LANDLOCK_WORKER'] = '1'
     os.execv(
         exe,
         [

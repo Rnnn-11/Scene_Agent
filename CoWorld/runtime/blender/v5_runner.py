@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -481,3 +482,8 @@ def main():
 
 if __name__ == '__main__':
     main()
+    # PulseAudio teardown can deadlock when seccomp blocks its wakeup socket.
+    # Only skip native teardown after synchronous saves and report close succeed.
+    if os.environ.get('COWORLD_LANDLOCK_WORKER') == '1':
+        print('[V5] exiting Landlock worker', flush=True)
+        os._exit(0)
