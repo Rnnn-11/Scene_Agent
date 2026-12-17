@@ -24,6 +24,8 @@ def build_scene(scene):
     root = Path(__file__).parent
     sys.path.insert(0, str(root))
     data = json.loads((root / 'world-ir-meta.json').read_text())
+    # Blender 5 uses layered actions without action.fcurves.
+    bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
     scene.render.engine = 'CYCLES'
     scene.world = bpy.data.worlds.new('World')
     scene.world.use_nodes = True

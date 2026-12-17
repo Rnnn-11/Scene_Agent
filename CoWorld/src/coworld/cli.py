@@ -224,8 +224,11 @@ def execute(a):
             prompt_text = a.prompt if a.prompt is not None else (case or {}).get("prompt")
             if not a.prepare_only and not a.live:
                 raise Failure("live_required","V5 execution requires --live or --prepare-only")
-            return run_v5(run,prompt_text,v5_cfg,make_live_drivers(run,v5_cfg),
-                          resume=a.resume,prepare_only=a.prepare_only)
+            drivers = make_live_drivers(run, v5_cfg)
+            if "blender_sandbox" in cfg:
+                drivers.backend_cfg = {"sandbox": cfg["blender_sandbox"]}
+            return run_v5(run, prompt_text, v5_cfg, drivers,
+                          resume=a.resume, prepare_only=a.prepare_only)
         a.backend = a.backend or "threejs"
         if a.backend == "auto":
             raise Failure("invalid_config", "--backend auto requires --v5")

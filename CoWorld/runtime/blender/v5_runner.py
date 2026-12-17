@@ -11,8 +11,7 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 AXIS = Matrix.Rotation(math.pi / 2, 4, 'X')
-ROOT = Path('/work')
-OUT = Path('/out')
+ROOT, OUT = (Path(p) for p in sys.argv[-3:-1])
 
 
 def world(pt):
@@ -425,6 +424,8 @@ def capture(req):
         if bg:
             bg.inputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
             bg.inputs[1].default_value = 0.0
+    if hasattr(scene.cycles, 'use_denoising'):
+        scene.cycles.use_denoising = False
     scene.cycles.samples = 1
     scene.cycles.max_bounces = 0
     scene.cycles.diffuse_bounces = 0

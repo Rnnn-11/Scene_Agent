@@ -4,7 +4,7 @@
 
 ## 准备与验证
 
-从 CoWorld 目录运行。需要 Python 3.13、Blender、Linux 和支持用户及网络命名空间的 bubblewrap。生产调用另需可用的 Codex CLI。图像引导组使用本地 Qwen-Image-Edit 权重。离线测试将模型替换为测试驱动，实际运行 Blender。
+从 CoWorld 目录运行。需要 Python 3.13、Blender 和 Linux。默认使用支持用户及网络命名空间的 bubblewrap，小米开发机可使用下文的独立配置。生产调用另需可用的 Codex CLI。图像引导组使用本地 Qwen-Image-Edit 权重。离线测试将模型替换为测试驱动，实际运行 Blender。
 
 ```bash
 python -m pip install -e '.[test]'
@@ -16,6 +16,42 @@ python -m pytest -q --import-mode=importlib -m 'not live' tests/unit/test_v5*.py
 ```
 
 `--prepare-only` 只冻结输入。获得实际调用授权后，可使用同一配置和 `generate --run studio-01 --resume --live` 继续。注册案例使用 `--case`，程序核对历史内容哈希，保留原题、全部必选项、尺寸和约束。用原题做 Blender 诊断不改变历史协议。指定不兼容的协议语言会失败。
+
+## 小米开发机与 GPT-6.2
+
+从已有的 Scene_Agent 根目录运行。启动器读取 `CoWorld/configs/v5-xiaomi.yaml`，建模和巡检使用 Mify 的 `nxai/gpt-6.2-astra` high，A/B 与独立终评使用同模型 medium。单次调用超时为 1200 秒。调用经过 `experiments/official-canal/serial/codex` 串行转发。保留原有 V3/V4 工作区及评分文件，V5 创建独立运行目录。
+
+```bash
+cd /mnt/images-ks3-hd/workspace/chenkaijin/Scene_Agent
+git fetch origin feat/coworld-v5-recursive
+git switch feat/coworld-v5-recursive
+git merge --ff-only origin/feat/coworld-v5-recursive
+bash experiments/v5-xiaomi/run.sh check
+bash experiments/v5-xiaomi/run.sh check-qwen
+```
+
+`check` 验证题目哈希、CLI、凭据存在性、隔离执行、重开、运动、Cycles 渲染、像素掩码和 Qwen 推理环境。 `check-qwen` 还会在本机加载权重并对测试渲染执行 4 步编辑，诊断日志写入 `CoWorld/runs/<运行名>.qwen-check.log`。两项预检都不调用 Mify，无法证明网关接受请求。
+
+默认 Linux 安装使用 bubblewrap。小米配置明确选择 x86-64 Linux Landlock 和 libseccomp.so.2，限制 Blender 进程的文件读写和系统调用，禁止网络套接字。此模式可以看到部分文件元数据，运行库和 Blender 资源目录只读。运行环境不支持所选隔离机制会阻止预检，禁止切换到无隔离执行。
+
+| 变量 | 小米机默认位置 |
+| --- | --- |
+| `C3D_PYTHON` | `/tmp/coworld-smoke.8oVN2H/venv/bin/python` |
+| `QWEN_PYTHON` | `/tmp/coworld-media/bin/python` |
+| `QWEN_WEIGHTS` | 优先 `/dev/shm/Qwen-Image-Edit`，其次 `/mnt/images-ks3-hd/models/lmm/Qwen-Image-Edit` |
+| `BLENDER_BIN` | 同级 Agent_tryout 下的 `3dcodeverse/.bin/blender52/blender` |
+| `MIFY_CODEX_BIN` | 同级 Agent_tryout 下的 `Xiaomi-World/.bin/node/bin/codex` |
+
+只使用本人可信的解释器和私有凭据。容器重建后请检查临时路径。凭据来自 `XM_API_KEY` 或既有私有文件，不写入运行配置。Codex CLI 本身可以使用 Node 启动，V5 的建模和渲染全程使用 Blender。
+
+默认 G 组使用运河镇原题和运行名 `v5-canal-g-01`。**start 和 resume 可能产生费用，V5 不设 Token 或金额硬上限。** 启动器先做基础预检，再将任务放到后台。切换案例或组别时使用新的运行名，例如 `start --arm C --run v5-canal-c-01`。查看和恢复时传相同的 `--run`。
+
+```bash
+bash experiments/v5-xiaomi/run.sh start
+bash experiments/v5-xiaomi/run.sh watch
+```
+
+`watch` 每 10 秒报告一次最近的检查点、候选数量、已知 Token 和用量缺失的调用数。按 Ctrl+C 停止查看。单次查询用 `status`。中断后用 `resume`，待核对的请求不会自动重发。相同运行名已有执行器时拒绝重复启动。输出位于 `CoWorld/runs/v5-canal-g-01/`，包括 `console.log`、`deliverable/scene.blend` 和 `experiment-report.json`。
 
 ## 各组的执行差异
 

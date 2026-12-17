@@ -477,3 +477,62 @@ def test_native_model_log_status_preserves_failed_exit_zero(tmp_path):
     _model_log(tmp_path, cell)
     native = read(cell / 'usage_summary.json')['by_role']['native']
     assert native['failed'] == 1 and native['total_tokens'] == 3
+
+
+def test_xiaomi_config_and_resume(tmp_path, monkeypatch):
+    config = Path(__file__).resolve().parents[2] / 'configs/v5-xiaomi.yaml'
+    monkeypatch.chdir(tmp_path)
+    args = ['--config', str(config), 'generate', '--run', 'mi', '--prepare-only']
+    before = cli.execute(cli.parser().parse_args([*args, '--prompt', 'A studio']))
+    settings = read(tmp_path / 'runs/mi/v5-config.json')['model_config_frozen']
+    assert settings == {
+        'author': dict(model='nxai/gpt-6.2-astra', effort='high', timeout_s=1200),
+        'judge': dict(model='nxai/gpt-6.2-astra', effort='medium', timeout_s=1200),
+    }
+    assert cli.execute(cli.parser().parse_args([*args, '--resume'])) == before
+    assert cli.config(config)['blender_sandbox'] == 'landlock'
+
+
+@pytest.mark.skipif(not shutil.which('blender'), reason='requires Blender')
+def test_xiaomi_landlock_without_bwrap(tmp_path, monkeypatch):
+    import ctypes
+    import platform
+
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        pytest.skip('Linux x86-64 only')
+    if ctypes.CDLL(None).syscall(444, 0, 0, 1) < 1:
+        pytest.skip('Landlock unavailable on test host')
+    monkeypatch.setenv('V5_TEST_SECRET', 'must not be inherited')
+    ir, plan, _ = scene()
+    ir.prototypes[0].authoring_mode = ir.nodes[0].authoring_mode = 'hero_code'
+    ir.prototypes[0].needs_visual_guide = True
+    sentinel = tmp_path / 'outside'
+    sentinel.write_text('private')
+    source = (Path(__file__).parents[1] / 'fixtures/v5_builder.py').read_text()
+    source += f"""
+import os, socket
+assert 'V5_TEST_SECRET' not in os.environ
+for operation in (
+    lambda: open({str(sentinel)!r}, 'r'),
+    lambda: open({str(sentinel)!r}, 'w'),
+    lambda: open(__file__, 'w'),
+    lambda: socket.socket(),
+):
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise RuntimeError('sandbox policy failed')
+"""
+    executable = shutil.which('blender')
+    monkeypatch.setenv('PATH', str(tmp_path))
+    ws = tmp_path / 'workspace'
+    backend = BlenderNativeBackend(dict(blender_binary=executable, sandbox='landlock', samples=1))
+    backend.assemble(ir, plan, ws, {'unit': source})
+    assert sentinel.read_text() == 'private'
+    assert backend.validate_gates(ws, tmp_path / 'checks', ir=ir).passed
+    assert backend.capture_views_and_masks(ws, tmp_path / 'cap', ir=ir).coverage['unit_0']['pixels']
+    for mode in ('bwrap', 'none'):
+        with pytest.raises(Failure, match='(bubblewrap|sandbox)'):
+            BlenderNativeBackend(dict(blender_binary=executable, sandbox=mode))._require_blender()

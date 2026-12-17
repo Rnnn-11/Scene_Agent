@@ -2,7 +2,7 @@
 
 ## V5 原生 Blender
 
-默认的 `generate` 使用 Blender Python 建模并用 Cycles 渲染。交付目录包含可编辑的 `scene.blend` 和源码。运行需要 Python 3.13、Blender 和支持命名空间隔离的 Linux bubblewrap。V5 路径无需 Node 或 Chrome。
+默认的 `generate` 使用 Blender Python 建模并用 Cycles 渲染。交付目录包含可编辑的 `scene.blend` 和源码。运行需要 Python 3.13、Blender 和 Linux。默认使用 bubblewrap，[小米开发机与 GPT-6.2](docs/HARNESS-V5.md#小米开发机与-gpt-62) 使用 Landlock 和 seccomp。建模与渲染无需 Node 或 Chrome。
 
 ```bash
 coworld generate --ablation C --prompt 'A furnished studio' --run studio-01 --prepare-only

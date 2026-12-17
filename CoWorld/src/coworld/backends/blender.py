@@ -1,7 +1,9 @@
 """Blender-only assembly, isolated compilation and measured Cycles evidence."""
 
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -38,7 +40,9 @@ def _compute_mask_coverage(mask_paths, id_palette, owners=None):
     for name, path in mask_paths.items():
         with Image.open(path) as image:
             arr = np.asarray(image.convert('RGB'), dtype=np.uint32)
-        vals, pixels = np.unique(arr @ np.array([65536, 256, 1], dtype=np.uint32), return_counts=True)
+        vals, pixels = np.unique(
+            arr @ np.array([65536, 256, 1], dtype=np.uint32), return_counts=True
+        )
         hist = dict(zip(vals.tolist(), pixels.tolist()))
         total += arr.shape[0] * arr.shape[1]
         for code, key in codes.items():
@@ -153,77 +157,114 @@ class BlenderNativeBackend:
     def _require_blender(self):
         if not self.blender_bin:
             raise Failure('missing_backend', 'Blender executable not found')
-        if not shutil.which('bwrap'):
+        mode = self.cfg.get('sandbox', 'bwrap')
+        if mode not in ('bwrap', 'landlock'):
+            raise Failure('missing_sandbox', 'unknown Blender sandbox')
+        if mode == 'bwrap' and not shutil.which('bwrap'):
             raise Failure('missing_sandbox', 'bubblewrap required')
         return str(Path(self.blender_bin).resolve())
 
     def _worker(self, action, ws, out, request=None):
-        """Only copy whitelisted inputs into a read-only, networkless mount namespace."""
+        """Stage the required inputs only and run the worker under the configured sandbox."""
         blender = self._require_blender()
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as tmp:
             inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
             inputs.mkdir()
             outputs.mkdir()
-            paths = source_hashes(ws) if action == 'build' else ['scene.blend', 'world-ir-meta.json']
+            paths = (
+                source_hashes(ws) if action == 'build' else ['scene.blend', 'world-ir-meta.json']
+            )
             for rel in paths:
                 (inputs / rel).parent.mkdir(exist_ok=True)
                 shutil.copyfile(ws / rel, inputs / rel)
             write(inputs / 'request.json', request or {})
-            cmd = [
-                shutil.which('bwrap'),
-                '--unshare-all',
-                '--die-with-parent',
-                '--new-session',
-                '--cap-drop',
-                'ALL',
-                '--dev',
-                '/dev',
-                '--proc',
-                '/proc',
-                '--tmpfs',
-                '/tmp',
+            resources = [
+                Path(p) for p in ('/usr/share', '/usr/lib', '/lib', '/lib64') if Path(p).is_dir()
             ]
-            for path in [
-                '/usr/bin',
-                '/usr/share',
-                '/usr/lib',
-                '/lib',
-                '/lib64',
-                '/etc/alternatives',
-                '/etc/ld.so.cache',
-            ]:
-                if Path(path).exists():
-                    cmd += ['--ro-bind', path, path]
-            if not blender.startswith('/usr/bin/'):
-                cmd += ['--ro-bind', blender, '/blender']
-                blender = '/blender'
-            cmd += [
-                '--ro-bind',
-                str(inputs),
-                '/work',
-                '--ro-bind',
-                str(BLENDER_RUNNER),
-                '/worker.py',
-                '--bind',
-                str(outputs),
-                '/out',
-                '--chdir',
-                '/work',
-                blender,
-                '-b',
-                '-noaudio',
-                '-t',
-                '2',
-                '--factory-startup',
-                '--disable-autoexec',
-                '--python-exit-code',
-                '1',
-                '--python',
-                '/worker.py',
-                '--',
-                action,
-            ]
+            binary = Path(blender)
+            # Preserve the portable Blender distribution's relative resource layout.
+            bundled = []
+            if binary.parent != Path('/usr/bin'):
+                bundled = [
+                    d
+                    for d in binary.parent.iterdir()
+                    if d.is_dir() and (d.name == 'lib' or re.fullmatch(r'\d+\.\d+', d.name))
+                ]
+            home = '/tmp'
+            if self.cfg.get('sandbox') == 'landlock':
+                scratch = Path(tmp) / 'scratch'
+                scratch.mkdir()
+                home = str(scratch)
+                cmd = [
+                    sys.executable,
+                    '-I',
+                    '-S',
+                    str(RUNTIME / 'v5_landlock.py'),
+                    blender,
+                    str(BLENDER_RUNNER),
+                    str(inputs),
+                    str(outputs),
+                    home,
+                    action,
+                    *map(str, resources + bundled),
+                ]
+            else:
+                cmd = [
+                    shutil.which('bwrap'),
+                    '--unshare-all',
+                    '--die-with-parent',
+                    '--new-session',
+                    '--cap-drop',
+                    'ALL',
+                    '--dev',
+                    '/dev',
+                    '--proc',
+                    '/proc',
+                    '--tmpfs',
+                    '/tmp',
+                ]
+                for path in [
+                    *map(str, resources),
+                    '/usr/bin',
+                    '/etc/alternatives',
+                    '/etc/ld.so.cache',
+                ]:
+                    if Path(path).exists():
+                        cmd += ['--ro-bind', path, path]
+                if binary.parent != Path('/usr/bin'):
+                    cmd += ['--ro-bind', blender, '/runtime/blender']
+                    for folder in bundled:
+                        cmd += ['--ro-bind', str(folder), '/runtime/' + folder.name]
+                    blender = '/runtime/blender'
+                cmd += [
+                    '--ro-bind',
+                    str(inputs),
+                    '/work',
+                    '--ro-bind',
+                    str(BLENDER_RUNNER),
+                    '/worker.py',
+                    '--bind',
+                    str(outputs),
+                    '/out',
+                    '--chdir',
+                    '/work',
+                    blender,
+                    '-b',
+                    '-noaudio',
+                    '-t',
+                    '2',
+                    '--factory-startup',
+                    '--disable-autoexec',
+                    '--python-exit-code',
+                    '1',
+                    '--python',
+                    '/worker.py',
+                    '--',
+                    '/work',
+                    '/out',
+                    action,
+                ]
             log = out / (action + '.log')
             with log.open('w') as fh:
                 try:
@@ -235,7 +276,8 @@ class BlenderNativeBackend:
                         stdin=subprocess.DEVNULL,
                         env={
                             'PATH': '/usr/bin:/bin',
-                            'HOME': '/tmp',
+                            'HOME': home,
+                            'TMPDIR': home,
                             'LANG': 'C.UTF-8',
                             'OMP_NUM_THREADS': '2',
                             'OPENBLAS_NUM_THREADS': '1',
@@ -245,7 +287,9 @@ class BlenderNativeBackend:
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise Failure('blender_timeout', action) from exc
-            if result.returncode or any(not f.is_file() or f.is_symlink() for f in outputs.iterdir()):
+            if result.returncode or any(
+                not f.is_file() or f.is_symlink() for f in outputs.iterdir()
+            ):
                 raise Failure('blender_failed', log.read_text(errors='replace')[-1200:])
             report = outputs / 'report.json'
             if not report.is_file():
@@ -286,9 +330,9 @@ class BlenderNativeBackend:
             old = originals[pid]
             if old.authoring_mode != proto.authoring_mode:
                 raise Failure('stale_revision', 'authoring mode change requires new sources')
-            if proto.authoring_mode == 'parametric' and _parametric_source(old) != _parametric_source(
-                proto
-            ):
+            if proto.authoring_mode == 'parametric' and _parametric_source(
+                old
+            ) != _parametric_source(proto):
                 module = ws / 'assets' / f'{pid}.py'
                 if module.read_text() != _parametric_source(old):
                     raise Failure('stale_revision', 'cannot overwrite a customized prototype')
@@ -298,7 +342,12 @@ class BlenderNativeBackend:
         unexpected = (
             set(hashes)
             - expected
-            - {'assets/parametric_kit.py', 'assets/__init__.py', 'scene_main.py', 'world-ir-meta.json'}
+            - {
+                'assets/parametric_kit.py',
+                'assets/__init__.py',
+                'scene_main.py',
+                'world-ir-meta.json',
+            }
         )
         if unexpected:
             raise Failure('invalid_workspace', 'unbound source module')
@@ -323,7 +372,9 @@ class BlenderNativeBackend:
         stamp.unlink(missing_ok=True)
         blend.unlink(missing_ok=True)
         self._worker('build', ws, ws)
-        write(stamp, dict(key=key, blend=filehash(blend), sources=hashes, ir_sha256=meta['ir_sha256']))
+        write(
+            stamp, dict(key=key, blend=filehash(blend), sources=hashes, ir_sha256=meta['ir_sha256'])
+        )
         return meta
 
     def render_proxy(self, ir: WorldIR, plan, out_dir: Path, *, cameras=None) -> dict:
@@ -522,7 +573,9 @@ class BlenderNativeBackend:
             gate = self.validate_gates(stage, Path(tmp) / 'check')
             if not gate.passed:
                 raise Failure('deliverable_reopen_failed', str(gate.errors))
-            hashes = {str(p.relative_to(stage)): filehash(p) for p in stage.rglob('*') if p.is_file()}
+            hashes = {
+                str(p.relative_to(stage)): filehash(p) for p in stage.rglob('*') if p.is_file()
+            }
             manifest = DeliverableManifest(
                 backend='blender',
                 status='reopened',
