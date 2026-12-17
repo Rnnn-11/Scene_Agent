@@ -154,9 +154,13 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
                 repaired = align(scene, proposal.plan, errors, debug=cached_only)
                 if repaired is None:
+                    from .mooring import route_lines
+
+                    repaired = route_lines(scene, proposal.plan, errors, debug=cached_only)
+                if repaired is None:
                     raise Failure('invalid_ir', str(errors[:8]))
                 repaired.validate_tree(proposal.plan, allow_pending_groups=pending)
-                for old, new in zip(scene.nodes, repaired.nodes, strict=True):
+                for old, new in zip(scene.nodes, repaired.nodes[:len(scene.nodes)], strict=True):
                     if old.base != new.base:
                         print(
                             'Aligned attachment',

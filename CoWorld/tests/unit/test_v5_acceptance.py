@@ -601,3 +601,78 @@ def test_attachment_retains_explicit_clearance(capsys):
     ir.spatial_relations[1].min_clearance_m = 0.2
     assert align(ir, plan, ir_conflicts(ir, plan), debug=True) is None
     assert 'clearance_violation' in capsys.readouterr().out
+
+
+def test_mooring_over_quay(tmp_path):
+    from coworld.v5.mooring import route_lines
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(3)
+    boat, bitt, quay = ir.nodes
+    boat.id, boat.base, boat.size = 'boat_l_south', [-4.9, -0.3, -17], [1.5, 1.12, 4.3]
+    bitt.id, bitt.base, bitt.size = 'bitt_l_south', [-6.36, 1.2, -15.9], [0.32, 0.43, 0.34]
+    quay.id, quay.base, quay.size = 'quay', [-7, 0, -16], [2, 1.2, 6]
+    boat.grounded = False
+    bitt.support = quay.id
+    ir.spatial_relations = [
+        SpatialRelation(subject=boat.id, target=bitt.id, relation='attached_to'),
+        SpatialRelation(subject=bitt.id, target=quay.id, relation='supported_by'),
+    ]
+    errors = ir_conflicts(ir, plan)
+    assert len(errors) == 1 and errors[0]['measured_m'] == 0.6685
+    repaired = route_lines(ir, plan, errors, debug=True)
+    assert not ir_conflicts(repaired, plan)
+    assert len(repaired.nodes[-1].volumes) == 2
+    assert repaired.nodes[:3] == ir.nodes
+    repaired.validate_tree(plan)
+    backend = BlenderNativeBackend(dict(sandbox='landlock', samples=1))
+    ws = tmp_path / 'scene'
+    backend.assemble(repaired, plan, ws)
+    gate = backend.validate_gates(ws, tmp_path / 'gate', ir=repaired)
+    assert gate.passed, gate.l4_mesh_check['conflicts']
+
+
+def test_four_cross_region_moorings():
+    from coworld.v5.mooring import route_lines
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(8)
+    canal = plan.regions[0]
+    canal.extents[0] = 12
+    for i, side in enumerate((-1, 1)):
+        bank = f'bank_{i}'
+        canal.neighbors.append(bank)
+        plan.regions.append(
+            canal.model_copy(
+                update={
+                    'id': bank,
+                    'center': [side * 9, 2, 0],
+                    'extents': [6, 8, 60],
+                    'neighbors': ['room'],
+                }
+            )
+        )
+        for j, z in enumerate((-17, 17)):
+            k = 4 * i + 2 * j
+            boat, post = ir.nodes[k : k + 2]
+            boat.id, boat.base, boat.size = f'boat_{i}_{j}', [side * 4.9, -0.3, z], [1.5, 1.12, 4.3]
+            post.id, post.base, post.size = (
+                f'bitt_{i}_{j}',
+                [side * 6.36, 1.2, z + 1.1],
+                [0.32, 0.43, 0.34],
+            )
+            boat.grounded = post.grounded = False
+            post.region = post.parent = bank
+            ir.spatial_relations.append(
+                SpatialRelation(subject=boat.id, target=post.id, relation='attached_to')
+            )
+    errors = ir_conflicts(ir, plan)
+    assert len(errors) == 4
+    result = route_lines(ir, plan, errors)
+    result.validate_tree(plan)
+    assert len(result.nodes) == 12
+    assert not ir_conflicts(result, plan)
+    ir.motion_graph = [{'node_id': boat.id}]
+    assert route_lines(ir, plan, errors) is None
