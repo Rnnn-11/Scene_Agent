@@ -44,6 +44,8 @@ def test_preflight_preserves_timeout_log_before_model_calls(tmp_path, monkeypatc
     from coworld.backends import BlenderNativeBackend
 
     monkeypatch.chdir(tmp_path)
+    # launcher.main sets PATH for Blender lookup. Restore it after the simulated failure.
+    monkeypatch.setenv('PATH', str(tmp_path))
     monkeypatch.setattr(sys, 'argv', ['launcher.py', 'check', '--arm', 'C', '--run', 'timeout'])
     monkeypatch.setattr(case_import, 'load_case', lambda name: dict(case_id=name, must_have=[]))
     monkeypatch.setattr(launcher, 'environment', lambda: {'PATH': str(tmp_path)})
