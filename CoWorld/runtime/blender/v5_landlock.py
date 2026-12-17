@@ -130,12 +130,14 @@ def confine_syscalls():
 
 if __name__ == '__main__':
     exe, worker, inputs, outputs, scratch, action, *resources = sys.argv[1:]
+    print('[V5] applying Landlock and seccomp', flush=True)
     os.chdir(inputs)
     os.umask(0o077)
     # Load the trusted filter library before applying the file policy.
     seccomp = c.CDLL('libseccomp.so.2')
     confine_files(exe, worker, inputs, outputs, scratch, resources)
     confine_syscalls()
+    print('[V5] sandbox ready, starting Blender', flush=True)
     os.execv(
         exe,
         [

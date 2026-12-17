@@ -32,6 +32,8 @@ bash experiments/v5-xiaomi/run.sh check-qwen
 
 `check` 验证题目哈希、CLI、凭据存在性、隔离执行、重开、运动、Cycles 渲染、像素掩码和 Qwen 推理环境。 `check-qwen` 还会在本机加载权重并对测试渲染执行 4 步编辑，诊断日志写入 `CoWorld/runs/<运行名>.qwen-check.log`。两项预检都不调用 Mify，无法证明网关接受请求。
 
+小米启动器首次使用共享盘上的便携版 Blender 时，将可执行文件、版本资源目录和动态库复制到当前用户的私有 `/tmp` 缓存。复制阶段单独显示进度，后续预检与正式任务复用本地副本。Blender 子进程每次默认限时 300 秒，与模型超时分开计算。若预检失败，请查看 `CoWorld/runs/<运行名>.blender-check.log`，其中包含已执行的构建、重开和渲染日志。仅见 `sandbox ready` 表示尚未看到 Blender 脚本进入标记，`saving scene.blend` 表示已开始保存。
+
 默认 Linux 安装使用 bubblewrap。小米配置明确选择 x86-64 Linux Landlock 和 libseccomp.so.2，限制 Blender 进程的文件读写和系统调用，禁止网络套接字。此模式可以看到部分文件元数据，运行库和 Blender 资源目录只读。运行环境不支持所选隔离机制会阻止预检，禁止切换到无隔离执行。
 
 | 变量 | 小米机默认位置 |

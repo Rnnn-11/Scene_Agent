@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from local_blender import stage_blender
+
 ROOT = Path(__file__).resolve().parents[2] / 'CoWorld'
 CONFIG = ROOT / 'configs/v5-xiaomi.yaml'
 TOOLS = ROOT.parent / 'experiments/official-canal'
@@ -77,10 +79,13 @@ def smoke(sandbox, tmp):
     )
     backend = BlenderNativeBackend(dict(sandbox=sandbox, samples=1))
     ws = tmp / 'scene'
+    print('Blender preflight: build', ws / 'build.log', flush=True)
     backend.assemble(ir, plan, ws)
+    print('Blender preflight: reopen and validate', flush=True)
     gate = backend.validate_gates(ws, tmp / 'gate', ir=ir)
     if not gate.passed:
         raise RuntimeError(gate.errors)
+    print('Blender preflight: render and measure', flush=True)
     cap = backend.capture_views_and_masks(ws, tmp / 'views', ir=ir)
     if cap.coverage['obj']['status'] != 'verified':
         raise RuntimeError('Blender mask verification failed')
@@ -97,6 +102,9 @@ def environment():
             raise SystemExit(f'Missing executable {path}')
     if real.resolve() in {(TOOLS / 'serial/codex').resolve(), (TOOLS / 'bin/codex').resolve()}:
         raise SystemExit('MIFY_CODEX_BIN must point to the installed CLI')
+    if blender.is_relative_to('/mnt'):
+        blender = stage_blender(blender, Path(f'/tmp/coworld-v5-blender-{os.getuid()}'))
+    print('Blender executable', blender, flush=True)
     env.update(
         MIFY_CODEX_BIN=str(real),
         MIFY_RESPONSES_BASE_URL='http://model.mify.ai.srv/v1',
@@ -230,8 +238,20 @@ def main():
         try:
             image = smoke(config_data['blender_sandbox'], Path(folder))
         except (Failure, RuntimeError, OSError) as exc:
+            run.parent.mkdir(parents=True, exist_ok=True)
+            path = run.parent / f'{run.name}.blender-check.log'
+            reason = getattr(exc, 'code', type(exc).__name__)
+            with path.open('w') as log:
+                for entry in ('scene/build.log', 'gate/validate.log', 'views/capture.log'):
+                    source = Path(folder) / entry
+                    if source.is_file():
+                        log.write(f'=== {entry} ===\n')
+                        with source.open(errors='replace') as stream:
+                            shutil.copyfileobj(stream, log)
+                log.write(f'\n{reason}: {exc}\n')
             raise SystemExit(
-                f'Isolated Blender preflight failed before any Mify call: {exc}'
+                f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
+                f'Blender diagnostics: {path}'
             ) from exc
         if opts:
             subprocess.run(

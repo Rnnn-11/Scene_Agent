@@ -266,7 +266,9 @@ class BlenderNativeBackend:
                     action,
                 ]
             log = out / (action + '.log')
+            timeout = self.cfg.get('timeout_s', 300)
             with log.open('w') as fh:
+                print(f'[V5] {action} launch, timeout={timeout}s', file=fh, flush=True)
                 try:
                     result = subprocess.run(
                         cmd,
@@ -282,11 +284,17 @@ class BlenderNativeBackend:
                             'OMP_NUM_THREADS': '2',
                             'OPENBLAS_NUM_THREADS': '1',
                             'PYTHONDONTWRITEBYTECODE': '1',
+                            'PYTHONUNBUFFERED': '1',
                         },
-                        timeout=self.cfg.get('timeout_s', 300),
+                        timeout=timeout,
                     )
                 except subprocess.TimeoutExpired as exc:
-                    raise Failure('blender_timeout', action) from exc
+                    with log.open('rb') as stream:
+                        stream.seek(max(0, log.stat().st_size - 1200))
+                        tail = stream.read(1200).decode(errors='replace').strip()
+                    raise Failure(
+                        'blender_timeout', f'{action} timed out after {timeout}s. Log tail: {tail}'
+                    ) from exc
             if result.returncode or any(
                 not f.is_file() or f.is_symlink() for f in outputs.iterdir()
             ):

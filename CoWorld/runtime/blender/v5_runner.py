@@ -454,22 +454,29 @@ def capture(req):
 
 def main():
     action = sys.argv[-1]
+    print('[V5] worker entered', flush=True)
     sys.dont_write_bytecode = True
     if action == 'build':
         bpy.ops.wm.read_factory_settings(use_empty=True)
+        print('[V5] factory reset complete', flush=True)
         sys.path.insert(0, str(ROOT))
         import scene_main
 
+        print('[V5] building scene', flush=True)
         scene_main.build_scene(bpy.context.scene)
+        print('[V5] saving scene.blend', flush=True)
         bpy.ops.wm.save_as_mainfile(filepath=str(OUT / 'scene.blend'))
         report = dict(status='built')
     else:
+        print('[V5] reopening scene.blend', flush=True)
         bpy.ops.wm.open_mainfile(filepath=str(ROOT / 'scene.blend'), use_scripts=False)
         if action == 'validate':
             report = validate(json.loads((ROOT / 'world-ir-meta.json').read_text()))
         else:
             report = capture(json.loads((ROOT / 'request.json').read_text()))
+    print('[V5] writing report', flush=True)
     (OUT / 'report.json').write_text(json.dumps(report, allow_nan=False))
+    print('[V5] worker finished', flush=True)
 
 
 if __name__ == '__main__':

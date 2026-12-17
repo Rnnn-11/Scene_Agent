@@ -1,0 +1,65 @@
+"""Offline Xiaomi preflight diagnostics and portable Blender cache checks."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[3] / 'experiments/v5-xiaomi'
+
+
+def test_portable_cache_is_private_and_reused(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    from local_blender import stage_blender
+
+    source = tmp_path / 'share'
+    cache = tmp_path / 'cache'
+    (source / '5.2/scripts').mkdir(parents=True)
+    (source / 'lib').mkdir()
+    binary = source / 'blender'
+    binary.write_bytes(b'fixture')
+    binary.chmod(0o755)
+    (source / 'unrelated').write_text('excluded')
+    (source / 'lib/version.so').write_text('library')
+    (source / 'lib/linked.so').symlink_to(source / 'lib/version.so')
+    staged = stage_blender(binary, cache)
+    assert staged.stat().st_mode & 0o100
+    assert (staged.parent / '5.2/scripts').is_dir()
+    assert not (staged.parent / 'unrelated').exists()
+    assert (staged.parent / 'lib/linked.so').resolve() == staged.parent / 'lib/version.so'
+    assert stage_blender(binary, cache).samefile(staged)
+    binary.write_bytes(b'updated executable')
+    assert stage_blender(binary, cache).read_bytes() == b'updated executable'
+    cache.chmod(0o777)
+    with pytest.raises(RuntimeError, match='Unsafe'):
+        stage_blender(binary, cache)
+
+
+def test_preflight_preserves_timeout_log_before_model_calls(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    from coworld import case_import
+    from coworld.backends import BlenderNativeBackend
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['launcher.py', 'check', '--arm', 'C', '--run', 'timeout'])
+    monkeypatch.setattr(case_import, 'load_case', lambda name: dict(case_id=name, must_have=[]))
+    monkeypatch.setattr(launcher, 'environment', lambda: {'PATH': str(tmp_path)})
+    monkeypatch.setattr(BlenderNativeBackend, '_require_blender', lambda self: '/usr/bin/blender')
+
+    def simulate(cmd, **kwargs):
+        if cmd == ['codex', '--version']:
+            return
+        assert cmd[-1] != '--live' and 'build' in cmd
+        print('[V5] sandbox ready, starting Blender', file=kwargs['stdout'], flush=True)
+        raise subprocess.TimeoutExpired(cmd, kwargs['timeout'])
+
+    monkeypatch.setattr(subprocess, 'run', simulate)
+    with pytest.raises(SystemExit, match=r'blender_timeout.*build timed out after 300s'):
+        launcher.main()
+    log = (tmp_path / 'runs/timeout.blender-check.log').read_text()
+    assert 'sandbox ready, starting Blender' in log
+    assert 'blender_timeout' in log
+    assert not (tmp_path / 'runs/timeout').exists()
