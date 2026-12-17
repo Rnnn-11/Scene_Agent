@@ -659,7 +659,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             write(run / 'guidance/world-model-status.json', result.model_dump())
                             save()
                         if anchor.admitted and drivers.author_global_fn:
-                            if 'global' not in state.checkpoints:
+                            if 'global-before' not in state.checkpoints:
                                 coarse = backend.capture_views_and_masks(
                                     Path(state.workspace),
                                     run / 'stage3/global-before',

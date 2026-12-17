@@ -19,6 +19,7 @@ from ..world.style import StyleBible
 from .evidence import Verdict, validate_verdict
 from .local_patch import PlanPatch, apply_patch, patch_context
 from .pipeline import V5Drivers
+from .visual_calls import SplitComparison, combine, disconnected, sheets
 
 
 class Proposal(Strict):
@@ -78,6 +79,20 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     clean.save(dest)
                 attachments.append(dest)
             key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
+            first = run / 'calls' / stage / key / '0'
+            if not cached_only and (not first.exists() or disconnected(first)):
+                if stage == 'v5_compare' and len(attachments) > 16:
+                    raise SplitComparison
+                labels = context.get('views') or context.get('real_views') or []
+                if stage in ('v5_build', 'v5_inspect', 'v5_final') and len(labels) > 32:
+                    tiled, layout = sheets(attachments[: len(labels)], labels, root)
+                    attachments = tiled + attachments[len(labels) :]
+                    payload['view_sheets'] = layout
+                    payload['image_instruction'] = (
+                        'Each sheet contains original renders in row-major order. '
+                        'Use individual view IDs. Ignore empty cells. Any reference stays separate.'
+                    )
+                    key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
             for retry in range(1 if once else cfg.max_failed_repairs + 1):
                 log = run / 'calls' / stage / key / str(retry)
                 if candidates and not log.exists():
@@ -96,15 +111,29 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     raw = read(result)
                     print('Replaying', log)
                 else:
-                    raw = agent.invoke(
-                        stage,
-                        root,
-                        log,
-                        payload,
-                        images=attachments,
-                        role=role,
-                        target_id=key,
-                    )
+                    for transport in range(2):
+                        dest = log if transport == 0 else log / 'stream-retry'
+                        if transport == 0 and attachments and disconnected(dest):
+                            continue
+                        try:
+                            raw = agent.invoke(
+                                stage,
+                                root,
+                                dest,
+                                payload,
+                                images=attachments,
+                                role=role,
+                                target_id=key,
+                            )
+                            break
+                        except Failure as exc:
+                            if (
+                                transport
+                                or not attachments
+                                or exc.code != 'blocked_live'
+                                or not disconnected(dest)
+                            ):
+                                raise
                 response = None
                 try:
                     response = schema.model_validate(
@@ -347,13 +376,31 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             (ws / path).write_text(source)
 
     def compare(a, b, meta):
-        return call(
-            'v5_compare',
-            dict(A=list(a), B=list(b)),
-            BlindABVerdict,
-            [*a.values(), *b.values()],
-            judge=True,
-        )
+        if not a or list(a) != list(b):
+            raise Failure('invalid_capture', 'A/B view keys must match in order')
+
+        def compare_group(keys):
+            return call(
+                'v5_compare',
+                dict(A=keys, B=keys),
+                BlindABVerdict,
+                [views[k] for views in (a, b) for k in keys],
+                judge=True,
+            )
+
+        keys = list(a)
+        try:
+            return compare_group(keys)
+        except SplitComparison:
+            rows = []
+            for start in range(0, len(keys), 8):
+                group = keys[start : start + 8]
+                print(
+                    f'[V5] blind comparison pairs {start + 1}-{start + len(group)}/{len(keys)}',
+                    flush=True,
+                )
+                rows.append(compare_group(group))
+            return combine(rows)
 
     def final(brief, views, temporal):
         return call(
