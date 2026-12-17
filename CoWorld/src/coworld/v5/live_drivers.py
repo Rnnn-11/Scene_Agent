@@ -50,7 +50,7 @@ def model_settings(config):
     return dict(author=freeze(codex), judge=freeze(config.get('independent_judge', codex)))
 
 
-def make_live_drivers(run, cfg):
+def make_live_drivers(run, cfg, *, cached_only=False):
     run = Path(run).resolve()
 
     def call(stage, context, schema, images=(), *, judge=False, check=None):
@@ -77,15 +77,42 @@ def make_live_drivers(run, cfg):
             key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
             for retry in range(1 if judge else cfg.max_failed_repairs + 1):
                 log = run / 'calls' / stage / key / str(retry)
-                raw = agent.invoke(
-                    stage, root, log, payload, images=attachments, role=role, target_id=key
-                )
+                if cached_only:
+                    receipt = log / 'receipt.json'
+                    result = log / 'result.json'
+                    template = Path(__file__).parents[1] / 'prompts' / (stage + '.md')
+                    prompt = template.read_text() + '\n' + json.dumps(payload, ensure_ascii=False)
+                    expected = digest(canonical([str(log.resolve()), prompt, agent.cfg, [], None]))
+                    if not receipt.is_file() or not result.is_file() or attachments:
+                        raise Failure('missing_cache', str(log))
+                    record = read(receipt)
+                    if record['key'] != expected or record['result_sha256'] != filehash(result):
+                        raise Failure('stale_revision', str(log))
+                    raw = read(result)
+                    print('Replaying', log)
+                else:
+                    raw = agent.invoke(
+                        stage,
+                        root,
+                        log,
+                        payload,
+                        images=attachments,
+                        role=role,
+                        target_id=key,
+                    )
                 try:
-                    response = schema.model_validate(json.loads(raw) if isinstance(raw, str) else raw)
+                    response = schema.model_validate(
+                        json.loads(raw) if isinstance(raw, str) else raw
+                    )
                     return check(response) if check else response
                 except (ValueError, Failure) as exc:
+                    if cached_only:
+                        print('Rejected', str(exc)[:1000])
                     if judge or retry == cfg.max_failed_repairs:
-                        raise Failure('invalid_score' if judge else 'invalid_response', stage) from exc
+                        raise Failure(
+                            'invalid_score' if judge else 'invalid_response',
+                            f'{stage}: {str(exc)[:1000]}',
+                        ) from exc
                     payload = dict(payload, validation_error=str(exc)[:2000])
         raise Failure('invalid_response', stage)
 
@@ -119,7 +146,23 @@ def make_live_drivers(run, cfg):
                 raise Failure('invalid_ir', 'temporal criterion without animation')
             errors = ir_conflicts(scene, proposal.plan, cameras=scene.camera_graph)
             if errors:
-                raise Failure('invalid_ir', str(errors[:8]))
+                from .plan_repair import align
+
+                repaired = align(scene, proposal.plan, errors)
+                if repaired is None:
+                    raise Failure('invalid_ir', str(errors[:8]))
+                repaired.validate_tree(proposal.plan, allow_pending_groups=pending)
+                for old, new in zip(scene.nodes, repaired.nodes, strict=True):
+                    if old.base != new.base:
+                        print(
+                            'Aligned attachment',
+                            old.id,
+                            old.base,
+                            '->',
+                            new.base,
+                            flush=True,
+                        )
+                scene = repaired
             proposal.plan.intent_sha256 = filehash(run / 'intent.json')
             return proposal.plan, scene, proposal.style
 

@@ -537,3 +537,25 @@ for operation in (
     for mode in ('bwrap', 'none'):
         with pytest.raises(Failure, match='(bubblewrap|sandbox)'):
             BlenderNativeBackend(dict(blender_binary=executable, sandbox=mode))._require_blender()
+
+
+def test_align_static_attachments():
+    from coworld.v5.plan_repair import align
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(8)
+    for i in range(0, 8, 2):
+        a, b = ir.nodes[i : i + 2]
+        a.base = [0, 0, i]
+        b.base = [1.6685, 0, i]
+        ir.spatial_relations.append(SpatialRelation(subject=a.id, target=b.id, relation='attached_to'))
+    errors = ir_conflicts(ir, plan)
+    assert len(errors) == 4
+    before = ir.model_dump()
+    repaired = align(ir, plan, errors)
+    assert ir.model_dump() == before
+    assert not ir_conflicts(repaired, plan)
+    assert repaired.nodes[0].base[0] == pytest.approx(0.6635)
+    ir.motion_graph = [{'node_id': n.id} for n in ir.nodes[:2]]
+    assert align(ir, plan, errors) is None
