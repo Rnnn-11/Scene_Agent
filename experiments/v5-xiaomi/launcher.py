@@ -141,12 +141,27 @@ def guidance(arm, frozen):
     return ['--qwen-python', str(python.absolute()), '--qwen-weights', str(Path(weights).resolve())]
 
 
+def launcher_active(run):
+    """The detached process inherits the exclusive launcher lock before publishing its state."""
+    try:
+        with (run.parent / f'.{run.name}.launcher.lock').open('r') as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 def report(run):
+    active = launcher_active(run)
     state_file = run / 'v5-state.json'
     if not state_file.exists():
         print(f'{run.name}  no checkpoint yet')
         return
     state = json.loads(state_file.read_text())
+    checkpoint = state['status']
+    status = 'starting' if active and checkpoint in ('blocked', 'prepared') else checkpoint
     edits = state['refinement_outcomes']
     repair = run / 'optimization' / 'plan-repair.json'
     summary = run / 'usage_summary.json'
@@ -155,7 +170,9 @@ def report(run):
         json.dumps(
             dict(
                 run=run.name,
-                status=state['status'],
+                status=status,
+                launcher_active=active,
+                checkpoint_status=checkpoint,
                 stage=state['current_stage'],
                 completed=state['completed_stages'],
                 elapsed_s=round(state['elapsed_s'], 1),
@@ -167,13 +184,13 @@ def report(run):
                 calls=usage.get('calls'),
                 known_tokens=usage.get('total_tokens'),
                 unknown_usage=usage.get('unknown_usage_calls'),
-                error=state.get('error'),
+                error=state.get('error') if status != 'starting' else None,
             ),
             ensure_ascii=False,
             indent=2,
         )
     )
-    return state['status']
+    return status
 
 
 def main():
