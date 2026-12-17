@@ -80,3 +80,37 @@ def sheets(paths, labels, root):
         output.append(dest)
         layout.append({'columns': cols, 'row_major_view_ids': labels[start : start + len(group)]})
     return output, layout
+
+
+def coverage_summary(coverage, names):
+    """Keep detailed per-mesh measurements local. View indexes refer to this batch."""
+    summary = {}
+    for key, row in coverage.items():
+        per_view = row['per_view']
+        visible = [(i, per_view.get(v, 0)) for i, v in enumerate(names) if per_view.get(v, 0) > 0]
+        components = row.get('components', {})
+        summary[key] = {
+            'visible_views': len(visible),
+            'pixels': sum(n for _, n in visible),
+            'verified_views': sum(n >= 512 for _, n in visible),
+            'top_view_index_pixels': sorted(visible, key=lambda item: -item[1])[:4],
+            'components_total': len(components),
+            'components_verified': sum(
+                any(c['per_view'].get(v, 0) >= 64 for v in names) for c in components.values()
+            ),
+        }
+    return summary
+
+
+def merge_inspections(batches):
+    """Retain the weakest observed score per dimension and distinct visible issues."""
+    merged = {}
+    for batch in batches:
+        for key, row in batch.items():
+            result = merged.setdefault(key, dict(row, issues=[]))
+            for dim in ('geometry', 'material', 'spatial', 'motion'):
+                val = row.get(dim)
+                if val is not None and (result.get(dim) is None or val < result[dim]):
+                    result[dim] = val
+            result['issues'] = list(dict.fromkeys(result['issues'] + row.get('issues', [])))
+    return merged

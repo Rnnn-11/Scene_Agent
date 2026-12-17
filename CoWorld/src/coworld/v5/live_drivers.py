@@ -19,7 +19,14 @@ from ..world.style import StyleBible
 from .evidence import Verdict, validate_verdict
 from .local_patch import PlanPatch, apply_patch, patch_context
 from .pipeline import V5Drivers
-from .visual_calls import SplitComparison, combine, disconnected, sheets
+from .visual_calls import (
+    SplitComparison,
+    combine,
+    coverage_summary,
+    disconnected,
+    merge_inspections,
+    sheets,
+)
 
 
 class Proposal(Strict):
@@ -50,6 +57,29 @@ def model_settings(config):
 
     codex = config.get('codex', {})
     return dict(author=freeze(codex), judge=freeze(config.get('independent_judge', codex)))
+
+
+def check_input(stage, payload):
+    # Include the template and JSON separators used by CodexAgent.invoke.
+    template = Path(__file__).parents[1] / 'prompts' / (stage + '.md')
+
+    def size():
+        text = template.read_text() + '\n' + json.dumps(payload, ensure_ascii=False)
+        return len(text.encode('utf-16-le')) // 2
+
+    limit = 1_048_576
+    if 'previous_response' in payload and size() > limit:
+        payload = dict(payload)
+        payload.pop('previous_response')
+        payload['repair_instruction'] = (
+            'Regenerate using the validation error. Prior output omitted for size.'
+        )
+    count = size()
+    if count > limit:
+        raise Failure('input_too_large', f'{stage}: {count} exceeds {limit} before invocation')
+    if stage == 'v5_inspect':
+        print(f'[V5] {stage} input length {count}', flush=True)
+    return payload
 
 
 def make_live_drivers(run, cfg, *, cached_only=False):
@@ -84,7 +114,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 if stage == 'v5_compare' and len(attachments) > 16:
                     raise SplitComparison
                 labels = context.get('views') or context.get('real_views') or []
-                if stage in ('v5_build', 'v5_inspect', 'v5_final') and len(labels) > 32:
+                if stage in ('v5_build', 'v5_inspect', 'v5_final') and len(labels) > (
+                    8 if stage == 'v5_inspect' else 32
+                ):
                     tiled, layout = sheets(attachments[: len(labels)], labels, root)
                     attachments = tiled + attachments[len(labels) :]
                     payload['view_sheets'] = layout
@@ -111,6 +143,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     raw = read(result)
                     print('Replaying', log)
                 else:
+                    payload = check_input(stage, payload)
                     for transport in range(2):
                         dest = log if transport == 0 else log / 'stream-retry'
                         if transport == 0 and attachments and disconnected(dest):
@@ -334,12 +367,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
     def inspect(ir, cap, folder, ledger):
         views = cap['rgb_paths']
-        payload = dict(
-            scene=ir.model_dump(),
-            requirements=read(run / 'case.json').get('must_have', []),
-            views=list(views),
-            coverage=cap['coverage'],
-        )
+        names = list(views)
+        if not names:
+            raise Failure('invalid_capture', 'inspection requires real renders')
+        requirements = read(run / 'case.json').get('must_have', [])
+        scene = ir.model_dump()
 
         def validate(out):
             valid = (
@@ -351,7 +383,32 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 raise Failure('invalid_inspection', 'unknown target')
             return {key: val.model_dump() for key, val in out.scores.items()}
 
-        return call('v5_inspect', payload, Inspection, views.values(), check=validate)
+        batches = []
+        # At most eight 3x3 sheets per request. Preserve every original view.
+        count = (len(names) + 71) // 72
+        width = (len(names) + count - 1) // count
+        for start in range(0, len(names), width):
+            group = names[start : start + width]
+            payload = {
+                'scene': scene,
+                'requirements': requirements,
+                'views': group,
+                'coverage': coverage_summary(cap['coverage'], group),
+                'coverage_note': 'Counts apply only to this batch. Top view indexes are zero-based. Score only visible evidence.',
+            }
+            print(
+                f'[V5] inspection views {start + 1}-{start + len(group)}/{len(names)}', flush=True
+            )
+            batches.append(
+                call(
+                    'v5_inspect',
+                    payload,
+                    Inspection,
+                    [views[name] for name in group],
+                    check=validate,
+                )
+            )
+        return merge_inspections(batches)
 
     def author(packet, ws):
         allowed = set(packet['allowed_paths'])

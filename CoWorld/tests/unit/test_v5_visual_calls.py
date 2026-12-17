@@ -120,3 +120,67 @@ def test_final_sheets_preserve_every_view(tmp_path, monkeypatch):
 
     monkeypatch.setattr(CodexAgent, 'invoke', invoke)
     assert not drivers(tmp_path).independent_judge_fn({'must_have': ['item']}, views, [])['passed']
+
+
+def test_large_inspection_uses_bounded_batches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    views = images(tmp_path, 201, 3)
+    counts = dict.fromkeys(views, 600)
+    parts = {f'part_{i}': {'per_view': counts} for i in range(2500)}
+    coverage = {'item': {'per_view': counts, 'components': parts}}
+    original = len(json.dumps(coverage))
+    assert original > 7_384_621
+    cfg = V5Config(
+        model_config_frozen={'author': {'model': 'mock', 'effort': 'high', 'timeout_s': 1}}
+    )
+    ir = SimpleNamespace(
+        nodes=[SimpleNamespace(id='item', region='zone')],
+        prototype_map=dict,
+        model_dump=dict,
+    )
+    write(tmp_path / 'case.json', {'must_have': ['fixture']})
+    batches = []
+
+    def invoke(self, stage, root, log, payload, *, images, **kwargs):
+        assert stage == 'v5_inspect' and len(images) <= 8
+        size = len(json.dumps(payload))
+        assert size < 30000
+        row = payload['input']['coverage']['item']
+        assert row['components_verified'] == 2500 and 'per_view' not in row
+        batches.append(payload['input']['views'])
+        return {
+            'scores': {
+                'item': {
+                    'geometry': 0.9,
+                    'material': 0.2 * len(batches),
+                    'spatial': 0.7,
+                    'issues': ['shared', str(len(batches))],
+                }
+            }
+        }
+
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke)
+    result = make_live_drivers(tmp_path, cfg).inspect_fn(
+        ir, {'rgb_paths': views, 'coverage': coverage}, tmp_path, None
+    )
+    assert [v for group in batches for v in group] == list(views)
+    assert result['item']['material'] == 0.2
+    assert result['item']['issues'] == ['shared', '1', '2', '3']
+    assert len(json.dumps(coverage)) == original
+
+
+def test_oversized_prompt_stops_before_invocation(tmp_path, monkeypatch):
+    from coworld.v5.live_drivers import check_input
+
+    huge = 'x' * 1_048_576
+    payload = check_input('v5_plan', {'previous_response': huge, 'input': 'unchanged'})
+    assert payload['input'] == 'unchanged' and 'previous_response' not in payload
+    monkeypatch.setattr(
+        CodexAgent, 'invoke', lambda *args, **kwargs: pytest.fail('unexpected CLI call')
+    )
+    with pytest.raises(Failure) as exc:
+        drivers(tmp_path).independent_judge_fn(
+            {'prompt': huge, 'must_have': []}, images(tmp_path, 1, 42), []
+        )
+    assert exc.value.code == 'input_too_large'

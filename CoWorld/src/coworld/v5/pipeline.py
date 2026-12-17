@@ -695,10 +695,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                             if not state.refinement_outcomes[-1]['accepted']:
                                 coarse = checked_cap('coarse')
+                            elif 'global-after' in state.checkpoints:
+                                coarse = checked_cap('global-after')
                             else:
                                 coarse = inspect_views(
                                     backend, Path(state.workspace), run / 'stage3/views', ir, cfg
                                 )
+                                keep_cap('global-after', coarse)
+                                save()
                     refresh(coarse, 'initial')
                     if flags.use_quality_map_loop:
                         _, report = rebalance_heroes(ir, qm, promote_threshold=cfg.promote_threshold)
