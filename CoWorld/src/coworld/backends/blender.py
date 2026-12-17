@@ -13,6 +13,7 @@ from PIL import Image
 from ..scene_records import ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from ..world.ir import WorldIR
+from ..world.spatial import passage_role
 from ..world.massing import _support_elevation, ir_conflicts, save_ir_whitebox
 from .base import (
     AssembleResult,
@@ -104,7 +105,10 @@ def _metadata(ir, plan):
             terrain = _support_elevation(node, by_id, ir.terrain, v.base[0], v.base[2])
             if abs(terrain - v.base[1]) <= 0.015:
                 expected = terrain
-        return dict(v.model_dump(), ground_y=expected)
+        spec = dict(v.model_dump(), ground_y=expected)
+        if v.kind == 'void':
+            spec['passage'] = passage_role(v.role)
+        return spec
 
     instances = [
         dict(

@@ -257,14 +257,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 and stored == prompt
                 and read(config_path) == cfg.model_dump()
                 and files.get('v5_runner.py')
-                == '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74'
+                == '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc'
             ):
-                # Only unbuilt checkpoints from the previous validator can advance.
-                old_files = files.copy()
-                old_files['v5_runner.py'] = '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'
-                old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
-                if state.fingerprint == digest(canonical([prompt, cfg.model_dump(), old_runtime])):
-                    state.fingerprint = current
+                # Only unbuilt checkpoints from known validator versions can advance.
+                for previous_runner in (
+                    '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482',
+                    '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74',
+                ):
+                    old_files = files.copy()
+                    old_files['v5_runner.py'] = previous_runner
+                    old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
+                    if state.fingerprint == digest(canonical([prompt, cfg.model_dump(), old_runtime])):
+                        state.fingerprint = current
+                        break
             if (
                 stored != prompt
                 or read(config_path) != cfg.model_dump()
@@ -572,7 +577,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         else {}
                     ),
                 )
-                for attempt in range(cfg.max_failed_repairs + 1):
+                attempts = list(range(cfg.max_failed_repairs + 1))
+                exhausted = all(f'coarse-repair-{i}' in state.checkpoints for i in attempts[:-1])
+                if exhausted:
+                    attempts.reverse()
+                for attempt in attempts:
+                    if exhausted:
+                        key = f'coarse-repair-{attempt - 1}' if attempt else 'coarse-sources'
+                        sources = _load(run, state.checkpoints[key])
                     with tempfile.TemporaryDirectory(dir=run) as tmp:
                         ws = Path(tmp) / 'scene'
                         try:
@@ -583,7 +595,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         except Failure as exc:
                             if exc.code not in {'coarse_gate_failed', 'blender_failed', 'missing_source'}:
                                 raise
-                            if not drivers.repair_coarse_fn or attempt >= cfg.max_failed_repairs:
+                            if exhausted and attempt:
+                                continue
+                            if exhausted or not drivers.repair_coarse_fn or attempt >= cfg.max_failed_repairs:
                                 raise
                             sources = receipt(
                                 f'coarse-repair-{attempt}',

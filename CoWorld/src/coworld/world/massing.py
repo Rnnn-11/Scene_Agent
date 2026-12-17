@@ -5,7 +5,7 @@ from itertools import combinations
 from ..scene_records import artifact
 from ..workspace import read, write
 from .prototype import diagnose_repetition
-from .spatial import boundary_region_pairs
+from .spatial import boundary_region_pairs, passage_role
 
 CORRIDOR_MIN_HEIGHT = 2.5
 CAMERA_CLEARANCE = 0.35
@@ -412,8 +412,15 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
             pass
         elif vol.grounded and node.grounded:
             if support_rel is not None:
-                expected_y = _node_top_y(by_id[support_rel.target])
+                other = by_id[support_rel.target]
+                expected_y = _node_top_y(other)
                 tol = max(support_tol, support_rel.tolerance_m)
+                # Same-level bracing must still make contact in the mesh gate.
+                if (node.support_y is not None and other.support_y is not None and other.grounded
+                        and abs(node.support_y - other.support_y) <= 0.001
+                        and abs(other.base[1] - other.support_y) <= 0.015
+                        and abs(vol.base[1] - node.support_y) <= 0.015):
+                    expected_y, tol = node.support_y, 0.015
             elif node.support and node.support in by_id:
                 expected_y = _node_top_y(by_id[node.support])
                 tol = support_tol
@@ -441,7 +448,7 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
         for nv, vv in voids:
             if vv.role == 'motion_corridor' and ns.id == nv.id:
                 continue
-            if (ns.id, nv.id) in exempt_void_pairs and vv.role in ('portal', 'passage', 'motion_corridor', 'opening', 'channel'):
+            if (ns.id, nv.id) in exempt_void_pairs and passage_role(vv.role):
                 continue
             if _obb_intersects(vs.base, vs.size, vs.yaw, vv.base, vv.size, vv.yaw):
                 errors.append(dict(

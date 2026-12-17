@@ -140,6 +140,27 @@ def cameras():
     }
 
 
+def nearest_surface(moving, others):
+    """Prune part pairs whose box distance already exceeds the best exact distance."""
+    best = math.inf
+    for part in moving:
+        for other in others:
+            lower = sum(max(0, x[0] - y[1], y[0] - x[1]) ** 2 for x, y in zip(part[2], other[2]))
+            if lower > best * best:
+                continue
+            for pt in part[1]:
+                hit = (
+                    other[0].find_nearest(pt, best)
+                    if math.isfinite(best)
+                    else other[0].find_nearest(pt)
+                )
+                if hit[0] is not None:
+                    best = min(best, hit[3])
+                    if best == 0:
+                        return 0.0
+    return best if math.isfinite(best) else None
+
+
 def validate(data):
     scene = bpy.context.scene
     nodes = {n['id']: n for n in data['instances']}
@@ -153,15 +174,20 @@ def validate(data):
         if r['relation'] in ('embedded_in', 'attached_to', 'floats_on')
     }
     voids = [
-        (n['id'], v, void_mesh(v)) for n in nodes.values() for v in n['bounds'] if v['kind'] == 'void'
+        (n['id'], v, void_mesh(v))
+        for n in nodes.values()
+        for v in n['bounds']
+        if v['kind'] == 'void'
     ]
     through = {(r['subject'], r['target']) for r in relations if r['relation'] == 'passes_through'}
     supports = {r['subject']: r['target'] for r in relations if r['relation'] == 'supported_by'}
     starts = {}
     for frame in data['frames']:
+        print('[V5] validating frame', frame, flush=True)
         scene.frame_set(frame)
         graph = bpy.context.evaluated_depsgraph_get()
         parts = {k: [geometry(o, graph) for o in v] for k, v in meshes.items()}
+        print('[V5] evaluated mesh parts', sum(map(len, parts.values())), flush=True)
         stamps[str(frame)] = {k: sorted(p[3] for p in v) for k, v in parts.items()}
         sample = {'frame': frame, 'motion': {}, 'cameras': {}, 'support': {}, 'clearance': {}}
         for nid in sorted(set(parts) & set(nodes)):
@@ -172,18 +198,11 @@ def validate(data):
             delta = center - starts[nid]
             track = next((t for t in data['motion'] if t['node_id'] == nid), None)
             if track:
-                distances = (
-                    tree[0].find_nearest(pt)[3]
-                    for other in parts
-                    if other != nid
-                    for tree in parts[other]
-                    for part in parts[nid]
-                    for pt in part[1]
-                )
+                others = [tree for other in parts if other != nid for tree in parts[other]]
                 sample['motion'][nid] = dict(
                     center=list(center),
                     displacement_m=delta.length,
-                    nearest_vertex_to_surface_m=min(distances, default=None),
+                    nearest_vertex_to_surface_m=nearest_surface(parts[nid], others),
                 )
                 if frame in track['frames']:
                     expected = Vector(track['points'][track['frames'].index(frame)]) - Vector(
@@ -196,29 +215,60 @@ def validate(data):
             for owner, v, void in voids:
                 if v['role'] == 'motion_corridor' and owner == nid:
                     continue
-                if (nid, owner) in through and v['role'] in (
-                    'portal',
-                    'passage',
-                    'motion_corridor',
-                    'opening',
-                    'channel',
-                ):
+                if (nid, owner) in through and v.get('passage'):
                     continue
                 if any(overlap(part, void) for part in parts[nid]):
-                    errors.append(dict(kind='mesh_void_intrusion', ids=[nid, owner], frame=frame))
+                    errors.append(
+                        dict(
+                            kind='mesh_void_intrusion',
+                            ids=[nid, owner],
+                            frame=frame,
+                            void=v['id'],
+                            role=v['role'],
+                        )
+                    )
             base = min(p.y for p in points)
-            grounded = any(v.get('ground_y') is not None and abs(v['base'][1] - base) <= 0.015
-                           for v in node['bounds'])
+            grounded = any(
+                v.get('ground_y') is not None and abs(v['base'][1] - base) <= 0.015
+                for v in node['bounds']
+            )
             support = supports.get(nid, None if grounded else node.get('support'))
             sample['support'][nid] = dict(base_y=base)
             if support in parts and node['grounded']:
                 contacts_below = [p for p in points if abs(p.y - base) < 0.002]
                 gap = min(
-                    part[0].find_nearest(world(p))[3] for p in contacts_below for part in parts[support]
+                    part[0].find_nearest(world(p))[3]
+                    for p in contacts_below
+                    for part in parts[support]
                 )
+                # A shared explicit floor allows lateral bracing. Require actual
+                # mesh contact at the same strict distance as a bottom support.
+                other = nodes[support]
+                if (
+                    gap > 0.015
+                    and node.get('support_y') is not None
+                    and other.get('support_y') is not None
+                    and other['grounded']
+                    and abs(base - node['support_y']) <= 0.015
+                    and abs(other['support_y'] - node['support_y']) <= 0.001
+                    and abs(min(p[2][2][0] for p in parts[support]) - other['support_y']) <= 0.015
+                ):
+                    side = min(
+                        nearest_surface(parts[nid], parts[support]),
+                        nearest_surface(parts[support], parts[nid]),
+                    )
+                    sample['support'][nid].update(bottom_gap_m=gap, lateral_gap_m=side)
+                    gap = min(gap, side)
                 sample['support'][nid]['gap_m'] = gap
                 if gap > 0.015:
-                    errors.append(dict(kind='support_gap', ids=[nid, support], frame=frame, gap_m=gap))
+                    errors.append(
+                        dict(
+                            kind='support_gap',
+                            ids=[nid, support],
+                            frame=frame,
+                            **sample['support'][nid],
+                        )
+                    )
             solids = [v for v in node['bounds'] if v['kind'] == 'solid']
             if any(not any(in_volume(p - delta, v) for v in solids) for p in points):
                 errors.append(dict(kind='outside_envelope', ids=[nid], frame=frame))
@@ -258,7 +308,9 @@ def validate(data):
                             if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
                                 continue
                         errors.append(
-                            dict(kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame)
+                            dict(
+                                kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame
+                            )
                         )
         for rel in relations:
             a, b = rel['subject'], rel['target']
@@ -276,13 +328,7 @@ def validate(data):
                 )
             ):
                 continue
-            distance = min(
-                t[0].find_nearest(p)[3]
-                for x, y in ((a, b), (b, a))
-                for t in parts[x]
-                for other in parts[y]
-                for p in other[1]
-            )
+            distance = min(nearest_surface(parts[a], parts[b]), nearest_surface(parts[b], parts[a]))
             sample['clearance'][rel['id']] = distance
             if rel['relation'] == 'floats_on':
                 # Blender world Z is logical Y. Use the declared target as surface.

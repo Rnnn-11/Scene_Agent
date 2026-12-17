@@ -23,9 +23,10 @@ def replay_coarse(run, binary, sandbox):
         ir = WorldIR.model_validate(snapshot['ir'])
         backend = BlenderNativeBackend({'blender_binary': str(binary), 'sandbox': sandbox})
         names = ['coarse-sources'] + [f'coarse-repair-{i}' for i in range(cfg.max_failed_repairs)]
-        for name in names:
-            if name not in state.checkpoints:
-                raise Failure('missing_cache', f'No saved {name}. No model call made.')
+        saved = [name for name in names if name in state.checkpoints]
+        if not saved:
+            raise Failure('missing_cache', 'No saved coarse modules. No model call made.')
+        for name in reversed(saved):
             sources = _load(run, state.checkpoints[name])
             print('Checking', name, 'modules', len(sources), flush=True)
             with tempfile.TemporaryDirectory() as tmp:
@@ -42,14 +43,14 @@ def replay_coarse(run, binary, sandbox):
                     print('Coarse replay passed', name, 'nodes', len(ir.nodes))
                     return
                 conflicts = gate.l4_mesh_check['conflicts']
-                print('Rejected', name, 'mesh conflicts', len(conflicts))
+                print('Rejected', name, 'mesh conflicts', len(conflicts) if conflicts else 'unverified')
                 if not conflicts:
                     print(str(gate.errors)[:1000])
                 nodes = {n.id: n for n in ir.nodes}
                 seen = set()
                 for error in conflicts:
                     ids = error.get('ids', [])
-                    key = (error['kind'], *(nodes[i].prototype_id for i in ids if i in nodes))
+                    key = (error['kind'], error.get('void'), *(nodes[i].prototype_id for i in ids if i in nodes))
                     if key in seen:
                         continue
                     seen.add(key)

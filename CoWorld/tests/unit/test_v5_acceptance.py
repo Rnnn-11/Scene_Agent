@@ -1027,3 +1027,48 @@ def test_unbuilt_checkpoint_allows_only_previous_validator(tmp_path, monkeypatch
     write(tmp_path / 'v5-state.json', state)
     with pytest.raises(Failure, match='backend changed'):
         run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)
+
+
+@native
+def test_shared_floor_bracing_and_passage_roles(tmp_path):
+    from coworld.world.ir import Volume
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    first, second = ir.nodes
+    first.base = [0.0, 0.0, 0.0]
+    second.base = [1.0, 0.0, 0.0]
+    first.support_y = second.support_y = 0.0
+    first.volumes = [
+        Volume(id='base', kind='solid', base=[0.0, 0.0, 0.0], size=[0.2, 0.6, 0.2]),
+        Volume(id='top', kind='solid', base=[0.0, 0.6, 0.0], size=[1.0, 0.4, 1.0], grounded=False),
+    ]
+    ir.spatial_relations = [
+        SpatialRelation(subject=first.id, target=second.id, relation='supported_by')
+    ]
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+    gate = backend.validate_gates(ws, tmp_path / 'gate', ir=ir)
+    assert gate.passed, gate.errors
+    info = gate.checks['blender_reopen_and_bvh']['samples'][0]['support'][first.id]
+    assert info['bottom_gap_m'] > 0.3 and info['lateral_gap_m'] < 0.015
+    second.base[0] = 1.07
+    gate = backend.validate_gates(ws, tmp_path / 'gap', ir=ir)
+    assert any(e['kind'] == 'support_gap' for e in gate.l4_mesh_check['conflicts'])
+    ir.spatial_relations = [
+        SpatialRelation(subject=first.id, target=second.id, relation='passes_through')
+    ]
+    second.volumes = [
+        *second.effective_volumes(),
+        Volume(
+            id='free', kind='void', role='main passage', base=[0.0, 0.0, 0.0], size=[1.0, 1.0, 1.0]
+        ),
+    ]
+    assert backend.validate_gates(ws, tmp_path / 'through', ir=ir).passed
+    second.volumes[-1].role = 'protected passage'
+    gate = backend.validate_gates(ws, tmp_path / 'protected', ir=ir)
+    assert any(
+        e['kind'] == 'mesh_void_intrusion' and e['role'] == 'protected passage'
+        for e in gate.l4_mesh_check['conflicts']
+    )

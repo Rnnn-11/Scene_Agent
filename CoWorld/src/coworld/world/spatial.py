@@ -1,4 +1,5 @@
 """Typed spatial relations that govern legal geometric contact, immersion, crossing and clearance."""
+import re
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -77,3 +78,12 @@ def boundary_region_pairs(ir) -> list[dict]:
         {'regions': [a, b], 'relation_ids': sorted(set(rel_ids))}
         for (a, b), rel_ids in sorted(pairs.items())
     ]
+
+
+def passage_role(role):
+    # Treat compound labels like "central opening" consistently in both gates.
+    tokens = set(re.findall(r'[a-z]+', role.lower()))
+    if tokens & {'no', 'not', 'blocked', 'forbidden', 'exclusion', 'reserved', 'protected', 'keepout', 'closed'}:
+        return False
+    return bool(tokens & {'portal', 'passage', 'opening', 'channel', 'passageway', 'tunnel',
+                          'underpass', 'corridor', 'navigation', 'through', 'transit', 'aperture'})
