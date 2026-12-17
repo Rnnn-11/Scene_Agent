@@ -82,3 +82,19 @@ def test_report_shows_plan_repair(tmp_path, monkeypatch, capsys):
     write(tmp_path / 'optimization/plan-repair.json', {'attempt': 1, 'conflicts': 2})
     assert launcher.report(tmp_path) == 'running'
     assert json.loads(capsys.readouterr().out)['plan_repair']['conflicts'] == 2
+
+
+def test_coarse_check_skips_credentials_and_model(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    from coworld.v5 import coarse_replay
+
+    calls = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('BLENDER_BIN', str(tmp_path / 'blender'))
+    monkeypatch.setattr(sys, 'argv', ['launcher.py', 'check-coarse', '--run', 'cached'])
+    monkeypatch.setattr(launcher, 'environment', lambda: pytest.fail('model environment used'))
+    monkeypatch.setattr(coarse_replay, 'replay_coarse', lambda *args: calls.append(args))
+    launcher.main()
+    assert calls[0][0].name == 'cached' and calls[0][2] == 'landlock'

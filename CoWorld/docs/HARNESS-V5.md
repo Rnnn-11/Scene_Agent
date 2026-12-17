@@ -145,3 +145,9 @@ PYTHONPATH="$NATIVE/harness" "$NATIVE/.venv/bin/python" ../experiments/official-
 `max_failed_repairs` 默认值为 2，分别限制输出纠错、规划局部修复、参考重试和每次精修的建模重试。渲染补拍和失败重试使用 `max_capture_attempts`。各层限制独立，调用次数可能叠加，不能当成总费用上限。未确认的模型调用保留 pending，禁止自动重发。
 
 在 CoWorld 目录执行 `python -m coworld.v5.plan_repair runs/<运行名>` 可离线回放规划。出现 `missing_cache` 表示下一步需要尚未缓存的结果。使用原运行名执行 live resume 会调用模型并产生用量。小米启动器的 `status` 和 `watch` 会读取 `optimization/plan-repair.json`。字段 `accepted` 表示最近一个补丁得到保留，是否完成需同时检查剩余冲突和阶段。每轮候选及反馈见 `optimization/plan-patch-*.json`，精修拒绝记录见各编辑目录下的 `rejected-edit.json`。跨版本恢复用于诊断，正式对比实验请统一代码版本和配置。
+
+### 离线复核白模
+
+在仓库根目录运行 `bash experiments/v5-xiaomi/run.sh check-coarse --run <运行名>`。适用于停在 `stage2_coarse` 且尚未选定工作区的实验。按原顺序读取快照和白模源码回执，在临时目录隔离构建并重开验证，首个合格版本即停止。命令不修改实验断点，不加载 Qwen，不调用模型。失败时按错误类型及相关原型列出代表性冲突；通过后可使用原运行名恢复。
+
+声明浮动关系的对象按实际网格的表面高度与最低点之差检查浸入深度，保留接触检查。侧向附着与支撑字段指向同一对象时，仅在底部与声明地面高度吻合且未显式指定承重关系时按落地和附着分别检查。显式承重仍检查底部与支撑网格的间隙。

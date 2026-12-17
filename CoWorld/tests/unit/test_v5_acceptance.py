@@ -922,3 +922,108 @@ def test_plan_structure_retry_identifies_exact_nodes(tmp_path, monkeypatch):
     assert len(seen) == 2
     assert 'unit_0' in seen[1]['tree_issues'][0]
     assert seen[1]['previous_response']['ir']['nodes'][0]['support'] == 'missing'
+
+
+@native
+def test_float_draft_thin_surface_and_cached_replay(tmp_path, capsys):
+    from coworld.v5.coarse_replay import replay_coarse
+    from coworld.v5.pipeline import _store
+    from coworld.v5.state import V5State
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    a, b = ir.nodes
+    a.base = [0.0, -0.25, 0.0]
+    b.base = [0.0, -0.02, 0.0]
+    b.size = [4.0, 0.02, 4.0]
+    a.grounded = b.grounded = False
+    ir.spatial_relations = [
+        SpatialRelation(
+            subject=a.id,
+            target=b.id,
+            relation='floats_on',
+            allowed_immersion_m=[0.2, 0.3],
+            tolerance_m=0.01,
+        )
+    ]
+    run = tmp_path / 'cached'
+    state = V5State(
+        fingerprint='test',
+        current_stage='stage2_coarse',
+        snapshot=_store(run, {'ir': ir.model_dump(), 'plan': plan.model_dump()}),
+        checkpoints={'coarse-sources': _store(run, {})},
+    )
+    write(run / 'v5-state.json', state.model_dump())
+    write(run / 'v5-config.json', V5Config().model_dump())
+    replay_coarse(run, shutil.which('blender'), 'bwrap')
+    assert 'Coarse replay passed' in capsys.readouterr().out
+    assert read(run / 'v5-state.json') == state.model_dump()
+    a.base[1] = -0.5
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+    gate = backend.validate_gates(ws, tmp_path / 'check', ir=ir)
+    assert any(c['kind'] == 'invalid_immersion' for c in gate.l4_mesh_check['conflicts'])
+
+
+@native
+def test_lateral_contact_requires_ground_and_real_attachment(tmp_path):
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    a, b = ir.nodes
+    a.base = [0.0, 0.0, 0.0]
+    b.base = [1.0, 0.5, 0.0]
+    b.grounded = False
+    a.support = b.id
+    ir.spatial_relations = [SpatialRelation(subject=a.id, target=b.id, relation='attached_to')]
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+    assert backend.validate_gates(ws, tmp_path / 'valid', ir=ir).passed
+    a.base[1] = 0.2
+    gate = backend.validate_gates(ws, tmp_path / 'bad', ir=ir)
+    assert any(c['kind'] == 'support_gap' for c in gate.l4_mesh_check['conflicts'])
+    a.base[1] = 0.0
+    b.base[0] = 2.0
+    gate = backend.validate_gates(ws, tmp_path / 'apart', ir=ir)
+    assert any(c['kind'] == 'mesh_clearance' for c in gate.l4_mesh_check['conflicts'])
+    b.base[0] = 1.0
+    ir.spatial_relations.append(SpatialRelation(subject=a.id, target=b.id, relation='supported_by'))
+    gate = backend.validate_gates(ws, tmp_path / 'support', ir=ir)
+    assert any(c['kind'] == 'support_gap' for c in gate.l4_mesh_check['conflicts'])
+
+
+def test_unbuilt_checkpoint_allows_only_previous_validator(tmp_path, monkeypatch):
+    from coworld.v5 import pipeline
+    from coworld.v5.pipeline import V5Drivers, run_v5
+
+    cfg = V5Config(arm='C')
+    drivers = V5Drivers(plan_fn=lambda *_: None)
+
+    def prior(path):
+        if path.name == 'v5_runner.py':
+            return '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'
+        return filehash(path)
+
+    with monkeypatch.context() as old:
+        old.setattr(pipeline, 'filehash', prior)
+        state = run_v5(tmp_path, 'assembly', cfg, drivers, prepare_only=True)
+    state['current_stage'] = 'stage2_coarse'
+    state['status'] = 'blocked'
+    write(tmp_path / 'v5-state.json', state)
+    current = run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)
+    assert current['fingerprint'] != state['fingerprint']
+    with pytest.raises(Failure, match='backend changed'):
+        run_v5(
+            tmp_path,
+            None,
+            cfg,
+            V5Drivers(plan_fn=lambda *_: None, backend_cfg={'sandbox': 'landlock'}),
+            resume=True,
+            prepare_only=True,
+        )
+    state['current_stage'] = 'stage3_anchor'
+    write(tmp_path / 'v5-state.json', state)
+    with pytest.raises(Failure, match='backend changed'):
+        run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)

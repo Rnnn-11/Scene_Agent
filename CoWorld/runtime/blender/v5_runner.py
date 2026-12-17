@@ -207,7 +207,9 @@ def validate(data):
                 if any(overlap(part, void) for part in parts[nid]):
                     errors.append(dict(kind='mesh_void_intrusion', ids=[nid, owner], frame=frame))
             base = min(p.y for p in points)
-            support = supports.get(nid, node.get('support'))
+            grounded = any(v.get('ground_y') is not None and abs(v['base'][1] - base) <= 0.015
+                           for v in node['bounds'])
+            support = supports.get(nid, None if grounded else node.get('support'))
             sample['support'][nid] = dict(base_y=base)
             if support in parts and node['grounded']:
                 contacts_below = [p for p in points if abs(p.y - base) < 0.002]
@@ -243,12 +245,16 @@ def validate(data):
                         hits = overlap(left, right)
                         if not hits:
                             continue
+                        if rel and rel['relation'] == 'floats_on':
+                            # Validate draft once per object below. A thin surface's
+                            # intersection thickness does not measure immersion.
+                            continue
                         if rel:
                             depths = [
                                 min(x[1], y[1]) - max(x[0], y[0]) for x, y in zip(left[2], right[2])
                             ]
                             lower, upper = rel['allowed_immersion_m'] or (0, 0)
-                            depth = depths[2] if rel['relation'] == 'floats_on' else min(depths)
+                            depth = min(depths)
                             if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
                                 continue
                         errors.append(
@@ -278,6 +284,15 @@ def validate(data):
                 for p in other[1]
             )
             sample['clearance'][rel['id']] = distance
+            if rel['relation'] == 'floats_on':
+                # Blender world Z is logical Y. Use the declared target as surface.
+                draft = max(p[2][2][1] for p in parts[b]) - min(p[2][2][0] for p in parts[a])
+                sample.setdefault('immersion', {})[rel['id']] = draft
+                lo, hi = rel['allowed_immersion_m'] or (0.05, 0.5)
+                tol = rel['tolerance_m']
+                if not lo - tol - 1e-6 <= draft <= hi + tol + 1e-6:
+                    errors.append(dict(kind='invalid_immersion', ids=[a, b], frame=frame,
+                                       measured_m=draft, allowed_m=[lo, hi]))
             if rel['relation'] == 'clearance_from':
                 failed = distance + 0.001 < rel['min_clearance_m']
             else:

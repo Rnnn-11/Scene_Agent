@@ -84,6 +84,9 @@ def _metadata(ir, plan):
         if r.relation in ('attached_to', 'floats_on', 'embedded_in', 'supported_by')
     }
 
+    attached = {(r.subject, r.target) for r in ir.spatial_relations if r.relation == 'attached_to'}
+    supported = {r.subject for r in ir.spatial_relations if r.relation == 'supported_by'}
+
     def volume_spec(node, v):
         expected = None
         if (
@@ -94,6 +97,13 @@ def _metadata(ir, plan):
             and node.support not in by_id
         ):
             expected = _support_elevation(node, by_id, ir.terrain, v.base[0], v.base[2])
+        # A lateral attachment may coexist with a grounded base. Only use terrain
+        # when it independently corroborates the declared base elevation.
+        if (node.grounded and v.grounded and v.kind == 'solid' and node.id not in supported
+                and (node.id, node.support) in attached):
+            terrain = _support_elevation(node, by_id, ir.terrain, v.base[0], v.base[2])
+            if abs(terrain - v.base[1]) <= 0.015:
+                expected = terrain
         return dict(v.model_dump(), ground_y=expected)
 
     instances = [

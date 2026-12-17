@@ -182,13 +182,24 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        'action', choices=['check', 'check-qwen', 'start', 'status', 'watch', 'resume']
+        'action', choices=['check', 'check-qwen', 'check-coarse', 'start', 'status', 'watch', 'resume']
     )
     parser.add_argument('--run', default='v5-canal-g-01')
     parser.add_argument('--case')
     parser.add_argument('--arm', choices=list('CDEFG'))
     args = parser.parse_args()
     run = runpath(args.run)
+    if args.action == 'check-coarse':
+        from coworld.v5.coarse_replay import replay_coarse
+
+        binary = Path(os.environ.get('BLENDER_BIN', LEGACY / '3dcodeverse/.bin/blender52/blender')).absolute()
+        if binary.is_relative_to('/mnt'):
+            binary = stage_blender(binary, Path(f'/tmp/coworld-v5-blender-{os.getuid()}'))
+        try:
+            replay_coarse(run, binary, config(CONFIG)['blender_sandbox'])
+        except Failure as exc:
+            raise SystemExit(f'{exc.code}: {exc}') from exc
+        return
     if args.action in ('status', 'watch'):
         while True:
             status = report(run)

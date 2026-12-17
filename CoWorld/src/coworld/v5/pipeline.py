@@ -239,17 +239,36 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             index = Path(cfg.qwen_weights) / 'model_index.json'
             if index.is_file():
                 runtime['qwen_index_sha256'] = filehash(index)
-        runtime['runtime_sha256'] = digest(canonical({p.name: filehash(p) for p in templates + workers}))
+        files = {p.name: filehash(p) for p in templates + workers}
+        runtime['runtime_sha256'] = digest(canonical(files))
         if state_path.exists():
             if not resume and not prepare_only:
                 raise Failure('run_exists', str(run))
             state = V5State.model_validate(read(state_path))
             stored = prompt_path.read_text()
             prompt = stored if prompt is None else prompt
+            current = digest(canonical([prompt, cfg.model_dump(), runtime]))
+            if (
+                state.fingerprint != current
+                and resume
+                and state.current_stage == 'stage2_coarse'
+                and not state.workspace
+                and not state.deliverable
+                and stored == prompt
+                and read(config_path) == cfg.model_dump()
+                and files.get('v5_runner.py')
+                == '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74'
+            ):
+                # Only unbuilt checkpoints from the previous validator can advance.
+                old_files = files.copy()
+                old_files['v5_runner.py'] = '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'
+                old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
+                if state.fingerprint == digest(canonical([prompt, cfg.model_dump(), old_runtime])):
+                    state.fingerprint = current
             if (
                 stored != prompt
                 or read(config_path) != cfg.model_dump()
-                or state.fingerprint != digest(canonical([prompt, cfg.model_dump(), runtime]))
+                or state.fingerprint != current
             ):
                 raise Failure('stale_revision', 'prompt, configuration or backend changed')
         else:
