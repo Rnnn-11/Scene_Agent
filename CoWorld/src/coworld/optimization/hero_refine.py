@@ -116,8 +116,10 @@ def transact(
     target,
     qm,
     tier='code_only',
+    max_repairs=0,
 ):
     """Author and rebuild a disposable copy. Only a verified winner replaces the parent."""
+    wd.mkdir(parents=True, exist_ok=True)
     changed = []
 
     def finish(status, errors=(), unauthorized=(), verdict=None):
@@ -164,6 +166,13 @@ def transact(
         packet['instances'] = [
             n.model_dump() for n in ir.nodes if f'assets/{n.prototype_id}.py' in allowed
         ]
+        if qm and target in qm.entries:
+            entry = qm.entries[target]
+            packet['inspection'] = {
+                'issues': entry.unresolved_issues,
+                'prior_attempts': entry.repair_attempts,
+                'verified_views': entry.view_count,
+            }
         author(packet, candidate)
         links = [
             str(p.relative_to(candidate))
@@ -183,6 +192,20 @@ def transact(
             return finish('reverted_ab', ['no edits'])
         gate = backend.validate_gates(candidate, wd / 'after-gates', ir=ir)
         if not gate.passed:
+            if max_repairs and all((candidate / path).is_file() for path in changed):
+                # Only checked in-scope sources enter the repair request. Start again from parent.
+                feedback = {
+                    'gate_errors': gate.errors,
+                    'failed_sources': {path: (candidate / path).read_text() for path in changed},
+                    'instruction': 'Fix the failed candidate in scope. The workspace is the original parent.',
+                }
+                write(wd / 'rejected-edit.json', feedback)
+                return transact(
+                    ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'repair',
+                    packet=dict(packet, repair=feedback), allowed=allowed, author=author,
+                    judge=judge, before=before, stage=stage, target=target, qm=qm, tier=tier,
+                    max_repairs=max_repairs - 1,
+                )
             return finish('reverted_gate', gate.errors)
         left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
         permitted = {n.id for n in ir.nodes if f'assets/{n.prototype_id}.py' in changed}
@@ -311,6 +334,7 @@ def refine_hero_prototype(
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
     daemon=None,
     quality_map=None,
+    max_repairs=0,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute Stage 4 Hero multi-view refinement with anti-diffusion, L4 gate check and real-3D blind A/B."""
@@ -345,6 +369,7 @@ def refine_hero_prototype(
             visible_context=f'Hero prototype {prototype_id} ({proto.category}) rendered in scene context with neighbors.',
             refinement_focus=f'{proto.brief}. Checks: {", ".join(proto.checks)}.',
             seed=seed,
+            max_repairs=max_repairs,
         )
 
     packet = build_hero_refinement_packet(
@@ -371,5 +396,6 @@ def refine_hero_prototype(
         stage='hero_refine',
         target=prototype_id,
         qm=quality_map,
+        max_repairs=max_repairs,
         tier=guidance.tier if guidance else 'code_only',
     )

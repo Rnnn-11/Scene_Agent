@@ -113,7 +113,24 @@ def check_cross_view_consistency(view_a_path: Path | str, view_b_path: Path | st
     }
 
 
-def run_visual_guidance(
+def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
+    """Keep every rejected reference separate and reuse its receipt after interruption."""
+    focus = kwargs['refinement_focus']
+    dest = Path(dest_dir)
+    result = _generate_reference(daemon, dest_dir=dest, seed=seed, **kwargs)
+    for attempt in range(1, max_repairs + 1):
+        if result.admitted:
+            break
+        retry_dir = dest.with_name(f'{dest.name}-repair-{attempt}')
+        kwargs['refinement_focus'] = focus + ' Correct rejected reference: ' + '; '.join(
+            result.admission.reasons
+        )[:800]
+        result = _generate_reference(daemon, dest_dir=retry_dir, seed=seed + attempt, **kwargs)
+        result.generation_metrics['rejected_attempts'] = attempt
+    return result
+
+
+def _generate_reference(
     daemon,
     *,
     dest_dir: Path | str,

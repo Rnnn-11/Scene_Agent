@@ -25,8 +25,21 @@ def _merge(row, extra, threshold):
     )
 
 
-def inspect_views(backend, ws, out, ir, cfg):
-    cap = backend.capture_views_and_masks(ws, out, ir=ir, interior=ir.interior)
+def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
+    def capture(folder, **kwargs):
+        for attempt in range(cfg.max_capture_attempts + 1):
+            dest = folder if not attempt else folder / f'recapture-{attempt}'
+            try:
+                return backend.capture_views_and_masks(ws, dest, ir=ir, **kwargs)
+            except Failure as exc:
+                if (
+                    exc.code not in ('invalid_capture', 'blender_timeout')
+                    or attempt == cfg.max_capture_attempts
+                ):
+                    raise
+                write(dest / 'capture-error.json', {'reason': exc.code, 'detail': str(exc)})
+
+    cap = capture(out, interior=ir.interior)
     width, height = cfg.blender_capture_size
     total = width * height * len(cap.cameras)
     for attempt in range(cfg.max_capture_attempts):
@@ -38,9 +51,9 @@ def inspect_views(backend, ws, out, ir, cfg):
                 continue
             _, cams = build_inspection_cameras(ir, hero_target=nid)
             for i, c in enumerate(cams):
-                if attempt:
+                if attempt + view_offset:
                     x, y, z = [a - b for a, b in zip(c.position, c.target)]
-                    angle = math.radians(37 * attempt)
+                    angle = math.radians(37 * (attempt + view_offset))
                     c.position = [
                         c.target[0] + x * math.cos(angle) + z * math.sin(angle),
                         c.target[1] - abs(y) * 0.36,
@@ -52,10 +65,8 @@ def inspect_views(backend, ws, out, ir, cfg):
             break
         w, h = max(width, 256), max(height, 192)
         for start in range(0, len(focus), 32):
-            extra = backend.capture_views_and_masks(
-                ws,
+            extra = capture(
                 out / f'focus-{attempt}-{start}',
-                ir=ir,
                 cameras=focus[start : start + 32],
                 width=w,
                 height=h,
@@ -121,7 +132,9 @@ def quality_map(ir, cfg, cap, updates):
             )
         )
         # A missing instance assessment can inherit a prototype inspection, never its visibility.
-        rows = [updates.get(key) or updates.get(n.id) or updates.get(n.prototype_id, {}) for n in nodes]
+        rows = [
+            updates.get(key) or updates.get(n.id) or updates.get(n.prototype_id, {}) for n in nodes
+        ]
         scores = {}
         for dim in ('geometry', 'material', 'spatial', 'motion'):
             vals = [item.get(dim) for item in rows]
@@ -146,7 +159,8 @@ def lock_style(style, anchor):
     with Image.open(path) as img:
         palette = img.convert('RGB').quantize(colors=6)
         colors = [
-            '#' + bytes(rgb).hex() for _, rgb in sorted(palette.convert('RGB').getcolors(), reverse=True)
+            '#' + bytes(rgb).hex()
+            for _, rgb in sorted(palette.convert('RGB').getcolors(), reverse=True)
         ]
     return style.promote_to_v1(str(path), color_palette=colors, anchor_sha256=filehash(path))
 
@@ -193,11 +207,17 @@ def judge_final(driver, brief, cap, samples):
             verdict = Verdict.model_validate(driver(brief, views, dynamic))
         except (ValidationError, ValueError, TypeError) as exc:
             raise Failure('invalid_score', 'invalid independent judgment') from exc
+        validate_verdict(verdict, brief, views)
         rows = verdict.findings
-        if sorted(r.index for r in rows) != list(range(len(brief['must_have']) or 1)) or any(
-            not r.evidence.strip() or set(r.views) - views.keys() for r in rows
-        ):
-            raise Failure('invalid_score', 'missing or unsupported item findings')
-        if verdict.passed and not all(r.passed for r in rows):
-            raise Failure('invalid_score', 'failed mandatory item')
         return dict(verdict.model_dump(), must_pass_rate=sum(r.passed for r in rows) / len(rows))
+
+
+def validate_verdict(verdict, brief, views):
+    rows = verdict.findings
+    if sorted(r.index for r in rows) != list(range(len(brief['must_have']) or 1)) or any(
+        not r.evidence.strip() or set(r.views) - views.keys() for r in rows
+    ):
+        raise Failure('invalid_score', 'missing or unsupported item findings')
+    if verdict.passed and not all(r.passed for r in rows):
+        raise Failure('invalid_score', 'failed mandatory item')
+    return verdict

@@ -26,19 +26,23 @@ def closest_offset(a, b):
     )
 
 
-def diagnose_tree(scene):
+def tree_issues(scene):
     from ..world.spatial import MEDIA_TARGETS
 
     supports = {n.id for n in scene.nodes} | MEDIA_TARGETS
     for n in scene.nodes:
         if n.support and n.support not in supports:
-            print('Unknown support', n.id, repr(n.support), 'region', n.region)
+            yield f'Unknown support {n.id} {n.support!r} region {n.region}'
         if n.authoring_mode != 'group' and not any(
             v.kind == 'solid' for v in n.effective_volumes()
         ):
-            print(
-                'Missing solid', n.id, n.prototype_id, 'voids', [(v.id, v.role) for v in n.volumes]
-            )
+            voids = [(v.id, v.role) for v in n.volumes]
+            yield f'Missing solid {n.id} {n.prototype_id} voids {voids}'
+
+
+def diagnose_tree(scene):
+    for issue in tree_issues(scene):
+        print(issue)
 
 
 def align(scene, plan, errors, *, debug=False):
@@ -46,7 +50,10 @@ def align(scene, plan, errors, *, debug=False):
         return None
     fixed = {n.parent for n in scene.nodes} | {n.support for n in scene.nodes}
     fixed.update(t['node_id'] for t in scene.motion_graph)
-    fixed.update(n.id for n in scene.nodes if n.authoring_mode in ('group', 'motion_code'))
+    fixed.update(
+        n.id for n in scene.nodes if not n.editable or n.authoring_mode in ('group', 'motion_code')
+    )
+    fixed.update(r.target for r in scene.spatial_relations if r.relation == 'supported_by')
     pairs = {(r.subject, r.target) for r in scene.spatial_relations if r.relation == 'attached_to'}
     trial = scene.model_copy(deep=True)
     nodes = {n.id: n for n in trial.nodes}

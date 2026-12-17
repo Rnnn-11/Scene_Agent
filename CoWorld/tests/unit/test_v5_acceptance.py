@@ -630,3 +630,295 @@ def test_plan_repair_is_independent_of_object_names(tmp_path, monkeypatch, ids):
     b.base[1] = 1.3
     with pytest.raises(Failure, match='adjacency_gap'):
         drivers.plan_fn('', {}, tmp_path, None)
+
+
+def repair_drivers(tmp_path, monkeypatch, respond):
+    from coworld.v5.live_drivers import make_live_drivers
+
+    config = {'model': 'offline', 'effort': 'low', 'timeout_s': 1}
+    cfg = V5Config(model_config_frozen={'author': config, 'judge': config})
+    write(tmp_path / 'intent.json', {})
+    write(tmp_path / 'case.json', {'prompt': 'assembly'})
+    monkeypatch.setattr(CodexAgent, 'invoke', respond)
+    return make_live_drivers(tmp_path, cfg)
+
+
+def test_plan_patch_rolls_back_and_preserves_unrelated_nodes(tmp_path, monkeypatch):
+    ir, plan, style = scene(3)
+    ir.nodes[1].base = list(ir.nodes[0].base)
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        calls.append(payload['response_schema']['title'])
+        if len(calls) == 1:
+            return {'ir': ir.model_dump(), 'plan': plan.model_dump(), 'style': style.model_dump()}
+        assert stage == 'v5_plan'
+        if len(calls) == 2:
+            return {'translations': {'unit_2': [0, 0, 1]}}
+        assert 'outside editable' in payload['input']['feedback']['error']
+        return {'translations': {'unit_1': [0, 0, 2]}}
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    _, result, _ = drivers.plan_fn('', {}, tmp_path, None)
+    assert calls == ['Proposal', 'PlanPatch', 'PlanPatch']
+    assert result.nodes[2] == ir.nodes[2]
+    assert result.nodes[1].base[2] == ir.nodes[1].base[2] + 2
+    assert read(tmp_path / 'optimization/plan-patch-0.json')['conflicts']
+    assert not read(tmp_path / 'optimization/plan-patch-1.json')['conflicts']
+
+
+def test_patch_adds_physical_connection_and_rejects_gaps():
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.local_patch import PlanPatch, apply_patch
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene(2)
+    a, b = ir.nodes
+    a.base, b.base = [0, 0, 0], [0, 2, 0]
+    b.grounded = False
+    rel = SpatialRelation(subject=a.id, target=b.id, relation='attached_to', tolerance_m=0.02)
+    ir.spatial_relations = [rel]
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    errors = ir_conflicts(ir, plan)
+    proto = ir.prototypes[0].model_copy(update={'id': 'spacer'})
+    node = a.model_copy(
+        update={'id': 'joint', 'prototype_id': proto.id, 'base': [0, 1, 0], 'grounded': False}
+    )
+    patch = PlanPatch(connections=[{'relation_id': rel.id, 'prototype': proto, 'instance': node}])
+    updated, remaining = apply_patch(proposal, errors, patch)
+    assert not remaining and len(updated.ir.nodes) == 3
+    assert [r.tolerance_m for r in updated.ir.spatial_relations] == [0.02, 0.02]
+    node.base = [4, 1, 0]
+    with pytest.raises(Failure, match='rolled back'):
+        apply_patch(proposal, errors, patch)
+    assert len(ir.nodes) == 2 and ir.spatial_relations == [rel]
+
+
+def test_repair_intent_and_judge_only_when_invalid(tmp_path, monkeypatch):
+    history = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        history.append(stage)
+        if history.count(stage) == 1:
+            return {}
+        assert payload['previous_response'] == {} and payload['validation_error']
+        if stage == 'v5_intent':
+            return {
+                'prompt': 'abc',
+                'unresolved': [],
+                'items': [
+                    {
+                        'id': 'x',
+                        'kind': 'requirement',
+                        'text': 'abc',
+                        'source': {'start': 0, 'end': 3, 'quote': 'abc'},
+                    }
+                ],
+            }
+        assert kwargs['role'] == 'independent_judge'
+        return {
+            'overall': 0.1,
+            'passed': False,
+            'findings': [
+                {'index': 0, 'passed': False, 'evidence': 'missing shape', 'views': ['v']}
+            ],
+        }
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    assert drivers.intent_fn({'prompt': 'abc'}).prompt == 'abc'
+    from PIL import Image
+
+    path = tmp_path / 'image.png'
+    Image.new('RGB', (4, 4)).save(path)
+    result = drivers.independent_judge_fn({'must_have': ['x']}, {'v': path}, [])
+    assert not result['passed'] and history == ['v5_intent'] * 2 + ['v5_final'] * 2
+
+
+def test_rejected_reference_retries_in_separate_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from coworld.guidance import visual_guide
+
+    calls = []
+
+    def generate(daemon, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            generation_metrics={},
+            admitted=len(calls) == 2,
+            admission=SimpleNamespace(reasons=['layout']),
+        )
+
+    monkeypatch.setattr(visual_guide, '_generate_reference', generate)
+    result = visual_guide.run_visual_guidance(
+        None, dest_dir=tmp_path / 'anchor', seed=4, max_repairs=2, refinement_focus='structure'
+    )
+    assert result.admitted and [x['seed'] for x in calls] == [4, 5]
+    assert calls[0]['dest_dir'] != calls[1]['dest_dir'] and 'layout' in calls[1]['refinement_focus']
+
+
+def test_capture_retry_is_bounded_and_preserves_integrity(tmp_path):
+    from types import SimpleNamespace
+    from coworld.v5.evidence import inspect_views
+
+    calls = []
+
+    def capture(ws, dest, **kwargs):
+        calls.append(dest)
+        raise Failure('invalid_capture' if len(calls) < 2 else 'stale_revision', 'changed')
+
+    with pytest.raises(Failure, match='changed') as exc:
+        inspect_views(
+            SimpleNamespace(capture_views_and_masks=capture),
+            tmp_path,
+            tmp_path / 'atlas',
+            scene()[0],
+            V5Config(),
+        )
+    assert exc.value.code == 'stale_revision' and len(calls) == 2 and calls[0] != calls[1]
+
+
+def test_resume_old_plan_receipts_only_invokes_new_patch(tmp_path, monkeypatch):
+    from coworld.v5.live_drivers import Proposal, make_live_drivers
+    from coworld.workspace import canonical, digest
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, style = scene(2)
+    ir.nodes[1].base = list(ir.nodes[0].base)
+    cfg = V5Config(
+        model_config_frozen={'author': {'model': 'mock', 'effort': 'low', 'timeout_s': 1}}
+    )
+    write(tmp_path / 'intent.json', {})
+    payload = {'input': {}, 'response_schema': Proposal.model_json_schema()}
+    key = digest(canonical(['v5_plan', payload, []]))
+    config = dict(cfg.model_config_frozen['author'], shell_tool=False)
+    template = (Path(__file__).parents[2] / 'src/coworld/prompts/v5_plan.md').read_text()
+    for i in range(3):
+        folder = tmp_path / 'calls/v5_plan' / key / str(i)
+        folder.mkdir(parents=True)
+        prompt = template + '\n' + json.dumps(payload, ensure_ascii=False)
+        (folder / 'prompt.txt').write_text(prompt)
+        trial = ir.model_copy(deep=True)
+        if i != 1:
+            trial.nodes[0].support = 'unresolved'
+        raw = Proposal(plan=plan, ir=trial, style=style).model_dump_json()
+        write(folder / 'result.json', raw)
+        write(
+            folder / 'receipt.json',
+            {
+                'key': digest(canonical([str(folder), prompt, config, [], None])),
+                'result_sha256': filehash(folder / 'result.json'),
+                'tokens': 1,
+            },
+        )
+        payload['validation_error'] = 'unknown support' if i != 1 else str(ir_conflicts(ir, plan))
+    calls = []
+    original = CodexAgent.invoke
+
+    def invoke(self, stage, root, log, payload, **kw):
+        if (log / 'receipt.json').exists():
+            return original(self, stage, root, log, payload, **kw)
+        calls.append(payload['response_schema']['title'])
+        return {'translations': {'unit_1': [0, 0, 2]}}
+
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke)
+    with pytest.raises(Failure) as exc:
+        make_live_drivers(tmp_path, cfg, cached_only=True).plan_fn('', {}, tmp_path, None)
+    assert exc.value.code == 'missing_cache' and not calls
+    _, result, _ = make_live_drivers(tmp_path, cfg).plan_fn('', {}, tmp_path, None)
+    assert not ir_conflicts(result, plan) and calls == ['PlanPatch']
+
+
+@native
+def test_gate_repair_restarts_from_clean_parent(tmp_path, monkeypatch):
+    from coworld.optimization import BlindABVerdict
+
+    ir, plan, _ = scene()
+    ir.nodes[0].authoring_mode = ir.prototypes[0].authoring_mode = 'hero_code'
+    ir.prototypes[0].needs_visual_guide = True
+    source = (Path(__file__).parents[1] / 'fixtures/v5_builder.py').read_text()
+    ws = tmp_path / 'workspace'
+    b = BlenderNativeBackend(dict(size=[96, 72], samples=1))
+    b.assemble(ir, plan, ws, {'unit': source})
+    ref = 'assets/unit.py'
+    calls = []
+
+    def author(packet, candidate):
+        calls.append(packet)
+        assert (candidate / ref).read_text() == source
+        if len(calls) == 1:
+            (candidate / ref).write_text('raise ValueError("bad shape")')
+        else:
+            assert 'bad shape' in packet['repair']['failed_sources'][ref]
+            assert packet['repair']['gate_errors']
+            (candidate / ref).write_text(source.replace('#923924', '#349c98'))
+
+    monkeypatch.setattr('coworld.optimization.hero_refine.secrets.choice', lambda _: 'A')
+    outcome = refine_hero_prototype(
+        ir=ir,
+        plan=plan,
+        backend=b,
+        workspace=ws,
+        work_dir=tmp_path / 'edit',
+        prototype_id='unit',
+        source_ref=ref,
+        author_fn=author,
+        max_repairs=1,
+        ab_judge_fn=lambda *_: BlindABVerdict(winner='A', accepted=True, gain=0.3),
+    )
+    assert outcome.accepted and len(calls) == 2 and '#349c98' in (ws / ref).read_text()
+
+
+def test_coarse_repair_merges_only_returned_modules(tmp_path, monkeypatch):
+    ir, plan, _ = scene()
+    ir.prototypes[0].authoring_mode = 'hero_code'
+    ir.prototypes.append(ir.prototypes[0].model_copy(update={'id': 'other'}))
+    old = {'unit': 'def build(): pass', 'other': 'def build(): return 1'}
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        assert payload['input']['previous'] == old and not payload['input']['require_all']
+        return {'files': {'unit': 'def build(): return 2'}}
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    result = drivers.repair_coarse_fn(ir, plan, old, 'unit failed', 0)
+    assert result['other'] == old['other'] and result['unit'] != old['unit']
+
+
+def test_partial_patch_preserves_improvement_and_rejects_protected_node():
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.local_patch import PlanPatch, apply_patch
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, style = scene(4)
+    ir.nodes[0].editable = False
+    ir.nodes[1].base = list(ir.nodes[0].base)
+    ir.nodes[3].base = list(ir.nodes[2].base)
+    original = Proposal(plan=plan, ir=ir, style=style)
+    conflicts = ir_conflicts(ir, plan)
+    assert len(conflicts) == 2
+    with pytest.raises(Failure, match='outside editable'):
+        apply_patch(original, conflicts, PlanPatch(translations={'unit_0': [0, 0, 2]}))
+    best, remaining = apply_patch(
+        original, conflicts, PlanPatch(translations={'unit_1': [0, 0, 2]})
+    )
+    assert len(remaining) == 1
+    final, remaining = apply_patch(best, remaining, PlanPatch(translations={'unit_3': [0, 0, 2]}))
+    assert not remaining and final.ir.nodes[1] == best.ir.nodes[1]
+
+
+def test_plan_structure_retry_identifies_exact_nodes(tmp_path, monkeypatch):
+    ir, plan, style = scene()
+    seen = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        seen.append(dict(payload))
+        proposed = ir.model_copy(deep=True)
+        if len(seen) == 1:
+            proposed.nodes[0].support = 'missing'
+        return {'ir': proposed.model_dump(), 'plan': plan.model_dump(), 'style': style.model_dump()}
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    drivers.plan_fn('', {}, tmp_path, None)
+    assert len(seen) == 2
+    assert 'unit_0' in seen[1]['tree_issues'][0]
+    assert seen[1]['previous_response']['ir']['nodes'][0]['support'] == 'missing'

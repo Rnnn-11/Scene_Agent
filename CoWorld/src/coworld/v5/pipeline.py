@@ -141,7 +141,7 @@ def _compute_metrics(
     qwen_calls = 0
     qwen_admitted = 0
     if state.anchor_result is not None:
-        qwen_calls += 1
+        qwen_calls += 1 + state.anchor_result.get('generation_metrics', {}).get('rejected_attempts', 0)
         if state.anchor_result.get('admitted'):
             qwen_admitted += 1
     ref_edit_attempts = 0
@@ -150,6 +150,8 @@ def _compute_metrics(
     retained_edits = sum(1 for o in state.refinement_outcomes if o.get('accepted'))
     for o in state.refinement_outcomes:
         tier = o.get('guidance_tier', 'code_only')
+        total_edits += o.get('gate_retries', 0)
+        qwen_calls += o.get('reference_retries', 0)
         if o.get('stage') == 'global_refine':
             ref_edit_attempts += 1
             ref_edit_success += int(o['accepted'])
@@ -375,6 +377,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         wd=wd,
                         judge=judge,
                         qm=qm,
+                        max_repairs=cfg.max_failed_repairs,
                         **kwargs,
                     )
                 else:
@@ -386,13 +389,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         work_dir=wd,
                         ab_judge_fn=judge,
                         quality_map=qm,
+                        max_repairs=cfg.max_failed_repairs,
                         **kwargs,
                     )
                 if result.accepted:
                     freeze(scratch)
-                state.refinement_outcomes.append(result.model_dump())
+                outcome = result.model_dump()
+                outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
+                outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
+                state.refinement_outcomes.append(outcome)
                 state.checkpoints[name] = _store(
-                    run, dict(parent=parent, version=state.workspace_hash, outcome=result.model_dump())
+                    run, dict(parent=parent, version=state.workspace_hash, outcome=outcome)
                 )
                 save()
 
@@ -555,6 +562,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if not gate.passed:
                                 raise Failure('coarse_gate_failed', str(gate.errors))
                         except Failure as exc:
+                            if exc.code not in {'coarse_gate_failed', 'blender_failed', 'missing_source'}:
+                                raise
                             if not drivers.repair_coarse_fn or attempt >= cfg.max_failed_repairs:
                                 raise
                             sources = receipt(
@@ -596,6 +605,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     refinement_focus=prompt,
                                     steps=cfg.qwen_steps,
                                     seed=0,
+                                    max_repairs=cfg.max_failed_repairs,
                                 ).model_dump(),
                             )
                         )
@@ -721,7 +731,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             tid = action.target_id
                             if action.kind == 'capture_more_views':
                                 cap = inspect_views(
-                                    backend, Path(state.workspace), run / 'stage5' / key, ir, cfg
+                                    backend, Path(state.workspace), run / 'stage5' / key, ir, cfg,
+                                    view_offset=(rnd + 1) * cfg.max_capture_attempts,
                                 )
                                 refresh(cap, key)
                                 entry = qm.entries[tid]

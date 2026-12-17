@@ -65,3 +65,20 @@ def test_preflight_preserves_timeout_log_before_model_calls(tmp_path, monkeypatc
     assert 'sandbox ready, starting Blender' in log
     assert 'blender_timeout' in log
     assert not (tmp_path / 'runs/timeout').exists()
+
+
+def test_report_shows_plan_repair(tmp_path, monkeypatch, capsys):
+    import json
+
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    from coworld.workspace import write
+
+    write(tmp_path / 'v5-state.json', {
+        'status': 'running', 'current_stage': 'stage1_plan', 'completed_stages': ['stage0_intent'],
+        'refinement_outcomes': [], 'elapsed_s': 1,
+    })
+    write(tmp_path / 'optimization/plan-repair.json', {'attempt': 1, 'conflicts': 2})
+    assert launcher.report(tmp_path) == 'running'
+    assert json.loads(capsys.readouterr().out)['plan_repair']['conflicts'] == 2

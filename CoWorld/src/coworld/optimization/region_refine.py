@@ -49,6 +49,7 @@ def refine_region(
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
     daemon=None,
     quality_map=None,
+    max_repairs=0,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute one scoped Stage 5 region refinement with anti-diffusion, L4 gate check and real-3D A/B."""
@@ -84,6 +85,7 @@ def refine_region(
             visible_context=f'Region {region_id} containing {len(region_nodes)} assembled elements in full scene lighting.',
             refinement_focus=f'Harmonize materials, facade details, grounding and visual richness inside region {region_id}.',
             seed=seed,
+            max_repairs=max_repairs,
         )
 
     packet = {
@@ -120,5 +122,6 @@ def refine_region(
         stage='region_refine',
         target='region/' + region_id,
         qm=quality_map,
+        max_repairs=max_repairs,
         tier=guidance.tier if guidance else 'code_only',
     )

@@ -12,11 +12,12 @@ from ..backends.blender import PARAMETRIC_KIT_PY
 from ..contracts import Strict
 from ..optimization import BlindABVerdict
 from ..scene_records import SceneIntent, ScenePlan
-from ..workspace import Failure, canonical, digest, filehash, lock, read
+from ..workspace import Failure, canonical, digest, filehash, lock, read, write
 from ..world.ir import WorldIR
 from ..world.massing import ir_conflicts
 from ..world.style import StyleBible
-from .evidence import Verdict
+from .evidence import Verdict, validate_verdict
+from .local_patch import PlanPatch, apply_patch, patch_context
 from .pipeline import V5Drivers
 
 
@@ -53,7 +54,9 @@ def model_settings(config):
 def make_live_drivers(run, cfg, *, cached_only=False):
     run = Path(run).resolve()
 
-    def call(stage, context, schema, images=(), *, judge=False, check=None):
+    def call(
+        stage, context, schema, images=(), *, judge=False, check=None, candidates=None, once=False
+    ):
         role = 'independent_judge' if judge else 'coworld'
         config = cfg.model_config_frozen['judge' if judge else 'author']
         if not all(k in config for k in ('model', 'effort', 'timeout_s')):
@@ -75,8 +78,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     clean.save(dest)
                 attachments.append(dest)
             key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
-            for retry in range(1 if judge else cfg.max_failed_repairs + 1):
+            for retry in range(1 if once else cfg.max_failed_repairs + 1):
                 log = run / 'calls' / stage / key / str(retry)
+                if candidates and not log.exists():
+                    raise Failure('invalid_response', 'spatial conflicts require local repair')
                 if cached_only:
                     receipt = log / 'receipt.json'
                     result = log / 'result.json'
@@ -100,6 +105,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                         role=role,
                         target_id=key,
                     )
+                response = None
                 try:
                     response = schema.model_validate(
                         json.loads(raw) if isinstance(raw, str) else raw
@@ -108,12 +114,25 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 except (ValueError, Failure) as exc:
                     if cached_only:
                         print('Rejected', str(exc)[:1000])
-                    if judge or retry == cfg.max_failed_repairs:
+                    if once or retry == cfg.max_failed_repairs:
                         raise Failure(
                             'invalid_score' if judge else 'invalid_response',
                             f'{stage}: {str(exc)[:1000]}',
                         ) from exc
                     payload = dict(payload, validation_error=str(exc)[:2000])
+                    # Preserve the exact prompt of pre-upgrade receipts on resume.
+                    previous = log.parent / str(retry + 1) / 'prompt.txt'
+                    if not previous.exists() or 'previous_response' in json.loads(
+                        previous.read_text().rsplit('\n', 1)[-1]
+                    ):
+                        if isinstance(response, Proposal):
+                            from .plan_repair import tree_issues
+
+                            payload['tree_issues'] = list(tree_issues(response.ir))
+                        payload['previous_response'] = raw
+                        payload['repair_instruction'] = (
+                            'Correct the listed errors only. Preserve valid content.'
+                        )
         raise Failure('invalid_response', stage)
 
     def intent(brief):
@@ -125,6 +144,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         return call('v5_intent', brief, SceneIntent, check=anchored)
 
     def plan(prompt, context, folder, ledger):
+        candidates = []
+
         def validate(proposal):
             scene = proposal.ir
             pending = any(n.needs_subdivision for n in scene.nodes)
@@ -154,6 +175,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
                 repaired = align(scene, proposal.plan, errors, debug=cached_only)
                 if repaired is None:
+                    candidates.append((proposal, errors))
                     raise Failure('invalid_ir', str(errors[:8]))
                 repaired.validate_tree(proposal.plan, allow_pending_groups=pending)
                 for old, new in zip(scene.nodes, repaired.nodes, strict=True):
@@ -170,13 +192,75 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             proposal.plan.intent_sha256 = filehash(run / 'intent.json')
             return proposal.plan, scene, proposal.style
 
-        return call('v5_plan', context, Proposal, check=validate)
+        try:
+            return call('v5_plan', context, Proposal, check=validate, candidates=candidates)
+        except Failure as exc:
+            if exc.code != 'invalid_response' or not candidates:
+                raise
+        best, errors = min(candidates, key=lambda pair: len(pair[1]))
+        feedback = None
+
+        def progress(attempt, status):
+            if not cached_only:
+                write(
+                    run / 'optimization' / 'plan-repair.json',
+                    {
+                        'attempt': attempt,
+                        'limit': cfg.max_failed_repairs,
+                        'status': status,
+                        'nodes': len(best.ir.nodes),
+                        'conflicts': len(errors),
+                    },
+                )
+
+        for index in range(cfg.max_failed_repairs):
+            request = patch_context(context.get('brief', context), best, errors)
+            request['attempt'] = index + 1
+            request['feedback'] = feedback
+            patch = None
+            progress(index + 1, 'requested')
+            try:
+                patch = call('v5_plan', request, PlanPatch, once=True)
+                best, errors = apply_patch(best, errors, patch)
+            except (ValueError, Failure) as exc:
+                if isinstance(exc, Failure) and exc.code not in (
+                    'invalid_response',
+                    'invalid_patch',
+                    'invalid_ir',
+                ):
+                    if cached_only and exc.code == 'missing_cache':
+                        print('Local plan repair requires an uncached model call. No call made.')
+                    raise
+                feedback = {
+                    'error': str(exc)[:2000],
+                    'rejected_patch': patch.model_dump() if patch else None,
+                }
+            else:
+                feedback = {'remaining': len(errors)}
+            if not cached_only:
+                write(
+                    run / 'optimization' / f'plan-patch-{index}.json',
+                    {
+                        'patch': patch.model_dump() if patch else None,
+                        'feedback': feedback,
+                        'proposal': best.model_dump(),
+                        'conflicts': errors,
+                    },
+                )
+            progress(index + 1, 'rolled_back' if 'error' in feedback else 'accepted')
+            if not errors:
+                return validate(best)
+        raise Failure('invalid_response', f'v5_plan: {errors[:4]} {str(feedback)[:600]}')
 
     def subdivide(name, stage, context, images, schema, validate):
         return call('v5_subdivide', context, schema, check=lambda draft: (draft, validate(draft)))
 
     def modules(context, allowed, images=(), required=False):
         def validate(out):
+            if context.get('previous') is not None and not any(
+                context['previous'].get(k) != v for k, v in out.files.items()
+            ):
+                raise Failure('missing_source', 'repair needs at least one corrected module')
             if set(out.files) - allowed or (required and set(out.files) != allowed):
                 raise Failure('invalid_paths', 'respect exact module names')
             for path, source in out.files.items():
@@ -190,7 +274,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
         return call(
             'v5_build',
-            dict(context, allowed_paths=sorted(allowed), kit=PARAMETRIC_KIT_PY, require_all=required),
+            dict(
+                context, allowed_paths=sorted(allowed), kit=PARAMETRIC_KIT_PY, require_all=required
+            ),
             Modules,
             images,
             check=validate,
@@ -201,7 +287,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         if not ids:
             return {}
         case = read(run / 'case.json')
-        return modules(
+        updates = modules(
             dict(
                 brief={
                     k: case[k]
@@ -213,8 +299,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 error=error,
             ),
             ids,
-            required=True,
+            required=prior is None,
         )
+        return {**(prior or {}), **updates}
 
     def inspect(ir, cap, folder, ledger):
         views = cap['rgb_paths']
@@ -244,7 +331,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload = dict(
             packet,
             brief={
-                k: case[k] for k in ('prompt', 'must_have', 'dimensions_m', 'constraints') if k in case
+                k: case[k]
+                for k in ('prompt', 'must_have', 'dimensions_m', 'constraints')
+                if k in case
             },
             real_views=list(views),
             sources={p: (ws / p).read_text() for p in sorted(allowed)},
@@ -272,6 +361,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             dict(brief=brief, views=list(views), temporal=temporal),
             Verdict,
             views.values(),
+            check=lambda verdict: validate_verdict(verdict, brief, views),
             judge=True,
         ).model_dump()
 

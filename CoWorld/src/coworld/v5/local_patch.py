@@ -1,0 +1,150 @@
+"""Constrained edits to an otherwise validated spatial proposal."""
+
+from collections import Counter
+from typing import Annotated
+
+from pydantic import Field, FiniteFloat
+
+from ..contracts import Strict
+from ..workspace import Failure, canonical
+from ..world.ir import Prototype, RecursiveNode, WorldIR
+from ..world.massing import _box_separation_3d, ir_conflicts
+from ..world.spatial import SpatialRelation
+
+
+class Connection(Strict):
+    relation_id: str
+    prototype: Prototype
+    instance: RecursiveNode
+
+
+class PlanPatch(Strict):
+    translations: dict[str, Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]] = (
+        Field(default_factory=dict)
+    )
+    connections: list[Connection] = Field(default_factory=list)
+
+
+def patch_context(brief, proposal, errors):
+    scene = proposal.ir
+    ids = {nid for e in errors for nid in e.get('ids', [])}
+    local = [n for n in scene.nodes if n.id in ids]
+    regions = {n.region for n in local}
+    return {
+        'task': (
+            'Repair the existing proposal. Return only a local patch matching response_schema. '
+            'Translate editable static leaves involved in conflicts by world-space xyz deltas. '
+            'Only if the intended attachment is indirect, supply a physical connecting instance '
+            'and a fresh prototype per failed attached_to relation. Its solids must reach both '
+            'endpoints and clear other geometry. The host adds both contacts and cross-region '
+            'permissions. Never change requirements, tolerances, or unrelated objects.'
+        ),
+        'brief': brief,
+        'conflicts': errors,
+        'terrain': scene.terrain.model_dump(),
+        'style': proposal.style.model_dump(),
+        'existing_prototypes': sorted(scene.prototype_map()),
+        'regions': [r.model_dump() for r in proposal.plan.regions if r.id in regions],
+        'targets': [n.model_dump() for n in local],
+        'neighbors': [
+            n.model_dump(include={'id', 'base', 'size', 'yaw', 'scale', 'volumes', 'region'})
+            for n in scene.nodes
+            if n.region in regions and n.id not in ids
+        ],
+        'relations': [
+            r.model_dump() for r in scene.spatial_relations if ids & {r.subject, r.target}
+        ],
+        'motion': scene.motion_graph,
+        'cameras': scene.camera_graph,
+    }
+
+
+def apply_patch(proposal, errors, patch):
+    trial = proposal.model_copy(deep=True)
+    scene = trial.ir
+    nodes = {n.id: n for n in scene.nodes}
+    ids = {nid for e in errors for nid in e.get('ids', [])}
+    fixed = {t['node_id'] for t in scene.motion_graph} | {n.support for n in scene.nodes}
+    fixed.update(r.target for r in scene.spatial_relations if r.relation == 'supported_by')
+    fixed.update(
+        n.id for n in scene.nodes if not n.editable or n.authoring_mode in ('group', 'motion_code')
+    )
+    if patch.translations.keys() - ((ids & nodes.keys()) - fixed):
+        raise Failure('invalid_patch', 'translation outside editable conflict set')
+    for nid, delta in patch.translations.items():
+        node = nodes[nid]
+        for obj in (node, *node.volumes):
+            obj.base = [x + d for x, d in zip(obj.base, delta, strict=True)]
+    eligible = {(e['relation'], *e['ids']) for e in errors if e['kind'] == 'adjacency_gap'}
+    for link in patch.connections:
+        matches = [r for r in scene.spatial_relations if r.id == link.relation_id]
+        if len(matches) != 1:
+            raise Failure('invalid_patch', 'ambiguous attachment')
+        rel = matches[0]
+        if rel.relation != 'attached_to' or (rel.id, rel.subject, rel.target) not in eligible:
+            raise Failure('invalid_patch', 'only conflicting attachments may be connected')
+        a, b = nodes[rel.subject], nodes[rel.target]
+        n, p = link.instance, link.prototype
+        if (
+            not a.editable
+            or not b.editable
+            or {a.id, b.id} & {t['node_id'] for t in scene.motion_graph}
+            or any(x.authoring_mode in ('motion_code', 'group') for x in (a, b))
+            or n.id in nodes
+            or n.region not in {a.region, b.region}
+            or n.parent != n.region
+            or n.prototype_id != p.id
+            or p.id in scene.prototype_map()
+            or p.source_ref
+            or p.source_sha256
+            or p.authoring_mode == 'motion_code'
+            or n.authoring_mode != p.authoring_mode
+            or not any(v.kind == 'solid' for v in n.effective_volumes())
+        ):
+            raise Failure('invalid_patch', 'invalid connection or protected endpoint')
+        solids = [v for v in n.effective_volumes() if v.kind == 'solid']
+        reached = [solids.pop()]
+        while solids:
+            for i, volume in enumerate(solids):
+                if any(_box_separation_3d(volume, other) <= 0.001 for other in reached):
+                    reached.append(solids.pop(i))
+                    break
+            else:
+                raise Failure('invalid_patch', 'connector solids are disconnected')
+        scene.prototypes.append(p)
+        scene.nodes.append(n)
+        nodes[n.id] = n
+        scene.spatial_relations.remove(rel)
+        for target in (a, b):
+            scene.spatial_relations.append(
+                SpatialRelation(
+                    subject=n.id,
+                    target=target.id,
+                    relation='attached_to',
+                    tolerance_m=rel.tolerance_m,
+                    boundary_contract=rel.boundary_contract,
+                    note=rel.note,
+                )
+            )
+            if target.region != n.region:
+                scene.spatial_relations.append(
+                    SpatialRelation(
+                        subject=n.id,
+                        target=target.region,
+                        relation='crosses',
+                        allowed_regions=[n.region, target.region],
+                    )
+                )
+    trial.ir = WorldIR.model_validate(scene.model_dump())
+    trial.ir.validate_tree(
+        trial.plan, allow_pending_groups=any(n.needs_subdivision for n in scene.nodes)
+    )
+    remaining = ir_conflicts(trial.ir, trial.plan, cameras=trial.ir.camera_graph)
+
+    # A partial improvement may only remove errors, never introduce or worsen one.
+    def signatures(rows):
+        return Counter(canonical(e) for e in rows)
+
+    if not signatures(remaining) < signatures(errors):
+        raise Failure('invalid_patch', f'no strict improvement, rolled back: {remaining[:6]}')
+    return trial, remaining
