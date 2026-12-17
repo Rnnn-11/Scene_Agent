@@ -132,8 +132,6 @@ def _metadata(ir, plan):
 
 def _parametric_source(proto):
     spec = proto.model_dump(exclude={'source_ref', 'source_sha256'})
-    if proto.id == 'mooring_line' and proto.category == 'mooring_rope' and 'paths' in proto.interface_spec:
-        return f'PROTOTYPE_SPEC = {spec!r}\n' + (RUNTIME / 'mooring_line.py').read_text()
     return (
         'from assets.parametric_kit import build_parametric\n'
         f'PROTOTYPE_SPEC = {spec!r}\n\n'

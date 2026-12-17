@@ -603,76 +603,30 @@ def test_attachment_retains_explicit_clearance(capsys):
     assert 'clearance_violation' in capsys.readouterr().out
 
 
-def test_mooring_over_quay(tmp_path):
-    from coworld.v5.mooring import route_lines
-    from coworld.world.massing import ir_conflicts
+@pytest.mark.parametrize('ids', [('boat_a', 'bitt_b'), ('frame', 'bracket'), ('a', 'b')])
+def test_plan_repair_is_independent_of_object_names(tmp_path, monkeypatch, ids):
+    from coworld.v5.live_drivers import make_live_drivers
+
+    ir, plan, style = scene(2)
+    a, b = ir.nodes
+    a.id, b.id = ids
+    a.base, b.base = [0, 0, 0], [1.4, 0, 0]
+    b.grounded = False
     from coworld.world.spatial import SpatialRelation
 
-    ir, plan, _ = scene(3)
-    boat, bitt, quay = ir.nodes
-    boat.id, boat.base, boat.size = 'boat_l_south', [-4.9, -0.3, -17], [1.5, 1.12, 4.3]
-    bitt.id, bitt.base, bitt.size = 'bitt_l_south', [-6.36, 1.2, -15.9], [0.32, 0.43, 0.34]
-    quay.id, quay.base, quay.size = 'quay', [-7, 0, -16], [2, 1.2, 6]
-    boat.grounded = False
-    bitt.support = quay.id
-    ir.spatial_relations = [
-        SpatialRelation(subject=boat.id, target=bitt.id, relation='attached_to'),
-        SpatialRelation(subject=bitt.id, target=quay.id, relation='supported_by'),
-    ]
-    errors = ir_conflicts(ir, plan)
-    assert len(errors) == 1 and errors[0]['measured_m'] == 0.6685
-    repaired = route_lines(ir, plan, errors, debug=True)
-    assert not ir_conflicts(repaired, plan)
-    assert len(repaired.nodes[-1].volumes) == 2
-    assert repaired.nodes[:3] == ir.nodes
-    repaired.validate_tree(plan)
-    backend = BlenderNativeBackend(dict(sandbox='landlock', samples=1))
-    ws = tmp_path / 'scene'
-    backend.assemble(repaired, plan, ws)
-    gate = backend.validate_gates(ws, tmp_path / 'gate', ir=repaired)
-    assert gate.passed, gate.l4_mesh_check['conflicts']
+    ir.spatial_relations = [SpatialRelation(subject=a.id, target=b.id, relation='attached_to')]
+    cfg = V5Config(model_config_frozen={'author': {'model': 'mock', 'effort': 'low', 'timeout_s': 1}})
+    write(tmp_path / 'intent.json', {})
 
+    def respond(*args, **kwargs):
+        return {'ir': ir.model_dump(), 'plan': plan.model_dump(), 'style': style.model_dump()}
 
-def test_four_cross_region_moorings():
-    from coworld.v5.mooring import route_lines
-    from coworld.world.massing import ir_conflicts
-    from coworld.world.spatial import SpatialRelation
-
-    ir, plan, _ = scene(8)
-    canal = plan.regions[0]
-    canal.extents[0] = 12
-    for i, side in enumerate((-1, 1)):
-        bank = f'bank_{i}'
-        canal.neighbors.append(bank)
-        plan.regions.append(
-            canal.model_copy(
-                update={
-                    'id': bank,
-                    'center': [side * 9, 2, 0],
-                    'extents': [6, 8, 60],
-                    'neighbors': ['room'],
-                }
-            )
-        )
-        for j, z in enumerate((-17, 17)):
-            k = 4 * i + 2 * j
-            boat, post = ir.nodes[k : k + 2]
-            boat.id, boat.base, boat.size = f'boat_{i}_{j}', [side * 4.9, -0.3, z], [1.5, 1.12, 4.3]
-            post.id, post.base, post.size = (
-                f'bitt_{i}_{j}',
-                [side * 6.36, 1.2, z + 1.1],
-                [0.32, 0.43, 0.34],
-            )
-            boat.grounded = post.grounded = False
-            post.region = post.parent = bank
-            ir.spatial_relations.append(
-                SpatialRelation(subject=boat.id, target=post.id, relation='attached_to')
-            )
-    errors = ir_conflicts(ir, plan)
-    assert len(errors) == 4
-    result = route_lines(ir, plan, errors)
-    result.validate_tree(plan)
-    assert len(result.nodes) == 12
-    assert not ir_conflicts(result, plan)
-    ir.motion_graph = [{'node_id': boat.id}]
-    assert route_lines(ir, plan, errors) is None
+    monkeypatch.setattr(CodexAgent, 'invoke', respond)
+    drivers = make_live_drivers(tmp_path, cfg)
+    _, result, _ = drivers.plan_fn('', {}, tmp_path, None)
+    assert [n.id for n in result.nodes] == list(ids)
+    assert result.nodes[0].base == pytest.approx([0.395, 0, 0])
+    assert result.spatial_relations == ir.spatial_relations
+    b.base[1] = 1.3
+    with pytest.raises(Failure, match='adjacency_gap'):
+        drivers.plan_fn('', {}, tmp_path, None)

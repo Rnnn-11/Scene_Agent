@@ -6,6 +6,10 @@ Continue the **Blender-only CoWorld V5** migration in this checkout on `feat/cow
 
 Use native `bpy`, Cycles and editable `.blend` delivery for new V5 work. Keep Node, Chrome and Three.js out of the V5 execution path. Preserve legacy frozen artifacts and upstream repositories. Use `track_only` token accounting, serial model calls and bounded engineering retries.
 
+## Generality of fixes
+
+All future fixes must generalize beyond the reported example. Base repair decisions on declared contracts, geometry, capabilities and validation evidence. Never branch on benchmark IDs, names of scene objects, prompt fragments or expected answers to supply case-specific geometry, prompts, scores or exceptions. Keep reproductions in tests. Preserve acceptance criteria and verify the fix on a distinct example or a renamed or transformed input, including a negative case where appropriate. Report unresolved failures honestly.
+
 ## Project Structure
 
 - `CoWorld/src/coworld/` contains the CLI, `v5/` orchestration, `world/` planning, `backends/` compilation, `optimization/` refinement and `adapters/` integrations.
