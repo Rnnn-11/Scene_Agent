@@ -128,6 +128,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         def validate(proposal):
             scene = proposal.ir
             pending = any(n.needs_subdivision for n in scene.nodes)
+            if cached_only:
+                from .plan_repair import diagnose_tree
+
+                diagnose_tree(scene)
             scene.validate_tree(proposal.plan, allow_pending_groups=pending)
             if (
                 proposal.style.version != 'V0'
@@ -148,7 +152,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             if errors:
                 from .plan_repair import align
 
-                repaired = align(scene, proposal.plan, errors)
+                repaired = align(scene, proposal.plan, errors, debug=cached_only)
                 if repaired is None:
                     raise Failure('invalid_ir', str(errors[:8]))
                 repaired.validate_tree(proposal.plan, allow_pending_groups=pending)

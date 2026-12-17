@@ -559,3 +559,45 @@ def test_align_static_attachments():
     assert repaired.nodes[0].base[0] == pytest.approx(0.6635)
     ir.motion_graph = [{'node_id': n.id} for n in ir.nodes[:2]]
     assert align(ir, plan, errors) is None
+
+
+def test_vertical_attachment_clearance_and_diagnostics(capsys):
+    from coworld.v5.plan_repair import align, diagnose_tree
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    a, b = ir.nodes
+    a.base = [0, 0, 0]
+    b.base = [1.6666, 1.05, 0]
+    b.grounded = False
+    ir.spatial_relations = [SpatialRelation(subject=a.id, target=b.id, relation='attached_to')]
+    repaired = align(ir, plan, ir_conflicts(ir, plan), debug=True)
+    assert not ir_conflicts(repaired, plan)
+    assert repaired.nodes[1].base == b.base
+    b.base[1] = 1.2
+    assert align(ir, plan, ir_conflicts(ir, plan), debug=True) is None
+    a.support = 'absent'
+    diagnose_tree(ir)
+    output = capsys.readouterr().out
+    assert 'No feasible horizontal' in output and 'Unknown support unit_0' in output
+
+
+def test_attachment_retains_explicit_clearance(capsys):
+    from coworld.v5.plan_repair import align
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    a, b = ir.nodes
+    a.base = [0, 0, 0]
+    b.base = [1.6685, 0, 0]
+    ir.spatial_relations = [
+        SpatialRelation(subject=a.id, target=b.id, relation='attached_to'),
+        SpatialRelation(subject=a.id, target=b.id, relation='clearance_from', min_clearance_m=0.08),
+    ]
+    repaired = align(ir, plan, ir_conflicts(ir, plan), debug=True)
+    assert not ir_conflicts(repaired, plan)
+    ir.spatial_relations[1].min_clearance_m = 0.2
+    assert align(ir, plan, ir_conflicts(ir, plan), debug=True) is None
+    assert 'clearance_violation' in capsys.readouterr().out

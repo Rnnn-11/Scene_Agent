@@ -26,7 +26,22 @@ def closest_offset(a, b):
     )
 
 
-def align(scene, plan, errors):
+def diagnose_tree(scene):
+    from ..world.spatial import MEDIA_TARGETS
+
+    supports = {n.id for n in scene.nodes} | MEDIA_TARGETS
+    for n in scene.nodes:
+        if n.support and n.support not in supports:
+            print('Unknown support', n.id, repr(n.support), 'region', n.region)
+        if n.authoring_mode != 'group' and not any(
+            v.kind == 'solid' for v in n.effective_volumes()
+        ):
+            print(
+                'Missing solid', n.id, n.prototype_id, 'voids', [(v.id, v.role) for v in n.volumes]
+            )
+
+
+def align(scene, plan, errors, *, debug=False):
     if not 1 <= len(errors) <= 8:
         return None
     fixed = {n.parent for n in scene.nodes} | {n.support for n in scene.nodes}
@@ -51,25 +66,74 @@ def align(scene, plan, errors):
         )
         dx, dz = closest_offset(va, vb)
         distance = math.hypot(dx, dz)
-        if not 0 < distance <= 1 or abs(distance - error['measured_m']) > 0.0001:
+        vertical = max(
+            0, va.base[1] - vb.base[1] - vb.size[1], vb.base[1] - va.base[1] - va.size[1]
+        )
+        tolerance = error['tolerance_m']
+        if debug:
+            print(
+                'Attachment',
+                a.id,
+                b.id,
+                'horizontal',
+                round(distance, 5),
+                'vertical',
+                round(vertical, 5),
+            )
+            for n, v in ((a, va), (b, vb)):
+                print(
+                    n.id,
+                    n.region,
+                    n.authoring_mode,
+                    'fixed',
+                    n.id in fixed,
+                    'support',
+                    n.support,
+                    'box',
+                    v.base,
+                    v.size,
+                    'yaw',
+                    v.yaw,
+                )
+        if (
+            not 0 < distance <= 1
+            or vertical > tolerance
+            or abs(math.hypot(distance, vertical) - error['measured_m']) > 0.0001
+        ):
+            if debug:
+                print('No feasible horizontal alignment within tolerance and movement limit')
             return None
-        # Leave a small positive margin so exempt attachment pairs do not interpenetrate.
-        factor = 1 - min(0.005, error['tolerance_m'] / 2) / distance
-        for share in (1, 0, 0.5, 0.75, 0.25):
-            if (share and a.id in fixed) or (share < 1 and b.id in fixed):
-                continue
-            moves = [(a, share), (b, share - 1)]
-            saved = [(v, v.base, w) for n, w in moves if w for v in (n, *n.volumes)]
-            for v, (x, y, z), w in saved:
-                v.base = [x + dx * factor * w, y, z + dz * factor * w]
-            after = ir_conflicts(trial, plan, cameras=trial.camera_graph)
-            if after == remaining[1:]:
-                remaining = after
-                fixed.update((a.id, b.id))
+        # Try near contact first, then use the available horizontal clearance.
+        slack = math.sqrt(max(0, tolerance**2 - vertical**2))
+        failures = {}
+        resolved = False
+        for gap in dict.fromkeys((min(0.005, slack / 2), slack * 0.99)):
+            factor = 1 - gap / distance
+            for share in dict.fromkeys((1, 0, 0.5, 0.75, 0.25, *(i / 20 for i in range(1, 20)))):
+                if (share and a.id in fixed) or (share < 1 and b.id in fixed):
+                    continue
+                moves = [(a, share), (b, share - 1)]
+                saved = [(v, v.base, w) for n, w in moves if w for v in (n, *n.volumes)]
+                for v, (x, y, z), w in saved:
+                    v.base = [x + dx * factor * w, y, z + dz * factor * w]
+                after = ir_conflicts(trial, plan, cameras=trial.camera_graph)
+                if after == remaining[1:]:
+                    remaining = after
+                    fixed.update((a.id, b.id))
+                    resolved = True
+                    break
+                if debug:
+                    for conflict in after:
+                        if conflict not in remaining[1:]:
+                            key = (conflict['kind'], tuple(conflict.get('ids', [])))
+                            failures.setdefault(key, (share, conflict))
+                for v, base, _ in saved:
+                    v.base = base
+            if resolved:
                 break
-            for v, base, _ in saved:
-                v.base = base
-        else:
+        if not resolved:
+            if debug:
+                print('Alignment blocked', list(failures.values())[:8] or 'both endpoints fixed')
             return None
     return trial
 
