@@ -257,12 +257,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 and stored == prompt
                 and read(config_path) == cfg.model_dump()
                 and files.get('v5_runner.py')
-                == '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc'
+                == '982c52b2f9129ad99837b238fc3738a29a08af8c479a655f4c9515eb4e47b278'
             ):
                 # Only unbuilt checkpoints from known validator versions can advance.
                 for previous_runner in (
                     '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482',
                     '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74',
+                    '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc',
                 ):
                     old_files = files.copy()
                     old_files['v5_runner.py'] = previous_runner

@@ -13,6 +13,7 @@ from PIL import Image
 from ..scene_records import ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from ..world.ir import WorldIR
+from ..world.lookdev import LookdevSnapshot
 from ..world.spatial import passage_role
 from ..world.massing import _support_elevation, ir_conflicts, save_ir_whitebox
 from .base import (
@@ -130,7 +131,7 @@ def _metadata(ir, plan):
     cameras = list(map(track, ir.camera_graph))
     keys = sorted({1, *(f for t in motion + cameras for f in t['frames'])})
     frames = sorted(set(keys + [(a + b) // 2 for a, b in zip(keys, keys[1:])]))
-    return dict(
+    meta = dict(
         ir_sha256=ir.fingerprint(),
         ir=ir.model_dump(),
         plan=plan.model_dump(),
@@ -142,6 +143,10 @@ def _metadata(ir, plan):
         frames=frames,
         default_view=build_inspection_cameras(ir)[1][0].model_dump(),
     )
+    if isinstance(ir.environment, dict) and 'lookdev' in ir.environment and ir.environment['lookdev']:
+        snap = LookdevSnapshot.model_validate(ir.environment['lookdev'])
+        meta['lookdev'] = snap.to_blender_payload()
+    return meta
 
 
 def _parametric_source(proto):
@@ -186,9 +191,12 @@ class BlenderNativeBackend:
             inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
             inputs.mkdir()
             outputs.mkdir()
-            paths = (
-                source_hashes(ws) if action == 'build' else ['scene.blend', 'world-ir-meta.json']
-            )
+            if action == 'build':
+                paths = source_hashes(ws)
+            elif action == 'preview' and (request or {}).get('kind') == 'material_dual_light':
+                paths = []
+            else:
+                paths = ['scene.blend', 'world-ir-meta.json']
             for rel in paths:
                 (inputs / rel).parent.mkdir(exist_ok=True)
                 shutil.copyfile(ws / rel, inputs / rel)
@@ -333,6 +341,24 @@ class BlenderNativeBackend:
                             img.verify()
                         shutil.copyfile(outputs / rel, out / rel)
                         data[kind + '_paths'][name] = str(out / rel)
+            elif action == 'preview':
+                if (request or {}).get('kind') == 'material_dual_light':
+                    for key, rel in (('primary_rgb', 'material_primary.png'), ('secondary_rgb', 'material_secondary.png')):
+                        src_img = outputs / rel
+                        with Image.open(src_img) as img:
+                            img.verify()
+                        shutil.copyfile(src_img, out / rel)
+                        data[key] = str(out / rel)
+                else:
+                    copied = {}
+                    for name, src_path in (data.get('image_paths') or {}).items():
+                        rel = Path(src_path).name
+                        src_img = outputs / rel
+                        with Image.open(src_img) as img:
+                            img.verify()
+                        shutil.copyfile(src_img, out / rel)
+                        copied[name] = str(out / rel)
+                    data['image_paths'] = copied
             write(out / f'blender-{action}.json', data)
             return data
 
@@ -578,6 +604,83 @@ class BlenderNativeBackend:
         )
         write(out / 'capture-bundle.json', bundle.model_dump())
         return bundle
+
+    def precheck_cameras(
+        self,
+        workspace,
+        out_dir,
+        *,
+        ir=None,
+        camera_specs: list[dict],
+        width: int = 256,
+        height: int = 192,
+    ) -> dict:
+        """Run deterministic 0-LLM BVH camera precheck in Blender BEFORE invoking Cycles."""
+        ws, out = Path(workspace), Path(out_dir).resolve()
+        self._require_blender()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        self._ensure(ws, ir)
+        req = dict(cameras=camera_specs, width=int(width), height=int(height))
+        write(out / 'precheck-request.json', req)
+        return self._worker('precheck', ws, out, req)
+
+    def render_geometry_preview(
+        self,
+        workspace,
+        out_dir,
+        *,
+        ir=None,
+        cameras: list[CameraSpec],
+        engine: str = 'BLENDER_WORKBENCH',
+        width: int = 256,
+        height: int = 192,
+    ) -> dict:
+        """Render S6 clay preview via Workbench/EEVEE with deterministic headless software fallback."""
+        ws, out = Path(workspace), Path(out_dir).resolve()
+        self._require_blender()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        self._ensure(ws, ir)
+        req = dict(
+            kind='clay',
+            engine=engine,
+            cameras=[c.model_dump() for c in cameras],
+            width=int(width),
+            height=int(height),
+        )
+        try:
+            return self._worker('preview', ws, out, req)
+        except Failure as exc:
+            if exc.code != 'blender_failed' or engine == 'software_silhouette':
+                raise
+            # Process-level OpenGL/EGL exit in headless Linux -> deterministic software silhouette fallback.
+            fallback_req = dict(req, engine='software_silhouette', fallback_reason=str(exc)[-240:])
+            res = self._worker('preview', ws, out, fallback_req)
+            res['engine_requested'] = engine
+            res['fallback_used'] = True
+            return res
+
+    def render_material_preview(
+        self,
+        out_dir,
+        *,
+        material_spec: dict,
+        lookdev: dict | None = None,
+        long_edge_px: int = 512,
+        samples: int = 6,
+    ) -> dict:
+        """Render isolated 512px dual-light Cycles preview for a material family (never mutates S4 Lookdev)."""
+        out = Path(out_dir).resolve()
+        self._require_blender()
+        req = dict(
+            kind='material_dual_light',
+            material_spec=material_spec,
+            lookdev=lookdev or {},
+            long_edge_px=int(long_edge_px),
+            samples=int(samples),
+        )
+        return self._worker('preview', out, out, req)
 
     def export_deliverable(self, workspace, out_dir):
         ws, dest = Path(workspace), Path(out_dir).resolve()

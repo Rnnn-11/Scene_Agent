@@ -12,6 +12,7 @@ from ..contracts import Strict
 from ..optimization import QualityEntry, QualityMap
 from ..optimization.hero_refine import anonymous_views
 from ..workspace import Failure, filehash, write
+from .inspector import DeterministicInspector, generate_focus_candidates, verify_rendered_frame
 
 
 def _merge(row, extra, threshold):
@@ -44,12 +45,14 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
     total = width * height * len(cap.cameras)
     for attempt in range(cfg.max_capture_attempts):
         focus = []
+        auto_candidates = {}
         for nid, row in cap.coverage.items():
             if row['verified_views'] >= 2 and all(
                 p['status'] == 'verified' for p in row['components'].values()
             ):
                 continue
             _, cams = build_inspection_cameras(ir, hero_target=nid)
+            built = []
             for i, c in enumerate(cams):
                 if attempt + view_offset:
                     x, y, z = [a - b for a, b in zip(c.position, c.target)]
@@ -60,7 +63,35 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                         c.target[2] + z * math.cos(angle) - x * math.sin(angle),
                     ]
                 c.name = f'focus_{attempt}_{nid}_{i}'
-                focus.append(c)
+                built.append(c)
+            if hasattr(backend, 'precheck_cameras'):
+                # Append deterministic fallback ring candidates so obstructed default viewpoints can shift cleanly.
+                extra_cands = generate_focus_candidates(
+                    ir,
+                    nid,
+                    azimuths_deg=(0.0, 60.0, 120.0, 180.0, 240.0, 300.0),
+                    elevation_scales=(0.3, 0.9),
+                    distance_scales=(1.6,),
+                )
+                for j, ec in enumerate(extra_cands):
+                    ec.name = f'focus_{attempt}_{nid}_alt_{j}'
+                auto_candidates[nid] = built + extra_cands
+            else:
+                focus.extend(built)
+        if hasattr(backend, 'precheck_cameras') and auto_candidates:
+            inspector = DeterministicInspector(backend)
+            w, h = max(width, 256), max(height, 192)
+            selected, _, summary = inspector.precheck_and_select(
+                workspace=ws,
+                out_dir=out / f'inspector-{attempt}',
+                ir=ir,
+                auto_target_candidates=auto_candidates,
+                width=w,
+                height=h,
+                max_select_per_target=2,
+            )
+            write(out / f'precheck-attempt-{attempt}.json', summary.model_dump())
+            focus = selected
         if not focus:
             break
         w, h = max(width, 256), max(height, 192)

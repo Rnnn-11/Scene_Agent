@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 import bpy
@@ -381,6 +382,12 @@ def validate(data):
                     for o in scene.objects
                     if o.type == 'LIGHT'
                 ],
+                (
+                    scene.view_settings.view_transform,
+                    scene.view_settings.look,
+                    round(float(scene.view_settings.exposure), 6),
+                    round(float(scene.view_settings.gamma), 6),
+                ),
             )
         ),
         l4_mesh_check=dict(
@@ -495,6 +502,9 @@ def capture(req):
     if hasattr(scene.cycles, 'use_adaptive_sampling'):
         scene.cycles.use_adaptive_sampling = False
     scene.view_settings.view_transform = 'Raw'
+    scene.view_settings.look = 'None'
+    scene.view_settings.exposure = 0.0
+    scene.view_settings.gamma = 1.0
     scene.render.dither_intensity = 0.0
 
     mask_paths = {}
@@ -514,6 +524,535 @@ def capture(req):
     )
 
 
+PARITY_DIRS = (
+    Vector((1.0, 0.271, 0.613)).normalized(),
+    Vector((-0.731, 0.519, 0.442)).normalized(),
+    Vector((0.317, -0.893, 0.319)).normalized(),
+    Vector((-0.412, -0.371, -0.832)).normalized(),
+    Vector((0.629, 0.713, -0.309)).normalized(),
+)
+
+
+def _is_material_transparent(mat):
+    if mat is None:
+        return False
+    if mat.get('coworld_transparent'):
+        return True
+    if getattr(mat, 'blend_method', 'OPAQUE') in ('BLEND', 'HASHED', 'CLIP'):
+        return True
+    nt = getattr(mat, 'node_tree', None)
+    if not nt:
+        return len(mat.diffuse_color) >= 4 and mat.diffuse_color[3] < 0.95
+    for node in nt.nodes:
+        if node.type in ('BSDF_TRANSPARENT', 'BSDF_GLASS', 'BSDF_REFRACTION'):
+            return True
+        if node.type == 'BSDF_PRINCIPLED':
+            for key in ('Transmission', 'Transmission Weight'):
+                inp = node.inputs.get(key)
+                if inp is not None and not inp.is_linked and float(inp.default_value) > 0.1:
+                    return True
+            alpha = node.inputs.get('Alpha')
+            if alpha is not None and not alpha.is_linked and float(alpha.default_value) < 0.95:
+                return True
+    return False
+
+
+def _mesh_eval_for_precheck(obj, graph):
+    evaluated = obj.evaluated_get(graph)
+    mesh = evaluated.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        points = [evaluated.matrix_world @ v.co for v in mesh.vertices]
+        triangles = [tuple(t.vertices) for t in mesh.loop_triangles if t.area > 1e-12]
+        if not triangles:
+            return None
+        tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
+        bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
+        edge_counts = {}
+        for a, b, c in triangles:
+            for u, v in ((a, b), (b, c), (c, a)):
+                e = (u, v) if u < v else (v, u)
+                edge_counts[e] = edge_counts.get(e, 0) + 1
+        is_closed = bool(edge_counts) and all(cnt >= 2 and cnt % 2 == 0 for cnt in edge_counts.values())
+        transparent = bool(obj.get('coworld_transparent')) or any(
+            _is_material_transparent(slot.material) for slot in obj.material_slots
+        )
+        # Deterministic evenly spaced surface sample points (triangle centroids) for hollow/concave targets.
+        step = max(1, len(triangles) // 24)
+        sample_pts = []
+        for idx in range(0, len(triangles), step):
+            a, b, c = triangles[idx]
+            sample_pts.append((points[a] + points[b] + points[c]) / 3.0)
+            if len(sample_pts) >= 24:
+                break
+        return dict(
+            name=obj.name,
+            nid=str(obj.get('coworld_id', '')),
+            tree=tree,
+            bounds=bounds,
+            is_closed=is_closed,
+            transparent=transparent,
+            sample_pts=sample_pts,
+        )
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _ray_parity(tree, origin, direction):
+    pt = origin
+    hits = 0
+    while hits < 256:
+        hit, _, _, dist = tree.ray_cast(pt, direction)
+        if hit is None:
+            break
+        if hits == 0 and dist < 1e-5:
+            return None  # On boundary surface
+        pt = hit + direction * 1e-5
+        hits += 1
+    return hits % 2 == 1
+
+
+def _in_bbox(p, bounds, eps=1e-4):
+    return all(bounds[i][0] - eps <= p[i] <= bounds[i][1] + eps for i in range(3))
+
+
+def precheck(req):
+    """Pure-script deterministic camera precheck reusing per-frame depsgraph & BVHTrees."""
+    t_total = time.perf_counter()
+    scene = bpy.context.scene
+    cameras_req = req.get('cameras', [])
+    width = int(req.get('width', 256))
+    height = int(req.get('height', 192))
+    aspect = max(1e-3, width / float(max(1, height)))
+
+    meshes_by_id = groups()
+    tracks = {obj['track']: obj for obj in scene.objects if obj.type == 'CAMERA' and 'track' in obj}
+    frame_cache = {}
+    eval_ms = 0.0
+    bvh_ms = 0.0
+    per_cam_ms = []
+    results = []
+
+    for cam in cameras_req:
+        frame = int(cam.get('frame', 1))
+        if frame not in frame_cache:
+            t0 = time.perf_counter()
+            scene.frame_set(frame)
+            graph = bpy.context.evaluated_depsgraph_get()
+            eval_ms += (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            entries = []
+            by_nid = {}
+            for nid, objs in sorted(meshes_by_id.items()):
+                for obj in objs:
+                    rec = _mesh_eval_for_precheck(obj, graph)
+                    if rec is not None:
+                        entries.append(rec)
+                        by_nid.setdefault(nid, []).append(rec)
+            bvh_ms += (time.perf_counter() - t1) * 1000.0
+            frame_cache[frame] = (entries, by_nid)
+        entries, by_nid = frame_cache[frame]
+
+        tc0 = time.perf_counter()
+        formal = bool(cam.get('formal')) or cam.get('track') is not None
+        clip_start = float(cam.get('clip_start', 0.05))
+        if cam.get('track') is not None and cam['track'] in tracks:
+            cobj = tracks[cam['track']]
+            scene.frame_set(frame)
+            pos_w = cobj.matrix_world.translation.copy()
+            forward = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
+            up_v = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 1.0, 0.0))).normalized()
+            right_v = forward.cross(up_v).normalized()
+            fov_rad = float(cobj.data.angle)
+            clip_start = float(getattr(cobj.data, 'clip_start', clip_start))
+        else:
+            pos_w = world(cam['position'])
+            tgt_w = world(cam['target'])
+            diff = tgt_w - pos_w
+            if diff.length < 1e-6:
+                diff = Vector((0.0, 1.0, 0.0))
+            forward = diff.normalized()
+            quat = diff.to_track_quat('-Z', 'Y')
+            right_v = (quat @ Vector((1.0, 0.0, 0.0))).normalized()
+            up_v = (quat @ Vector((0.0, 1.0, 0.0))).normalized()
+            fov_rad = math.radians(float(cam.get('fov', 50.0)))
+
+        reasons = []
+        uncertain_reasons = []
+
+        # 1. Multi-direction ray parity containment check (closed solids vs open/conflicting meshes).
+        nearest_dist = math.inf
+        for rec in entries:
+            hit = rec['tree'].find_nearest(pos_w)
+            if hit[0] is not None:
+                nearest_dist = min(nearest_dist, float(hit[3]))
+            if not _in_bbox(pos_w, rec['bounds']):
+                continue
+            parities = [_ray_parity(rec['tree'], pos_w, d) for d in PARITY_DIRS]
+            valid_p = [p for p in parities if p is not None]
+            odd_count = sum(1 for p in valid_p if p)
+            if rec['is_closed']:
+                if valid_p and odd_count == len(valid_p):
+                    reasons.append('inside_closed_solid:' + rec['nid'])
+                elif 0 < odd_count < len(valid_p):
+                    uncertain_reasons.append('parity_conflict:' + rec['nid'])
+            elif odd_count > 0:
+                uncertain_reasons.append('open_mesh_parity:' + rec['nid'])
+
+        # 2. Adaptive near-plane & 4 frustum-corner penetration check (uses actual clip_start, not rigid 0.35m).
+        half_w = math.tan(fov_rad * 0.5) * clip_start
+        half_h = half_w / aspect
+        corner_rays = [
+            (forward * clip_start + right_v * sx * half_w + up_v * sy * half_h)
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+        ]
+        near_penetration = False
+        if math.isfinite(nearest_dist) and nearest_dist < clip_start * 0.9:
+            near_penetration = True
+            reasons.append('near_clip_penetration')
+        else:
+            for vec in corner_rays:
+                d_len = vec.length
+                d_dir = vec.normalized()
+                for rec in entries:
+                    if rec['transparent']:
+                        continue
+                    hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, d_dir, d_len * 1.05)
+                    if hloc is not None and hdist < d_len:
+                        near_penetration = True
+                        reasons.append('near_plane_corner_clipped:' + rec['nid'])
+                        break
+                if near_penetration:
+                    break
+
+        # 3. Multi-point visible surface check for target_node_id (supports hollow/concave targets & transparent occluders).
+        target_nid = cam.get('target_node_id')
+        in_frustum_ratio = None
+        visible_ratio = None
+        transparent_ratio = None
+        projected_px = None
+        if target_nid and target_nid in by_nid:
+            target_recs = by_nid[target_nid]
+            sample_pts = [pt for rec in target_recs for pt in rec['sample_pts']]
+            if sample_pts:
+                in_frustum = 0
+                visible = 0
+                trans_hits = 0
+                xs, ys = [], []
+                tan_half_x = math.tan(fov_rad * 0.5)
+                tan_half_y = tan_half_x / aspect
+                for pt in sample_pts:
+                    rel = pt - pos_w
+                    z = rel.dot(forward)
+                    if z <= clip_start:
+                        continue
+                    x_ndc = rel.dot(right_v) / (z * tan_half_x)
+                    y_ndc = rel.dot(up_v) / (z * tan_half_y)
+                    if abs(x_ndc) <= 1.0 and abs(y_ndc) <= 1.0:
+                        in_frustum += 1
+                        xs.append((x_ndc * 0.5 + 0.5) * width)
+                        ys.append((y_ndc * 0.5 + 0.5) * height)
+                        dist_pt = rel.length
+                        rdir = rel / dist_pt
+                        best_d = math.inf
+                        best_rec = None
+                        for rec in entries:
+                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, dist_pt + 0.02)
+                            if hloc is not None and hdist < best_d:
+                                best_d = hdist
+                                best_rec = rec
+                        if best_rec is None or best_rec['nid'] == target_nid:
+                            visible += 1
+                        elif best_rec['transparent']:
+                            trans_hits += 1
+                total_pts = float(len(sample_pts))
+                in_frustum_ratio = round(in_frustum / total_pts, 4)
+                visible_ratio = round(visible / total_pts, 4)
+                transparent_ratio = round(trans_hits / total_pts, 4)
+                if xs and ys:
+                    projected_px = [round(max(xs) - min(xs), 2), round(max(ys) - min(ys), 2)]
+                else:
+                    projected_px = [0.0, 0.0]
+                if in_frustum == 0:
+                    reasons.append('target_out_of_frustum')
+                elif visible == 0 and trans_hits > 0:
+                    uncertain_reasons.append('transparent_occluder')
+                elif visible == 0:
+                    reasons.append('target_occluded')
+
+        if reasons:
+            status = 'invalid'
+        elif uncertain_reasons:
+            status = 'uncertain'
+        else:
+            status = 'valid'
+
+        per_cam_ms.append((time.perf_counter() - tc0) * 1000.0)
+        results.append(
+            dict(
+                name=cam['name'],
+                frame=frame,
+                formal=formal,
+                auto_replaceable=not formal,
+                status=status,
+                reasons=reasons + uncertain_reasons,
+                target_node_id=target_nid,
+                nearest_surface_m=round(nearest_dist, 5) if math.isfinite(nearest_dist) else None,
+                clip_start_m=clip_start,
+                in_frustum_ratio=in_frustum_ratio,
+                visible_ratio=visible_ratio,
+                transparent_ratio=transparent_ratio,
+                projected_px=projected_px,
+                human_scale_clearance_warning=bool(math.isfinite(nearest_dist) and nearest_dist < 0.35),
+            )
+        )
+
+    return dict(
+        results=results,
+        timings_ms=dict(
+            eval_ms=round(eval_ms, 3),
+            bvh_build_ms=round(bvh_ms, 3),
+            per_camera_avg_ms=round(sum(per_cam_ms) / max(1, len(per_cam_ms)), 3),
+            total_ms=round((time.perf_counter() - t_total) * 1000.0, 3),
+        ),
+    )
+
+
+def _render_software_clay_png(entries, cam, width, height, dest_path):
+    """Deterministic BVH-raycast clay/silhouette preview requiring zero OpenGL/EGL."""
+    pos_w = world(cam['position'])
+    tgt_w = world(cam['target'])
+    diff = tgt_w - pos_w
+    if diff.length < 1e-6:
+        diff = Vector((0.0, 1.0, 0.0))
+    quat = diff.to_track_quat('-Z', 'Y')
+    forward = diff.normalized()
+    right_v = (quat @ Vector((1.0, 0.0, 0.0))).normalized()
+    up_v = (quat @ Vector((0.0, 1.0, 0.0))).normalized()
+    tan_x = math.tan(math.radians(float(cam.get('fov', 50.0))) * 0.5)
+    tan_y = tan_x / max(1e-3, width / float(max(1, height)))
+    light_dir = Vector((0.4, 0.6, 0.7)).normalized()
+
+    pixels = [0.0] * (width * height * 4)
+    for py in range(height):
+        ndc_y = (py + 0.5) / height * 2.0 - 1.0
+        for px in range(width):
+            ndc_x = (px + 0.5) / width * 2.0 - 1.0
+            rdir = (forward + right_v * (ndc_x * tan_x) + up_v * (ndc_y * tan_y)).normalized()
+            best_d = math.inf
+            best_n = None
+            for rec in entries:
+                hloc, hnorm, _, hdist = rec['tree'].ray_cast(pos_w, rdir)
+                if hloc is not None and hdist < best_d:
+                    best_d = hdist
+                    best_n = hnorm
+            idx = (py * width + px) * 4
+            if best_n is None:
+                pixels[idx : idx + 4] = [0.12, 0.14, 0.17, 1.0]
+            else:
+                shade = 0.25 + 0.70 * max(0.0, abs(best_n.normalized().dot(light_dir)))
+                pixels[idx : idx + 4] = [shade, shade, shade, 1.0]
+
+    img = bpy.data.images.new('SoftwareClay', width=width, height=height, alpha=False)
+    if hasattr(img.pixels, 'foreach_set'):
+        img.pixels.foreach_set(pixels)
+    else:
+        img.pixels[:] = pixels
+    img.filepath_raw = str(dest_path)
+    img.file_format = 'PNG'
+    img.save()
+    bpy.data.images.remove(img)
+
+
+def preview(req):
+    """Tiered S6 preview: clay (Workbench/EEVEE with headless software fallback) or dual-light material preview."""
+    t_init = time.perf_counter()
+    kind = req.get('kind', 'clay')
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    if kind == 'material_dual_light':
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        t_load_done = time.perf_counter()
+        scene = bpy.context.scene
+        long_edge = int(req.get('long_edge_px', 512))
+        samples = int(req.get('samples', 6))
+        scene.render.engine = 'CYCLES'
+        scene.cycles.device = 'CPU'
+        scene.cycles.samples = samples
+        scene.render.resolution_x = long_edge
+        scene.render.resolution_y = max(64, int(round(long_edge * 0.75)))
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'PNG'
+        scene.render.image_settings.color_mode = 'RGB'
+
+        # Apply S4 lookdev sky/color management inside isolated preview without modifying formal scene.
+        lookdev = req.get('lookdev') or {}
+        cm = lookdev.get('color_management') or {}
+        if cm.get('view_transform'):
+            for cand in (cm['view_transform'], 'Filmic', 'Standard'):
+                try:
+                    scene.view_settings.view_transform = cand
+                    break
+                except (TypeError, ValueError):
+                    continue
+        if cm.get('exposure') is not None:
+            scene.view_settings.exposure = float(cm['exposure'])
+
+        scene.world = bpy.data.worlds.new('MatPreviewWorld')
+        scene.world.use_nodes = True
+        bg = scene.world.node_tree.nodes.get('Background')
+        sky = lookdev.get('sky') or {}
+        if bg:
+            bg.inputs[0].default_value = sky.get('color_rgba', [0.35, 0.38, 0.42, 1.0])
+            bg.inputs[1].default_value = float(sky.get('strength', 0.6))
+
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=0.8, location=(0, 0, 0.8))
+        ball = bpy.context.active_object
+        mat = bpy.data.materials.new('PreviewMat')
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get('Principled BSDF')
+        mspec = req.get('material_spec') or {}
+        if bsdf:
+            base_col = mspec.get('base_color', [0.65, 0.52, 0.42, 1.0])
+            if len(base_col) == 3:
+                base_col = list(base_col) + [1.0]
+            bsdf.inputs['Base Color'].default_value = base_col
+            if 'Roughness' in bsdf.inputs:
+                bsdf.inputs['Roughness'].default_value = float(mspec.get('roughness', 0.55))
+            if 'Metallic' in bsdf.inputs:
+                bsdf.inputs['Metallic'].default_value = float(mspec.get('metallic', 0.0))
+        ball.data.materials.append(mat)
+
+        cam_data = bpy.data.cameras.new('MatPreviewCam')
+        cam_obj = bpy.data.objects.new('MatPreviewCam', cam_data)
+        scene.collection.objects.link(cam_obj)
+        scene.camera = cam_obj
+        cam_obj.location = Vector((0.0, -2.6, 1.25))
+        cam_obj.rotation_euler = (Vector((0.0, 0.0, 0.8)) - cam_obj.location).to_track_quat('-Z', 'Y').to_euler()
+
+        primary_light = (lookdev.get('lights') or [{}])[0]
+        ldata = bpy.data.lights.new('CheckSun', 'SUN')
+        ldata.color = tuple(primary_light.get('color_rgb', [1.0, 0.96, 0.9]))
+        ldata.energy = float(primary_light.get('energy', 3.5))
+        lobj = bpy.data.objects.new('CheckSun', ldata)
+        scene.collection.objects.link(lobj)
+
+        t_ren = time.perf_counter()
+        prim_rot = tuple(primary_light.get('rotation_euler', [0.65, 0.15, 0.45]))
+        lobj.rotation_euler = prim_rot
+        p1 = OUT / 'material_primary.png'
+        scene.render.filepath = str(p1)
+        bpy.ops.render.render(write_still=True)
+
+        # Secondary raking check light (+95 deg azimuth) isolated to preview only.
+        lobj.rotation_euler = (min(1.35, prim_rot[0] + 0.35), prim_rot[1], prim_rot[2] + math.radians(95.0))
+        p2 = OUT / 'material_secondary.png'
+        scene.render.filepath = str(p2)
+        bpy.ops.render.render(write_still=True)
+        render_ms = (time.perf_counter() - t_ren) * 1000.0
+        return dict(
+            kind='material_dual_light',
+            engine_used='CYCLES',
+            primary_rgb=str(p1),
+            secondary_rgb=str(p2),
+            long_edge_px=long_edge,
+            timings_ms=dict(
+                init_ms=round((t_load_done - t_init) * 1000.0, 3),
+                render_ms=round(render_ms, 3),
+            ),
+        )
+
+    # Clay geometry preview (S6): attempt Workbench / EEVEE, fall back cleanly on headless Linux.
+    bpy.ops.wm.open_mainfile(filepath=str(ROOT / 'scene.blend'), use_scripts=False)
+    t_load_done = time.perf_counter()
+    scene = bpy.context.scene
+    cams = req.get('cameras', [])
+    width = int(req.get('width', 256))
+    height = int(req.get('height', 192))
+    requested_engine = req.get('engine', 'BLENDER_WORKBENCH')
+    fallback_used = False
+    fallback_reason = None
+    engine_used = requested_engine
+    image_paths = {}
+
+    t_ren = time.perf_counter()
+    try:
+        if requested_engine == 'software_silhouette':
+            raise RuntimeError(req.get('fallback_reason') or 'requested_software_silhouette')
+        # Blender < 4.0 Workbench/EEVEE require an X11 display and terminate the process via GHOST if DISPLAY is unset.
+        if (
+            requested_engine in ('BLENDER_WORKBENCH', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT')
+            and bpy.app.version < (4, 0, 0)
+            and not os.environ.get('DISPLAY')
+            and not os.environ.get('WAYLAND_DISPLAY')
+        ):
+            raise RuntimeError('headless_display_unavailable_for_opengl_engine')
+        if requested_engine == 'BLENDER_EEVEE':
+            for eng in ('BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):
+                try:
+                    scene.render.engine = eng
+                    engine_used = eng
+                    break
+                except (TypeError, ValueError):
+                    continue
+        else:
+            scene.render.engine = requested_engine
+        scene.render.resolution_x = width
+        scene.render.resolution_y = height
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'PNG'
+        cam_data = bpy.data.cameras.new('ClayCam')
+        cam_obj = bpy.data.objects.new('ClayCam', cam_data)
+        scene.collection.objects.link(cam_obj)
+        scene.camera = cam_obj
+        for cam in cams:
+            scene.frame_set(int(cam.get('frame', 1)))
+            _point_camera(cam_obj, cam['position'], cam['target'], cam.get('fov', 50.0))
+            dest = OUT / f'{cam["name"]}_clay.png'
+            scene.render.filepath = str(dest)
+            bpy.ops.render.render(write_still=True)
+            if not dest.is_file() or dest.stat().st_size == 0:
+                raise RuntimeError('empty preview output')
+            image_paths[cam['name']] = str(dest)
+    except Exception as exc:
+        fallback_used = True
+        fallback_reason = str(exc).splitlines()[0][:240] or 'headless_opengl_unavailable'
+        engine_used = 'software_silhouette'
+        image_paths = {}
+        frame_cache = {}
+        meshes_by_id = groups()
+        for cam in cams:
+            frame = int(cam.get('frame', 1))
+            if frame not in frame_cache:
+                scene.frame_set(frame)
+                graph = bpy.context.evaluated_depsgraph_get()
+                entries = []
+                for objs in meshes_by_id.values():
+                    for obj in objs:
+                        rec = _mesh_eval_for_precheck(obj, graph)
+                        if rec is not None:
+                            entries.append(rec)
+                frame_cache[frame] = entries
+            dest = OUT / f'{cam["name"]}_clay.png'
+            _render_software_clay_png(frame_cache[frame], cam, min(width, 192), min(height, 144), dest)
+            image_paths[cam['name']] = str(dest)
+
+    render_ms = (time.perf_counter() - t_ren) * 1000.0
+    return dict(
+        kind='clay',
+        engine_requested=requested_engine,
+        engine_used=engine_used,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+        image_paths=image_paths,
+        timings_ms=dict(
+            load_ms=round((t_load_done - t_init) * 1000.0, 3),
+            render_ms=round(render_ms, 3),
+        ),
+    )
+
+
 def main():
     action = sys.argv[-1]
     print('[V5] worker entered', flush=True)
@@ -529,11 +1068,15 @@ def main():
         print('[V5] saving scene.blend', flush=True)
         bpy.ops.wm.save_as_mainfile(filepath=str(OUT / 'scene.blend'))
         report = dict(status='built')
+    elif action == 'preview':
+        report = preview(json.loads((ROOT / 'request.json').read_text()))
     else:
         print('[V5] reopening scene.blend', flush=True)
         bpy.ops.wm.open_mainfile(filepath=str(ROOT / 'scene.blend'), use_scripts=False)
         if action == 'validate':
             report = validate(json.loads((ROOT / 'world-ir-meta.json').read_text()))
+        elif action == 'precheck':
+            report = precheck(json.loads((ROOT / 'request.json').read_text()))
         else:
             report = capture(json.loads((ROOT / 'request.json').read_text()))
     print('[V5] writing report', flush=True)
