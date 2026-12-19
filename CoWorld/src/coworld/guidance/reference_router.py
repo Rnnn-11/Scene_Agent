@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 from pydantic import Field, model_validator
 
 from ..contracts import Strict
-from ..workspace import canonical, digest, filehash, write
+from ..workspace import canonical, digest, filehash, read, write
 
 if TYPE_CHECKING:
     from ..v5.role_runner import ExperimentPolicy
@@ -173,6 +173,28 @@ class ReferenceRouter:
         self.receipts: list[ReferenceReceipt] = []
         self._within_run_cache: dict[str, ReferenceReceipt] = {}
         self._receipt_dir = self.run_dir / 'v531/reference-receipts'
+        self._order_path = self.run_dir / 'v531/reference-receipts-order.json'
+        self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        """Reload persisted receipts & within-run dedup cache so resumed runs never lose history or bypass quotas."""
+        if not self._receipt_dir.is_dir():
+            return
+        if self._order_path.is_file():
+            order = read(self._order_path)
+            files = [self._receipt_dir / f'{rid}.json' for rid in order if (self._receipt_dir / f'{rid}.json').is_file()]
+            seen = {p.name for p in files}
+            files.extend(sorted(p for p in self._receipt_dir.glob('*.json') if p.name not in seen))
+        else:
+            files = sorted(self._receipt_dir.glob('*.json'))
+        for fp in files:
+            try:
+                rec = ReferenceReceipt.model_validate(read(fp))
+            except Exception:
+                continue
+            self.receipts.append(rec)
+            if rec.outcome in ('adopted', 'partially_adopted'):
+                self._within_run_cache[rec.dedup_key] = rec
 
     def _input_hashes(self, req: ReferenceRequest) -> dict[str, str]:
         hashes: dict[str, str] = {}
@@ -207,6 +229,7 @@ class ReferenceRouter:
         self.receipts.append(receipt)
         self._receipt_dir.mkdir(parents=True, exist_ok=True)
         write(self._receipt_dir / f'{receipt.request_id}.json', receipt.model_dump())
+        write(self._order_path, [r.request_id for r in self.receipts])
         write(self.run_dir / 'v531/reference-router-summary.json', self.telemetry())
         return receipt
 
@@ -328,6 +351,15 @@ class ReferenceRouter:
                     input_hashes,
                     reason=f'unregistered_scheduled_slot:{req.scheduled_slot_id}',
                     alternative='use_registered_slot_or_issue_active_request',
+                )
+            slot = self.scheduled_slots[req.scheduled_slot_id]
+            if slot.purpose != req.purpose or slot.requested_modality != req.requested_modality:
+                return self._deny(
+                    req,
+                    dkey,
+                    input_hashes,
+                    reason='scheduled_slot_spec_mismatch',
+                    alternative='match_frozen_scheduled_manifest',
                 )
 
         # 4. Stage prerequisite gates (Section 3.1).

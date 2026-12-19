@@ -175,12 +175,22 @@ class JointTransactionCoordinator:
                 return res
 
         # Joint verification (local + regional + global + motion) + atomic commit.
+        mandatory_checks = ('local', 'regional', 'global', 'motion')
         checks_holder: dict[str, Any] = {}
 
         def _verify_joint(cdir: Path) -> tuple[bool, str]:
             ok, checks, msg = joint_verifier(cdir)
-            checks_holder['checks'] = checks
-            return ok, msg
+            checks_dict = {str(k): bool(v) for k, v in (checks or {}).items()}
+            checks_holder['checks'] = checks_dict
+            missing = [k for k in mandatory_checks if k not in checks_dict]
+            if missing:
+                return False, f'missing_mandatory_joint_checks:{missing}'
+            failed = [k for k, v in checks_dict.items() if not v]
+            if failed:
+                return False, f'joint_checks_failed:{failed}:{msg}'
+            if not ok:
+                return False, msg or 'joint_verifier_rejected'
+            return True, msg or 'joint_verification_passed'
 
         try:
             done = tx.commit(verify_fn=_verify_joint, updated_dependencies=updated_dependencies)

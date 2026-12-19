@@ -64,6 +64,63 @@ class InterventionTrial(Strict):
     expected_observation: str
     counter_evidence: str = ''
     conclusion: DiagnosisConclusion
+    evidence_source: Literal['blender_measured', 'unverified_hypothesis'] = 'unverified_hypothesis'
+
+
+def _is_verified_blender_measurement(before_m: Any, after_m: Any) -> bool:
+    """Verify that before/after diagnostic metrics carry genuine trusted Blender worker render hashes."""
+    if not (isinstance(before_m, dict) and isinstance(after_m, dict)):
+        return False
+    for m in (before_m, after_m):
+        if m.get('measured_by_worker') is not True:
+            return False
+        sha = m.get('render_sha256')
+        if not isinstance(sha, str) or len(sha) < 16:
+            return False
+        if not m.get('worker_id'):
+            return False
+        rpath = m.get('render_path')
+        if rpath is not None:
+            p = Path(str(rpath))
+            if not p.is_file() or filehash(p) != sha:
+                return False
+    return True
+
+
+def measure_blender_intervention(
+    backend,
+    diag_copy: Path,
+    ir,
+    out_dir: Path,
+    *,
+    apply_edit_fn: Callable[[Path], None],
+    cameras=None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run a real before/after Blender capture on a disposable diagnostic copy and return verified measurements."""
+    out = Path(out_dir).resolve()
+    before_cap = backend.capture_views_and_masks(diag_copy, out / 'before', ir=ir, cameras=cameras)
+    apply_edit_fn(diag_copy)
+    after_cap = backend.capture_views_and_masks(diag_copy, out / 'after', ir=ir, cameras=before_cap.cameras)
+    view_name = next(iter(before_cap.rgb_paths))
+    before_png = Path(before_cap.rgb_paths[view_name])
+    after_png = Path(after_cap.rgb_paths[view_name])
+    before_m = {
+        'measured_by_worker': True,
+        'worker_id': 'blender_v5_runner',
+        'view': view_name,
+        'render_path': str(before_png),
+        'render_sha256': filehash(before_png),
+        'coverage': before_cap.coverage,
+    }
+    after_m = {
+        'measured_by_worker': True,
+        'worker_id': 'blender_v5_runner',
+        'view': view_name,
+        'render_path': str(after_png),
+        'render_sha256': filehash(after_png),
+        'coverage': after_cap.coverage,
+    }
+    return before_m, after_m
 
 
 class DiagnosisRecord(Strict):
@@ -165,12 +222,21 @@ class CounterfactualDiagnoser:
         ambiguous_reasons: list[str] = []
         stopped_early = False
 
+        self.run_dir.mkdir(parents=True, exist_ok=True)
         for idx, spec in enumerate(interventions[: self.max_interventions_per_diagnosis]):
             # Always start from a fresh disposable copy of the committed baseline (deleted immediately after!).
             with tempfile.TemporaryDirectory(dir=self.run_dir) as tmp:
                 diag_copy = Path(tmp) / 'diagnostic_copy'
                 shutil.copytree(committed_ws, diag_copy)
                 before_m, after_m, conclusion, counter_ev = evaluate_intervention_fn(diag_copy, spec)
+
+            verified_worker = _is_verified_blender_measurement(before_m, after_m)
+            ev_source: Literal['blender_measured', 'unverified_hypothesis'] = (
+                'blender_measured' if verified_worker else 'unverified_hypothesis'
+            )
+            ev_signer: Literal['trusted_blender_worker', 'agent_proposal'] = (
+                'trusted_blender_worker' if verified_worker else 'agent_proposal'
+            )
 
             trial = InterventionTrial(
                 intervention_id=spec.intervention_id,
@@ -181,18 +247,19 @@ class CounterfactualDiagnoser:
                 expected_observation=spec.expected_observation,
                 counter_evidence=counter_ev,
                 conclusion=conclusion,
+                evidence_source=ev_source,
             )
             trials.append(trial)
             diag_evidence.append(
                 EvidenceRecord(
                     ref=f'diag/{trigger.diagnosis_id}/{spec.intervention_id}',
-                    source='blender_measured',
+                    source=ev_source,
                     scene_type='diagnostic',
                     world_revision=world_revision,
                     target_id=trigger.diagnosis_id,
                     metric=spec.intervention_id,
                     value={'before': before_m, 'after': after_m, 'conclusion': conclusion},
-                    signer='trusted_blender_worker',
+                    signer=ev_signer,
                 )
             )
             if conclusion == 'supported':

@@ -285,28 +285,40 @@ def verify_protocol_alignment(
     # 3. Deliverable reopened check + deliverable-to-case binding check.
     reopened_ok = False
     deliverable_case_bound = False
+    actual_blend_sha: str | None = None
     if deliverable_dir is None:
         gaps.append('missing_deliverable_dir')
     else:
         d = Path(deliverable_dir).resolve()
         manifest_file = d / 'manifest.json'
         blend_file = d / 'scene.blend'
+        manifest = None
         if manifest_file.is_file() and blend_file.is_file() and blend_file.stat().st_size > 0:
             manifest = read(manifest_file)
             stored_blend_sha = (manifest.get('hashes') or {}).get('scene.blend')
+            actual_blend_sha = filehash(blend_file)
             reopened_ok = (
                 manifest.get('status') == 'reopened'
                 and manifest.get('backend') == 'blender'
                 and bool(stored_blend_sha)
-                and filehash(blend_file) == stored_blend_sha
+                and actual_blend_sha == stored_blend_sha
             )
         if not reopened_ok:
             gaps.append('deliverable_not_reopened_blender_scene')
 
         # Verify the run/deliverable actually was produced for this exact case_id & content_sha256.
+        # Deliverable must belong to effective_run (same parent run dir) OR manifest itself must bind case_sha256.
         effective_run = Path(run_dir).resolve() if run_dir is not None else d.parent
+        same_run = d.parent == effective_run
+        manifest_case_ok = bool(
+            isinstance(manifest, dict)
+            and case_id
+            and expected_case_sha
+            and manifest.get('case_id') == case_id
+            and manifest.get('case_sha256') == expected_case_sha
+        )
         case_file = effective_run / 'case.json'
-        if case_file.is_file() and case_id and expected_case_sha:
+        if case_file.is_file() and case_id and expected_case_sha and (same_run or manifest_case_ok):
             bound = read(case_file)
             bound_sha = _canonical_case_hash(bound) if isinstance(bound, dict) else ''
             deliverable_case_bound = (
@@ -319,14 +331,47 @@ def verify_protocol_alignment(
     checks['reopened_scene_present'] = reopened_ok
     checks['deliverable_case_bound'] = deliverable_case_bound
 
-    # 4. Native Scene v2 score record binding.
+    # 4. Native Scene v2 score record recomputation & deliverable/case binding.
     native_score_bound = False
     if score_record is not None and isinstance(score_record, dict):
         scores_dict = score_record.get('scores')
-        if isinstance(scores_dict, dict):
+        if isinstance(scores_dict, dict) and 'overall' in score_record and 'passed' in score_record:
             ok_s, _, _ = verify_scene_v2_scores(scores_dict)
-            native_score_bound = ok_s and 'overall' in score_record and 'passed' in score_record
-    if not native_score_bound:
+            if ok_s and native_rubric_verified:
+                findings = score_record.get('findings') or []
+                acc_res = (
+                    {f'item_{r["index"]}': bool(r.get('passed')) for r in findings if isinstance(r, dict) and 'index' in r}
+                    if isinstance(findings, list) and findings
+                    else score_record.get('acceptance_results')
+                )
+                recomputed = score_with_native_scene_v2(
+                    coworld_root=root,
+                    scores=scores_dict,
+                    defects_present=score_record.get('defects_present'),
+                    acceptance_results=acc_res,
+                )
+                overall_ok = abs(float(score_record['overall']) - recomputed.overall) <= 1e-4
+                passed_ok = bool(score_record['passed']) == bool(recomputed.passed)
+                if not (overall_ok and passed_ok):
+                    gaps.append(
+                        f'native_score_recompute_mismatch:reported=({score_record["overall"]},{score_record["passed"]}),recomputed=({recomputed.overall},{recomputed.passed})'
+                    )
+                else:
+                    blend_bound = (
+                        actual_blend_sha is None
+                        or score_record.get('deliverable_blend_sha256') == actual_blend_sha
+                    )
+                    case_bound = (
+                        expected_case_sha is None
+                        or score_record.get('case_sha256') == expected_case_sha
+                    )
+                    if not (blend_bound and case_bound):
+                        gaps.append('score_deliverable_unbound')
+                    else:
+                        native_score_bound = True
+    if not native_score_bound and not any(
+        g.startswith('native_score_recompute_mismatch') or g == 'score_deliverable_unbound' for g in gaps
+    ):
         gaps.append('missing_native_scene_v2_score_record')
     checks['native_score_bound'] = native_score_bound
 

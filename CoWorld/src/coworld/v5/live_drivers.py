@@ -469,6 +469,74 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             judge=True,
         ).model_dump()
 
+    def active_query(
+        *,
+        ir,
+        target_id,
+        stage,
+        router,
+        readiness,
+        image_executor=None,
+        video_executor=None,
+        lookdev_hash='',
+        source_image_ref=None,
+        issues=(),
+        score=None,
+        target_score=0.85,
+        **_extra,
+    ):
+        """Decision-driven active ReferenceRequest hook for live Q2/Q3 runs (routed strictly via ReferenceRouter)."""
+        from ..guidance import ProposedDesignDelta, ReferenceRequest
+
+        needs_ref = bool(issues) or (score is not None and score < target_score)
+        if not needs_ref:
+            return None
+        node = next((n for n in ir.nodes if n.prototype_id == target_id or n.id == target_id), None)
+        if node is None:
+            return None
+        modality = 'video' if (router.policy.allow_video and not router.policy.allow_image) else 'image'
+        purpose = 'WM3' if stage == 'S10' else 'WM2'
+        req = ReferenceRequest(
+            request_id=f'rq-live-active-{stage.lower()}-{target_id}',
+            task=node.id,
+            world_revision=readiness.current_world_revision,
+            source_scene='committed',
+            stage=stage,
+            purpose=purpose,
+            trigger_kind='active',
+            question=f'Resolve visual & material defects on {target_id}: {", ".join(issues) or "below target quality"}',
+            known=['committed_whitebox', 'frozen_lookdev'],
+            unknown=list(issues) or ['surface_craft', 'material_response'],
+            already_checked=['hero_front'],
+            requested_modality=modality,
+            requested_views=['hero_front'],
+            preserve=['whitebox_envelope', 'spatial_relations'],
+            decision_if_useful=f'Update {target_id} geometry/material craft while preserving whitebox bounds',
+            fallback='Continue code-only design refinement',
+            source_image_ref=source_image_ref,
+            concrete_defect=', '.join(issues) if (purpose == 'WM3' and issues) else ('below_target_score' if purpose == 'WM3' else None),
+            exported_conditions=['rgb'] if source_image_ref else [],
+        )
+        rcpt = router.request_design_reference(
+            req,
+            readiness=readiness,
+            image_executor=image_executor,
+            video_executor=video_executor,
+        )
+        if not rcpt.allowed:
+            return rcpt, None
+        proposal = ProposedDesignDelta(
+            design_id=f'design-live-{stage.lower()}-{target_id}',
+            request_id=rcpt.request_id,
+            source_world_revision=readiness.current_world_revision,
+            source_lookdev_hash=lookdev_hash,
+            target_node_id=node.id,
+            scope='G2',
+            decision=f'Apply active {purpose} guidance to resolve {", ".join(issues) or "quality gap"} on {target_id}',
+            next_check='l4_mesh_and_blind_ab',
+        )
+        return rcpt, proposal
+
     return V5Drivers(
         intent_fn=intent,
         plan_fn=plan,
@@ -484,4 +552,5 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         inspect_fn=inspect,
         ab_judge_fn=compare,
         independent_judge_fn=final,
+        active_query_fn=active_query,
     )

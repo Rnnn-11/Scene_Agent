@@ -271,8 +271,13 @@ def build_hero_refinement_packet(
     source_code: str,
     real_views: dict[str, str],
     guidance: GuidanceResult | None,
+    video_reference: dict | None = None,
+    material_previews: dict | None = None,
+    grounded_design_delta: dict | None = None,
+    design_synthesis_enabled: bool = True,
+    edit_grounding_enabled: bool = True,
 ) -> dict:
-    """Assemble the full multi-view Hero Refinement Input: source + whitebox + StyleBible + neighbors + 4 real views + Qwen target."""
+    """Assemble the full multi-view Hero Refinement Input: source + whitebox + StyleBible + neighbors + 4 real views + visual target."""
     proto = ir.prototype_map()[prototype_id]
     instances = [n for n in ir.nodes if n.prototype_id == prototype_id]
     regions = {n.region for n in instances}
@@ -306,7 +311,8 @@ def build_hero_refinement_packet(
             'allowed_uses': guidance.admission.allowed_uses,
             'forbidden_uses': guidance.admission.forbidden_uses,
         }
-    return {
+    has_visual = bool(qwen_block or video_reference)
+    pkt = {
         'prototype_id': prototype_id,
         'source_ref': source_ref,
         'current_source': source_code,
@@ -317,8 +323,23 @@ def build_hero_refinement_packet(
         'neighbors': neighbors,
         'real_views': dict(real_views),  # front / back / side / top real 3D renders
         'qwen_reference': qwen_block,
-        'mode': 'render_to_edit' if qwen_block else 'code_only',
+        'video_reference': video_reference,
+        'material_previews': material_previews,
+        'grounded_design_delta': grounded_design_delta if (design_synthesis_enabled and edit_grounding_enabled) else None,
+        'design_synthesis_enabled': design_synthesis_enabled,
+        'edit_grounding_enabled': edit_grounding_enabled,
+        'visual_advice_mode': (
+            'grounded_design_delta'
+            if (has_visual and design_synthesis_enabled and edit_grounding_enabled and grounded_design_delta)
+            else 'raw_reference_direct'
+            if (has_visual and not design_synthesis_enabled)
+            else 'ungrounded_visual_advice'
+            if (has_visual and not edit_grounding_enabled)
+            else 'code_only'
+        ),
+        'mode': 'render_to_edit' if has_visual else 'code_only',
     }
+    return pkt
 
 
 def refine_hero_prototype(
@@ -333,6 +354,10 @@ def refine_hero_prototype(
     author_fn: Callable[[dict, Path], None],
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
     daemon=None,
+    guidance_executor: Callable[[str, str | None, Path], dict | None] | None = None,
+    material_previews: dict | None = None,
+    design_synthesis_enabled: bool = True,
+    edit_grounding_enabled: bool = True,
     quality_map=None,
     max_repairs=0,
     seed: int = 0,
@@ -351,12 +376,20 @@ def refine_hero_prototype(
     focus = next(n.id for n in ir.nodes if n.prototype_id == prototype_id)
     before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, hero_target=focus)
 
-    # 2. Optional Qwen-Image-Edit on hero_front real render (with full ReferenceValidator & code-only fallback).
+    # 2. Optional visual guidance (routed strictly through ReferenceRouter when guidance_executor is provided).
     guidance: GuidanceResult | None = None
+    video_reference: dict | None = None
+    grounded_delta: dict | None = None
     front_img = before_cap.rgb_paths.get('hero_front') or next(iter(before_cap.rgb_paths.values()), None)
-    if daemon is not None and front_img and Path(front_img).is_file():
+    front_mask = before_cap.mask_paths.get('hero_front')
+    if guidance_executor is not None and front_img and Path(front_img).is_file():
+        routed = guidance_executor(front_img, front_mask, wd / 'reference')
+        if routed:
+            guidance = routed.get('guidance')
+            video_reference = routed.get('video_reference')
+            grounded_delta = routed.get('grounded_design_delta')
+    elif daemon is not None and front_img and Path(front_img).is_file():
         proto = ir.prototype_map()[prototype_id]
-        front_mask = before_cap.mask_paths.get('hero_front')
         guidance = run_visual_guidance(
             daemon,
             dest_dir=wd / 'reference',
@@ -379,6 +412,11 @@ def refine_hero_prototype(
         source_code=target_file.read_text(encoding='utf-8'),
         real_views=before_cap.rgb_paths,
         guidance=guidance,
+        video_reference=video_reference,
+        material_previews=material_previews,
+        grounded_design_delta=grounded_delta,
+        design_synthesis_enabled=design_synthesis_enabled,
+        edit_grounding_enabled=edit_grounding_enabled,
     )
     write(wd / 'hero-packet.json', {k: v for k, v in packet.items() if k != 'current_source'})
 
@@ -397,5 +435,5 @@ def refine_hero_prototype(
         target=prototype_id,
         qm=quality_map,
         max_repairs=max_repairs,
-        tier=guidance.tier if guidance else 'code_only',
+        tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
     )

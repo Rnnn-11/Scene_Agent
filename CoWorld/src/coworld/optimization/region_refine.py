@@ -48,6 +48,10 @@ def refine_region(
     author_fn: Callable[[dict, Path], None],
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
     daemon=None,
+    guidance_executor: Callable[[str, str | None, Path], dict | None] | None = None,
+    material_previews: dict | None = None,
+    design_synthesis_enabled: bool = True,
+    edit_grounding_enabled: bool = True,
     quality_map=None,
     max_repairs=0,
     seed: int = 0,
@@ -68,12 +72,21 @@ def refine_region(
         cam.name = 'local_' + cam.name
     before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, cameras=cams + overview)
     guidance: GuidanceResult | None = None
+    video_reference: dict | None = None
+    grounded_delta: dict | None = None
     best = max(
         before_cap.rgb_paths,
         key=lambda name: sum(before_cap.coverage[n.id]['per_view'][name] for n in region_nodes),
     )
     main_img = before_cap.rgb_paths[best]
-    if daemon is not None and main_img and Path(main_img).is_file():
+    main_mask = before_cap.mask_paths.get(best)
+    if guidance_executor is not None and main_img and Path(main_img).is_file():
+        routed = guidance_executor(main_img, main_mask, wd / 'reference')
+        if routed:
+            guidance = routed.get('guidance')
+            video_reference = routed.get('video_reference')
+            grounded_delta = routed.get('grounded_design_delta')
+    elif daemon is not None and main_img and Path(main_img).is_file():
         guidance = run_visual_guidance(
             daemon,
             dest_dir=wd / 'reference',
@@ -88,23 +101,39 @@ def refine_region(
             max_repairs=max_repairs,
         )
 
+    qwen_ref = (
+        {
+            'target_image': str(Path(guidance.bundle_dir) / 'target.png'),
+            'admission_tier': guidance.admission.tier,
+            'whitebox_has_priority': True,
+            'allowed_uses': guidance.admission.allowed_uses,
+            'forbidden_uses': guidance.admission.forbidden_uses,
+        }
+        if guidance is not None and guidance.admitted
+        else None
+    )
+    has_visual = bool(qwen_ref or video_reference)
     packet = {
         'region_id': region_id,
         'allowed_paths': sorted(allowed_paths),
         'style_bible': ir.style_bible.model_dump() if ir.style_bible else None,
         'real_views': dict(before_cap.rgb_paths),
-        'qwen_reference': (
-            {
-                'target_image': str(Path(guidance.bundle_dir) / 'target.png'),
-                'admission_tier': guidance.admission.tier,
-                'whitebox_has_priority': True,
-                'allowed_uses': guidance.admission.allowed_uses,
-                'forbidden_uses': guidance.admission.forbidden_uses,
-            }
-            if guidance is not None and guidance.admitted
-            else None
+        'qwen_reference': qwen_ref,
+        'video_reference': video_reference,
+        'material_previews': material_previews,
+        'grounded_design_delta': grounded_delta if (design_synthesis_enabled and edit_grounding_enabled) else None,
+        'design_synthesis_enabled': design_synthesis_enabled,
+        'edit_grounding_enabled': edit_grounding_enabled,
+        'visual_advice_mode': (
+            'grounded_design_delta'
+            if (has_visual and design_synthesis_enabled and edit_grounding_enabled and grounded_delta)
+            else 'raw_reference_direct'
+            if (has_visual and not design_synthesis_enabled)
+            else 'ungrounded_visual_advice'
+            if (has_visual and not edit_grounding_enabled)
+            else 'code_only'
         ),
-        'mode': 'render_to_edit' if (guidance is not None and guidance.admitted) else 'code_only',
+        'mode': 'render_to_edit' if has_visual else 'code_only',
     }
     write(wd / 'region-packet.json', packet)
 
@@ -123,5 +152,5 @@ def refine_region(
         target='region/' + region_id,
         qm=quality_map,
         max_repairs=max_repairs,
-        tier=guidance.tier if guidance else 'code_only',
+        tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
     )

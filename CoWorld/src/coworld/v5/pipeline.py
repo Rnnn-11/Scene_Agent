@@ -1,5 +1,6 @@
 """Resumable native Blender stages with C–G ablations and token-only accounting."""
 
+import inspect as py_inspect
 import shutil
 import tempfile
 import time
@@ -22,6 +23,8 @@ from ..guidance import (
     ReferenceReceipt,
     ReferenceRequest,
     ReferenceRouter,
+    SingleGPUVideoAdapter,
+    SingleGPUVideoConfig,
     ground_design_proposal,
     record_adoption_trace,
     run_visual_guidance,
@@ -67,9 +70,11 @@ from .evidence import (
     quality_map,
     unverified_targets,
 )
-from .extensions import resolve_extension_config
+from .extensions import ResolvedExtensionConfig, resolve_extension_config
+from .inspector import verify_rendered_frame
 from .paired_q import (
     PairedQLimits,
+    audit_holdout_isolation,
     default_scheduled_manifest,
     export_shared_s3_baseline,
     load_and_verify_shared_s3_baseline,
@@ -114,7 +119,157 @@ def _resolve_lookdev(ir: WorldIR) -> LookdevSnapshot:
     raw = ir.environment.get('lookdev') if isinstance(ir.environment, dict) else None
     if raw:
         return LookdevSnapshot.model_validate(raw)
-    return default_lookdev(interior=ir.interior).freeze_at_s4()
+    intent = (
+        ir.style_bible.lighting
+        if (ir.style_bible and getattr(ir.style_bible, 'lighting', None))
+        else 'neutral_daylight'
+    )
+    return default_lookdev(interior=ir.interior).model_copy(update={'lighting_intent': intent})
+
+
+def _rep_geometry_for_category(category: str) -> str:
+    """Choose representative geometry for S6 dual-light material preview based on prototype category."""
+    cat = (category or '').lower()
+    if any(k in cat for k in ('pole', 'lamp', 'post', 'column', 'mast', 'tree', 'trunk', 'pipe')):
+        return 'cylinder'
+    if any(
+        k in cat
+        for k in (
+            'building', 'house', 'wall', 'bridge', 'tower', 'beacon', 'dome', 'observatory',
+            'facade', 'roof', 'plaza', 'courtyard', 'table', 'bench', 'deck', 'quay', 'monument',
+            'structure', 'architecture', 'pavilion', 'arch',
+        )
+    ):
+        return 'bevel_box'
+    return 'sphere'
+
+
+@dataclass(frozen=True)
+class FrozenExperimentControl:
+    """Single unified experiment control plane governing all V5.3.1 stages, modalities, and ablations."""
+
+    arm: str
+    is_paired_arm: bool
+    policy: ExperimentPolicy
+    ext_cfg: ResolvedExtensionConfig
+    limits: PairedQLimits
+    gpu_lock_path: Path
+    use_hero_refine: bool
+    use_region_refine: bool
+    use_quality_map_loop: bool
+    use_boundary_coordination: bool
+    allow_image: bool
+    allow_video: bool
+    use_wm0: bool
+    use_wm1: bool
+    use_wm2: bool
+    use_wm3: bool
+
+
+def _build_experiment_control(cfg: V5Config, run: Path) -> FrozenExperimentControl:
+    """Construct the ONE authoritative control plane from V5Config (eliminating flags/policy/ext drift)."""
+    flags = cfg.flags()
+    limits = _resolve_paired_limits(cfg)
+    is_paired_arm = cfg.arm in ('Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3')
+    base_allow_video = flags.allow_video or (cfg.arm in ('E2', 'E3') or bool(cfg.video_backend))
+    base_policy = policy_for_arm(
+        cfg.arm,
+        limits=limits,
+        allow_video=base_allow_video if cfg.arm not in ('Q0', 'E0', 'C', 'E1') else False,
+        image_backend='qwen_image_edit' if flags.allow_image else None,
+        video_backend=(cfg.video_backend or 'solar_single_gpu') if base_allow_video and cfg.arm not in ('Q0', 'E0', 'C', 'E1') else None,
+    )
+    ext_cfg = resolve_extension_config(
+        arm=cfg.arm,
+        extension_profile=cfg.extension_profile,
+        enable_counterfactual_diagnosis=cfg.enable_counterfactual_diagnosis,
+        enable_joint_transactions=cfg.enable_joint_transactions,
+        base_policy=base_policy,
+    )
+    any_wm = ext_cfg.wm0 or ext_cfg.wm1 or ext_cfg.wm2 or ext_cfg.wm3
+    any_r2e_wm = ext_cfg.wm1 or ext_cfg.wm2 or ext_cfg.wm3
+    eff_allow_image = bool(base_policy.allow_image and any_r2e_wm)
+    eff_allow_video = bool(base_policy.allow_video and any_r2e_wm)
+    eff_policy = base_policy.model_copy(
+        update={
+            'wm0': ext_cfg.wm0,
+            'wm1': ext_cfg.wm1,
+            'wm2': ext_cfg.wm2,
+            'wm3': ext_cfg.wm3,
+            'allow_image': eff_allow_image,
+            'allow_video': eff_allow_video,
+            'image_backend': base_policy.image_backend if eff_allow_image else None,
+            'video_backend': base_policy.video_backend if eff_allow_video else None,
+            'query_policy': 'off' if not any_wm else base_policy.query_policy,
+        }
+    )
+    return FrozenExperimentControl(
+        arm=cfg.arm,
+        is_paired_arm=is_paired_arm,
+        policy=eff_policy,
+        ext_cfg=ext_cfg,
+        limits=limits,
+        gpu_lock_path=(run.parent / '.v531-gpu0.lock').resolve(),
+        use_hero_refine=flags.use_hero_refine or flags.use_hero_r2e,
+        use_region_refine=flags.use_region_refine or flags.use_region_r2e,
+        use_quality_map_loop=flags.use_quality_map_loop,
+        use_boundary_coordination=flags.use_boundary_coordination,
+        allow_image=eff_allow_image,
+        allow_video=eff_allow_video,
+        use_wm0=ext_cfg.wm0,
+        use_wm1=bool(ext_cfg.wm1 and (eff_allow_image or eff_allow_video)),
+        use_wm2=bool(ext_cfg.wm2 and (eff_allow_image or eff_allow_video)),
+        use_wm3=bool(ext_cfg.wm3 and (eff_allow_image or eff_allow_video)),
+    )
+
+
+def _run_s4_lookdev_verification(
+    *,
+    ir: WorldIR,
+    coarse: CaptureBundle,
+    run: Path,
+    lookdev_fn: Callable | None = None,
+) -> tuple[WorldIR, LookdevSnapshot, dict]:
+    """Run real S3->S4 Lookdev verification over rendered coarse production views, then freeze S4 Lookdev."""
+    trial = _resolve_lookdev(ir)
+    view_checks: dict[str, dict] = {}
+    for name, rgb_path in sorted(coarse.rgb_paths.items()):
+        p = Path(rgb_path)
+        if p.is_file():
+            chk = verify_rendered_frame(p, camera_name=name, formal=True)
+            view_checks[name] = chk.model_dump()
+
+    # Optional Lookdev specialist revision hook based on real rendered coarse frames.
+    if lookdev_fn is not None and not trial.frozen:
+        updated = lookdev_fn(ir, view_checks, trial, run)
+        if updated is not None:
+            trial = (
+                updated
+                if isinstance(updated, LookdevSnapshot)
+                else LookdevSnapshot.model_validate(updated)
+            )
+
+    views_checked = sorted(view_checks.keys())
+    frozen_ld = (
+        trial
+        if trial.frozen
+        else trial.freeze_at_s4(views_checked=views_checked)
+    )
+    verification = {
+        'stage': frozen_ld.stage,
+        'frozen': frozen_ld.frozen,
+        'lookdev_hash': frozen_ld.lookdev_hash(),
+        'lighting_intent': frozen_ld.lighting_intent,
+        'views_checked': views_checked,
+        'frame_checks': view_checks,
+        'all_views_readable': all(v.get('status') == 'ok' for v in view_checks.values()) if view_checks else False,
+    }
+    write(run / 'v531/s4-lookdev-verification.json', verification)
+    write(run / 'world/lookdev.json', frozen_ld.model_dump())
+    updated_ir = ir.model_copy(
+        update={'environment': {**dict(ir.environment or {}), 'lookdev': frozen_ld.model_dump()}}
+    )
+    return updated_ir, frozen_ld, verification
 
 
 def _build_world_snapshot(revision: str, ir: WorldIR, ws: Path, lookdev: LookdevSnapshot, parent_revision: str | None = None) -> WorldSnapshot:
@@ -225,7 +380,9 @@ def _resolve_paired_limits(cfg: V5Config) -> PairedQLimits:
         max_adaptive_rounds=cfg.max_adaptive_rounds,
         max_capture_attempts=cfg.max_capture_attempts,
         max_failed_repairs=cfg.max_failed_repairs,
-        scheduled_manifest=default_scheduled_manifest(),
+        scheduled_manifest=default_scheduled_manifest(
+            modality='video' if cfg.arm == 'E2' else 'image'
+        ),
     )
 
 
@@ -258,6 +415,7 @@ class V5Drivers:
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict] | None = None
     independent_judge_fn: Callable[[dict, dict, list], dict] | None = None
     active_query_fn: Callable[..., Any] | None = None
+    lookdev_fn: Callable[..., Any] | None = None
     diagnose_fn: Callable[..., Any] | None = None
     joint_edit_fn: Callable[..., Any] | None = None
     video_adapter: Any = None
@@ -269,15 +427,15 @@ def _default_ab_judge(_before, _after, _meta) -> BlindABVerdict:
     return BlindABVerdict(winner='tie', accepted=False, gain=0.0, reason='no_ab_judge_configured')
 
 
-def _make_daemon_ctx(cfg: V5Config, run: Path):
-    flags = cfg.flags()
-    if not (flags.allow_image or flags.use_global_anchor or flags.use_hero_r2e or flags.use_region_r2e):
+def _make_daemon_ctx(cfg: V5Config, run: Path, *, allow_image: bool, gpu_lock_path: Path):
+    if not allow_image:
         return nullcontext(None)
     if cfg.qwen_mock:
         return QwenDaemonClient(
             mock=True,
             steps=min(4, cfg.qwen_steps),
             log_path=run / 'guidance/qwen-daemon.log',
+            gpu_lock_path=gpu_lock_path,
         )
     if cfg.qwen_weights:
         return QwenDaemonClient(
@@ -285,6 +443,7 @@ def _make_daemon_ctx(cfg: V5Config, run: Path):
             python_bin=cfg.qwen_python,
             steps=cfg.qwen_steps,
             log_path=run / 'guidance/qwen-daemon.log',
+            gpu_lock_path=gpu_lock_path,
         )
     raise Failure('missing_guidance', 'supply Qwen weights or explicit offline mock')
 
@@ -445,6 +604,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             state = V5State.model_validate(read(state_path))
             stored = prompt_path.read_text()
             prompt = stored if prompt is None else prompt
+            stored_cfg_raw = read(config_path)
+            try:
+                cfg_schema_compatible = (
+                    stored_cfg_raw == cfg.model_dump()
+                    or V5Config.model_validate(stored_cfg_raw) == cfg
+                )
+            except Exception:
+                cfg_schema_compatible = False
             current = digest(canonical([prompt, cfg.model_dump(), runtime]))
             if (
                 state.fingerprint != current
@@ -453,20 +620,34 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 and not state.workspace
                 and not state.deliverable
                 and stored == prompt
-                and read(config_path) == cfg.model_dump()
+                and cfg_schema_compatible
                 and all(files.get(k) == v for k, v in CURRENT_RUNTIME_VERSIONS.items())
             ):
-                # Only unbuilt Stage 2 checkpoints matching complete known prior runtime manifests can advance.
-                for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
-                    old_files = files.copy()
-                    old_files.update(prior_manifest)
-                    old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
-                    if state.fingerprint == digest(canonical([prompt, cfg.model_dump(), old_runtime])):
-                        state.fingerprint = current
+                # Only unbuilt Stage 2 checkpoints matching complete known prior runtime manifests
+                # (and/or legacy V5Config schemas with only new default fields added) can advance.
+                matched_prior = False
+                for cfg_candidate in (stored_cfg_raw, cfg.model_dump()):
+                    if state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime])):
+                        matched_prior = True
                         break
+                    for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
+                        old_files = files.copy()
+                        old_files.update(prior_manifest)
+                        old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
+                        if state.fingerprint == digest(canonical([prompt, cfg_candidate, old_runtime])):
+                            matched_prior = True
+                            break
+                    if matched_prior:
+                        break
+                if matched_prior:
+                    state.fingerprint = current
+                    if stored_cfg_raw != cfg.model_dump():
+                        write(config_path, cfg.model_dump())
+                        stored_cfg_raw = cfg.model_dump()
+                    write(state_path, state.model_dump())
             if (
                 stored != prompt
-                or read(config_path) != cfg.model_dump()
+                or stored_cfg_raw != cfg.model_dump()
                 or state.fingerprint != current
             ):
                 raise Failure('stale_revision', 'prompt, configuration or backend changed')
@@ -521,22 +702,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             return state.model_dump()
 
         backend = make_backend('blender', runtime)
+        control = _build_experiment_control(cfg, run)
         flags = cfg.flags()
         ledger = Ledger(run / 'ledger.sqlite')
-        paired_limits = _resolve_paired_limits(cfg)
-        role_runner, exp_policy = _make_role_runner(run, cfg, paired_limits)
-        ext_cfg = resolve_extension_config(
-            arm=cfg.arm,
-            extension_profile=cfg.extension_profile,
-            enable_counterfactual_diagnosis=cfg.enable_counterfactual_diagnosis,
-            enable_joint_transactions=cfg.enable_joint_transactions,
-            base_policy=exp_policy,
-        )
-        if ext_cfg.extension_profile is not None:
-            exp_policy = exp_policy.model_copy(
-                update={'wm0': ext_cfg.wm0, 'wm1': ext_cfg.wm1, 'wm2': ext_cfg.wm2, 'wm3': ext_cfg.wm3}
-            )
-            role_runner = RoleTaskRunner(run_dir=run, policy=exp_policy, max_llm_concurrency=1)
+        paired_limits = control.limits
+        exp_policy = control.policy
+        ext_cfg = control.ext_cfg
+        is_paired_arm = control.is_paired_arm
+        role_runner = RoleTaskRunner(run_dir=run, policy=exp_policy, max_llm_concurrency=1)
         diagnoser = CounterfactualDiagnoser(
             run_dir=run,
             enabled=ext_cfg.enable_counterfactual_diagnosis,
@@ -552,7 +725,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             research_mode=True,
             allow_silent_backend_switch=False,
         )
-        is_paired_arm = cfg.arm in ('Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3')
+        video_adapter = drivers.video_adapter
+        if control.allow_video and video_adapter is None:
+            v_backend = exp_policy.video_backend or 'solar_single_gpu'
+            v_cfg = SingleGPUVideoConfig(
+                backend=v_backend,
+                mock=cfg.video_mock,
+                gpu_lock_path=str(control.gpu_lock_path),
+            )
+            video_adapter = SingleGPUVideoAdapter(v_cfg)
         s3_baseline_hash: str | None = (
             read(run / 's3-baseline/s3-baseline.json').get('s3_baseline_hash')
             if (run / 's3-baseline/s3-baseline.json').is_file()
@@ -670,7 +851,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             sync_tx_baseline(dest, key)
             record_world_snapshot(dest, key, prev_rev=prev_rev)
 
-        def edit(name, fn, *, trace_context: dict | None = None, **kwargs):
+        def edit(name, fn, *, trace_context: dict | None = None, trace_holder: dict | None = None, **kwargs):
             if name in state.checkpoints:
                 return
             if is_paired_arm:
@@ -747,14 +928,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     freeze(promoted)
             else:
                 tx.rollback(reason=result.status)
-            if trace_context is not None:
-                rcpt = trace_context['receipt']
-                design = trace_context['design']
+            effective_trace = trace_context or (trace_holder.get('trace_context') if trace_holder else None)
+            if effective_trace is not None:
+                rcpt = effective_trace['receipt']
+                design = effective_trace['design']
                 trace = ReferenceAdoptionTrace(
                     trace_id=f'trace-{name}',
                     request_id=rcpt.request_id,
                     receipt_dedup_key=rcpt.dedup_key,
-                    design_id=trace_context.get('design_id', f'design-{name}'),
+                    design_id=effective_trace.get('design_id', f'design-{name}'),
                     target_node_id=design.target,
                     scope=design.scope,
                     component=design.component,
@@ -819,11 +1001,26 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             save()
             backend._require_blender()
             if (
-                (flags.use_global_anchor or flags.allow_image)
+                control.allow_image
                 and not cfg.qwen_mock
                 and not (cfg.qwen_weights and (Path(cfg.qwen_weights) / 'model_index.json').is_file())
             ):
                 raise Failure('missing_guidance', 'Qwen weights or explicit --qwen-mock required')
+            if control.allow_video:
+                if video_adapter is None:
+                    raise Failure('missing_video_backend', 'video arm requires local video backend or --video-mock')
+                if (
+                    drivers.video_adapter is None
+                    and not cfg.video_mock
+                    and (
+                        not Path(video_adapter.cfg.python_bin).is_file()
+                        or not Path(video_adapter.cfg.h3_dir).is_dir()
+                    )
+                ):
+                    raise Failure(
+                        'missing_video_backend',
+                        f'video arm {cfg.arm} requires local H3 backend or explicit --video-mock',
+                    )
             if 'stage0_intent' in state.completed_stages:
                 if read(run / 'case.json') != (cfg.case or brief) or read(run / 'intent.json') != _load(
                     run, state.checkpoints['intent']
@@ -855,17 +1052,18 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     raise Failure('invalid_intent', 'unanchored prompt')
                 write(run / 'intent.json', intent.model_dump())
                 state.checkpoints['intent'] = _store(run, intent.model_dump())
-                if ext_cfg.wm0:
+                if control.use_wm0:
                     # Tier-2 Q3_WM0: requires genuine local FLUX.1-dev or explicit offline mock (never faked by code).
                     flux_cfg = FluxDevConfig(
                         weights_dir=cfg.flux_weights or '/mnt/images-ks3-hd/models/vae/FLUX_1-dev',
                         python_bin=cfg.flux_python or '/tmp/coworld-media/bin/python',
                         mock=cfg.flux_mock,
-                        gpu_lock_path=str(run.parent / '.v531-gpu0.lock'),
+                        gpu_lock_path=str(control.gpu_lock_path),
                     )
                     wm0_adapter = FluxDevT2IAdapter(flux_cfg)
                     wm0_rcpt = wm0_adapter.generate(prompt=prompt, out_dir=run / 'reference/wm0-ideation', seed=0)
                     write(run / 'v531/wm0-ideation.json', wm0_rcpt.model_dump())
+                    state.checkpoints['wm0'] = _store(run, wm0_rcpt.model_dump())
                 finish('stage1_plan')
 
             if state.current_stage == 'stage1_plan':
@@ -889,15 +1087,18 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     finish('stage2_coarse')
                 else:
                     def initial():
+                        plan_ctx = dict(
+                            state.backend_choice,
+                            brief=brief,
+                            intent=_load(run, state.checkpoints['intent']),
+                        )
+                        if 'wm0' in state.checkpoints:
+                            plan_ctx['wm0_ideation'] = _load(run, state.checkpoints['wm0'])
                         return [
                             obj.model_dump()
                             for obj in drivers.plan_fn(
                                 prompt,
-                                dict(
-                                    state.backend_choice,
-                                    brief=brief,
-                                    intent=_load(run, state.checkpoints['intent']),
-                                ),
+                                plan_ctx,
                                 run,
                                 ledger,
                             )
@@ -945,12 +1146,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         raise Failure(
                             'missing_temporal', 'temporal acceptance requires motion or camera path'
                         )
+                    # Attach UNFROZEN S3_trial Lookdev at S1/S3; S4 freeze occurs ONLY after coarse whitebox renders are verified!
                     if is_paired_arm and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
+                        trial_ld = default_lookdev(interior=ir.interior).model_copy(
+                            update={'lighting_intent': style.lighting or 'neutral_daylight'}
+                        )
                         ir = ir.model_copy(
                             update={
                                 'environment': {
                                     **dict(ir.environment or {}),
-                                    'lookdev': default_lookdev(interior=ir.interior).freeze_at_s4().model_dump(),
+                                    'lookdev': trial_ld.model_dump(),
                                 }
                             }
                         )
@@ -997,19 +1202,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                             continue
                         freeze(ws)
-                        if s3_baseline_hash is None:
-                            s3_exp = export_shared_s3_baseline(
-                                dest_dir=run / 's3-baseline',
-                                prompt=prompt,
-                                ir_dict=ir.model_dump(),
-                                plan_dict=plan.model_dump(),
-                                style_dict=ir.style_bible.model_dump(),
-                                source_ws=Path(state.workspace),
-                                workspace_hash=state.workspace_hash,
-                                lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
-                                case_id=(cfg.case or {}).get('case_id'),
-                            )
-                            s3_baseline_hash = s3_exp.s3_baseline_hash
                         save()
                         break
             if state.current_stage == 'stage2_coarse':
@@ -1033,21 +1225,63 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     ),
                 )
                 coarse = coarse_holder['cap']
+                # Real S3 -> S4 Lookdev verification over rendered coarse production views BEFORE freezing S4 Lookdev.
+                prev_ld_hash = _resolve_lookdev(ir).lookdev_hash()
+                was_frozen = _resolve_lookdev(ir).frozen
+                ir, lookdev_s4, _ = _run_s4_lookdev_verification(
+                    ir=ir,
+                    coarse=coarse,
+                    run=run,
+                    lookdev_fn=drivers.lookdev_fn,
+                )
+                if not was_frozen:
+                    with tempfile.TemporaryDirectory(dir=run) as tmp:
+                        ws_ld = Path(tmp) / 'scene'
+                        shutil.copytree(Path(state.workspace), ws_ld)
+                        freeze(ws_ld)
+                    if lookdev_s4.lookdev_hash() != prev_ld_hash:
+                        # Lookdev specialist adjusted lights/exposure -> re-render coarse views under frozen S4 Lookdev.
+                        coarse = inspect_views(
+                            backend, Path(state.workspace), run / 'stage2/coarse-capture-s4', ir, coarse_cfg
+                        )
+                if s3_baseline_hash is None:
+                    r_tel = router.telemetry()
+                    zero_wm = (
+                        r_tel['total_requests'] == 0
+                        and r_tel['backend_calls'] == 0
+                        and 'wm0' not in state.checkpoints
+                    )
+                    s3_exp = export_shared_s3_baseline(
+                        dest_dir=run / 's3-baseline',
+                        prompt=prompt,
+                        ir_dict=ir.model_dump(),
+                        plan_dict=plan.model_dump(),
+                        style_dict=ir.style_bible.model_dump(),
+                        source_ws=Path(state.workspace),
+                        workspace_hash=state.workspace_hash,
+                        lookdev_hash=lookdev_s4.lookdev_hash(),
+                        case_id=(cfg.case or {}).get('case_id'),
+                        zero_wm_verified=zero_wm,
+                    )
+                    s3_baseline_hash = s3_exp.s3_baseline_hash
                 # Seed S6 material-family dual-light preview cache & S7 walkthrough dedup index under frozen S4 Lookdev.
-                lookdev_s4 = _resolve_lookdev(ir)
+                material_preview_map: dict[str, dict[str, str]] = {}
                 if is_paired_arm and hasattr(backend, 'render_material_preview'):
-                    seen_fams: dict[str, dict] = {}
+                    seen_fams: dict[str, tuple[dict, str]] = {}
                     for p in ir.prototypes:
                         fam = p.parametric.material_family if p.parametric else p.category
                         if fam not in seen_fams:
-                            seen_fams[fam] = dict(ir.materials.get(fam, {'family': fam}))
+                            seen_fams[fam] = (
+                                dict(ir.materials.get(fam, {'family': fam})),
+                                _rep_geometry_for_category(p.category),
+                            )
                     mat_long_edge = min(512, max(128, max(cfg.blender_capture_size)))
-                    for fam, mspec in sorted(seen_fams.items()):
-                        mat_preview_cache.get_or_render(
+                    for fam, (mspec, rep_geom) in sorted(seen_fams.items()):
+                        entry_p, _ = mat_preview_cache.get_or_render(
                             family_id=fam,
                             material_hash=digest(canonical(mspec))[:16],
                             uv_scale=float(mspec.get('uv_scale', 1.0)) if isinstance(mspec, dict) else 1.0,
-                            rep_geometry_hash='sphere',
+                            rep_geometry_hash=rep_geom,
                             lookdev_hash=lookdev_s4.lookdev_hash(),
                             long_edge_px=mat_long_edge,
                             render_fn=lambda dest, ms=mspec: (
@@ -1062,6 +1296,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 )
                             ),
                         )
+                        material_preview_map[fam] = {
+                            'primary_rgb': entry_p.primary_rgb,
+                            'secondary_rgb': entry_p.secondary_rgb,
+                            'rep_geometry': rep_geom,
+                        }
+                    write(run / 'v531/material-preview-map.json', material_preview_map)
                 w_reqs = [
                     WalkthroughRequest(
                         camera_key=c.name,
@@ -1096,30 +1336,171 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 finish('stage3_anchor')
 
             needs_guidance = state.current_stage in ('stage3_anchor', 'stage4_hero', 'stage5_region')
-            with _make_daemon_ctx(cfg, run) if needs_guidance else nullcontext(None) as daemon:
+            with (
+                _make_daemon_ctx(
+                    cfg,
+                    run,
+                    allow_image=control.allow_image,
+                    gpu_lock_path=control.gpu_lock_path,
+                )
+                if needs_guidance
+                else nullcontext(None)
+            ) as daemon:
+                mat_preview_map_path = run / 'v531/material-preview-map.json'
+                material_preview_map = read(mat_preview_map_path) if mat_preview_map_path.is_file() else {}
+
+                def _proto_material_previews(pid: str) -> dict | None:
+                    proto = ir.prototype_map().get(pid)
+                    if not proto:
+                        return None
+                    fam = proto.parametric.material_family if proto.parametric else proto.category
+                    return {fam: material_preview_map[fam]} if fam in material_preview_map else None
+
+                def _region_material_previews(rid: str) -> dict | None:
+                    out_m = {}
+                    for n in ir.nodes:
+                        if n.region != rid or not n.prototype_id:
+                            continue
+                        p = ir.prototype_map().get(n.prototype_id)
+                        if not p:
+                            continue
+                        fam = p.parametric.material_family if p.parametric else p.category
+                        if fam in material_preview_map:
+                            out_m[fam] = material_preview_map[fam]
+                    return out_m or None
+
+                def _make_routed_image_executor(
+                    *,
+                    dest_dir: Path,
+                    scope: str,
+                    target_id: str,
+                    source_image: str,
+                    source_mask: str | None,
+                    visible_context: str,
+                    refinement_focus: str,
+                    seed: int,
+                    holder: dict[str, Any],
+                ):
+                    def _exec(_req: ReferenceRequest) -> dict[str, Any]:
+                        if daemon is None:
+                            raise Failure('missing_guidance', 'image daemon not initialized')
+                        g = run_visual_guidance(
+                            daemon,
+                            dest_dir=dest_dir,
+                            scope=scope,
+                            target_id=target_id,
+                            source_image=source_image,
+                            source_mask=source_mask,
+                            style_bible=ir.style_bible,
+                            style_fallback=ir.style,
+                            visible_context=visible_context,
+                            refinement_focus=refinement_focus,
+                            steps=cfg.qwen_steps,
+                            seed=seed,
+                            max_repairs=cfg.max_failed_repairs,
+                        )
+                        holder['guidance'] = g
+                        bname = 'qwen_image_edit_mock' if daemon.mock else 'qwen_image_edit'
+                        return {
+                            'backend_name': bname,
+                            'sent': ['rgb', 'prompt'],
+                            'accepted': ['rgb', 'prompt'],
+                            'consumption_verified': ['rgb', 'prompt'],
+                            'outcome': 'adopted' if g.admitted else 'rejected',
+                            'artifact_paths': [g.bundle_dir],
+                            'external_api_used': False,
+                        }
+
+                    return _exec
+
+                def _make_routed_video_executor(
+                    *,
+                    dest_dir: Path,
+                    source_image: str,
+                    prompt_text: str,
+                    first_frame: Path | None,
+                    holder: dict[str, Any],
+                ):
+                    def _exec(req: ReferenceRequest) -> dict[str, Any]:
+                        if video_adapter is None:
+                            raise Failure('missing_video_backend', 'video adapter not configured')
+                        # Release Qwen daemon & shared GPU lock before starting single-GPU video generation.
+                        if daemon is not None:
+                            daemon.close()
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        proxy_clip = dest_dir / 'proxy_structure.mp4'
+                        src_bytes = Path(source_image).read_bytes() if Path(source_image).is_file() else b'proxy'
+                        proxy_clip.write_bytes(src_bytes[:4096])
+                        use_ff = None if exp_policy.group == 'E2' else first_frame
+                        vrcpt = video_adapter.generate(
+                            structure_video=proxy_clip,
+                            prompt=prompt_text,
+                            out_dir=dest_dir / 'video',
+                            first_frame=use_ff,
+                            exported_conditions=list(req.exported_conditions or ['structure_video', 'prompt']),
+                        )
+                        holder['video_reference'] = vrcpt.model_dump()
+                        return {
+                            'backend_name': vrcpt.backend_name,
+                            'sent': list(vrcpt.sent),
+                            'accepted': list(vrcpt.accepted),
+                            'consumption_verified': list(vrcpt.consumption_verified),
+                            'outcome': 'adopted',
+                            'artifact_paths': [vrcpt.output_video]
+                            + ([vrcpt.preview_frame_png] if vrcpt.preview_frame_png else []),
+                            'used_first_frame': vrcpt.used_first_frame,
+                            'external_api_used': vrcpt.external_api_used,
+                        }
+
+                    return _exec
+
+                def _call_active_query_fn(
+                    *,
+                    target_id: str,
+                    stage: str,
+                    readiness: PhaseReadiness,
+                    image_executor,
+                    video_executor,
+                    source_image_ref: str | None,
+                    issues: list[str],
+                    score: float | None,
+                ):
+                    if drivers.active_query_fn is None:
+                        return None
+                    all_kwargs = dict(
+                        ir=ir,
+                        target_id=target_id,
+                        stage=stage,
+                        router=router,
+                        readiness=readiness,
+                        daemon=daemon if control.allow_image else None,
+                        video_adapter=video_adapter if control.allow_video else None,
+                        image_executor=image_executor if control.allow_image else None,
+                        video_executor=video_executor if control.allow_video else None,
+                        lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                        source_image_ref=source_image_ref,
+                        issues=issues,
+                        score=score,
+                        target_score=cfg.target_score,
+                    )
+                    sig = py_inspect.signature(drivers.active_query_fn)
+                    if any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                        return drivers.active_query_fn(**all_kwargs)
+                    filtered = {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+                    return drivers.active_query_fn(**filtered)
+
                 if state.current_stage == 'stage3_anchor':
                     coarse = checked_cap('coarse')
-                    if daemon and flags.use_global_anchor:
-                        main = coarse.cameras[0].name
-
-                        def _run_wm1_anchor():
-                            return run_visual_guidance(
-                                daemon,
-                                dest_dir=run / 'reference/global-anchor',
-                                scope='global_anchor',
-                                target_id='scene_global',
-                                source_image=coarse.rgb_paths[main],
-                                source_mask=coarse.mask_paths[main],
-                                style_bible=ir.style_bible,
-                                style_fallback=ir.style,
-                                visible_context='Full scene',
-                                refinement_focus=prompt,
-                                steps=cfg.qwen_steps,
-                                seed=0,
-                                max_repairs=cfg.max_failed_repairs,
-                            ).model_dump()
-
-                        if is_paired_arm:
+                    main = coarse.cameras[0].name
+                    run_wm1 = (
+                        control.use_wm1 and exp_policy.query_policy in ('scheduled', 'hybrid')
+                        if is_paired_arm
+                        else bool(daemon and flags.use_global_anchor)
+                    )
+                    if run_wm1:
+                        wm1_modality = 'image' if control.allow_image else ('video' if control.allow_video else None)
+                        anchor: GuidanceResult | None = None
+                        if is_paired_arm and wm1_modality is not None:
                             wm1_req = ReferenceRequest(
                                 request_id='rq-wm1-global',
                                 task='scene_global',
@@ -1133,13 +1514,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 known=['coarse_whitebox', 's3_clearances'],
                                 unknown=['facade_detail_language', 'material_harmony'],
                                 already_checked=[main],
-                                requested_modality='image',
+                                requested_modality=wm1_modality,
                                 requested_views=[main],
                                 preserve=['world_bounds', 'clearances', 'motion_corridors'],
                                 decision_if_useful='Lock StyleBible V1 and guide S5/S6 refinement',
                                 fallback='Proceed with StyleBible V0 code-only design',
-                                source_image_ref=coarse.rgb_paths[main],
-                                exported_conditions=['rgb', 'instance_mask'],
+                                source_image_ref=coarse.rgb_paths[main] if wm1_modality == 'image' else None,
+                                structure_video_ref=coarse.rgb_paths[main] if wm1_modality == 'video' else None,
+                                first_frame_ref=None,
+                                exported_conditions=['rgb', 'instance_mask']
+                                if wm1_modality == 'image'
+                                else ['structure_video', 'prompt'],
                             )
                             wm1_holder: dict[str, Any] = {}
                             wm1_rcpt = router.request_design_reference(
@@ -1148,27 +1533,55 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     current_world_revision=state.workspace_hash,
                                     coarse_whitebox_passed=True,
                                     structural_proxy_passed=False,
-                                    lookdev_frozen=True,
+                                    lookdev_frozen=_resolve_lookdev(ir).frozen,
                                 ),
-                                image_executor=lambda _r: (
-                                    wm1_holder.setdefault('anchor', receipt('anchor', _run_wm1_anchor)),
-                                    {
-                                        'backend_name': 'qwen_image_edit',
-                                        'sent': ['rgb', 'prompt'],
-                                        'accepted': ['rgb', 'prompt'],
-                                        'consumption_verified': ['rgb', 'prompt'],
-                                        'outcome': 'adopted' if wm1_holder['anchor'].get('admitted') else 'rejected',
-                                        'artifact_paths': [wm1_holder['anchor'].get('bundle_dir', '')],
-                                    },
-                                )[1],
+                                image_executor=_make_routed_image_executor(
+                                    dest_dir=run / 'reference/global-anchor',
+                                    scope='global_anchor',
+                                    target_id='scene_global',
+                                    source_image=coarse.rgb_paths[main],
+                                    source_mask=coarse.mask_paths[main],
+                                    visible_context='Full scene',
+                                    refinement_focus=prompt,
+                                    seed=0,
+                                    holder=wm1_holder,
+                                )
+                                if control.allow_image
+                                else None,
+                                video_executor=_make_routed_video_executor(
+                                    dest_dir=run / 'reference/global-anchor-video',
+                                    source_image=coarse.rgb_paths[main],
+                                    prompt_text=prompt,
+                                    first_frame=None,
+                                    holder=wm1_holder,
+                                )
+                                if control.allow_video
+                                else None,
                             )
-                            anchor_raw = wm1_holder.get('anchor') if wm1_rcpt.allowed else None
-                        else:
-                            anchor_raw = receipt('anchor', _run_wm1_anchor)
-                        anchor = GuidanceResult.model_validate(anchor_raw) if anchor_raw else None
-                        if anchor is None:
-                            pass
-                        else:
+                            if wm1_rcpt.allowed and wm1_holder.get('guidance') is not None:
+                                anchor = wm1_holder['guidance']
+                                state.checkpoints['anchor'] = _store(run, anchor.model_dump())
+                        elif not is_paired_arm and daemon is not None:
+                            def _run_legacy_wm1():
+                                return run_visual_guidance(
+                                    daemon,
+                                    dest_dir=run / 'reference/global-anchor',
+                                    scope='global_anchor',
+                                    target_id='scene_global',
+                                    source_image=coarse.rgb_paths[main],
+                                    source_mask=coarse.mask_paths[main],
+                                    style_bible=ir.style_bible,
+                                    style_fallback=ir.style,
+                                    visible_context='Full scene',
+                                    refinement_focus=prompt,
+                                    steps=cfg.qwen_steps,
+                                    seed=0,
+                                    max_repairs=cfg.max_failed_repairs,
+                                ).model_dump()
+
+                            anchor = GuidanceResult.model_validate(receipt('anchor', _run_legacy_wm1))
+
+                        if anchor is not None:
                             state.anchor_result = anchor.model_dump()
                             if anchor.admitted and not ir.style_bible.locked:
                                 ir.style_bible = lock_style(ir.style_bible, anchor)
@@ -1185,7 +1598,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 )
                                 write(run / 'guidance/world-model-status.json', result.model_dump())
                                 save()
-                            if anchor.admitted and drivers.author_global_fn:
+                            if anchor.admitted and drivers.author_global_fn and ext_cfg.switches.art_director:
                                 if 'global-before' not in state.checkpoints:
                                     coarse = backend.capture_views_and_masks(
                                         Path(state.workspace),
@@ -1231,21 +1644,89 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     keep_cap('global-after', coarse)
                                     save()
                     refresh(coarse, 'initial')
-                    if flags.use_quality_map_loop:
+                    if control.use_quality_map_loop and ext_cfg.switches.art_director:
                         _, report = rebalance_heroes(ir, qm, promote_threshold=cfg.promote_threshold)
                         state.promoted_heroes = report['promoted_ids']
                         write(run / 'optimization/hero-rebalance.json', report)
+                    else:
+                        state.promoted_heroes = []
                     finish('stage4_hero')
 
-                def hero(key, pid, seed):
-                    trace_ctx = None
-                    hero_daemon = daemon if flags.use_hero_r2e else None
-                    if is_paired_arm and flags.query_policy == 'scheduled' and hero_daemon is not None:
-                        # Q1: route hero visual reference strictly through scheduled manifest slot.
+                def hero(key, pid, seed, *, is_primary: bool = False):
+                    trace_holder: dict[str, Any] = {}
+                    mat_previews = _proto_material_previews(pid)
+
+                    if not is_paired_arm:
+                        edit(
+                            key,
+                            refine_hero_prototype,
+                            prototype_id=pid,
+                            source_ref=state.prototype_refs[pid]['source_ref'],
+                            author_fn=drivers.author_hero_fn,
+                            daemon=daemon if (control.use_wm2 and control.allow_image) else None,
+                            material_previews=mat_previews,
+                            design_synthesis_enabled=ext_cfg.switches.design_synthesis,
+                            edit_grounding_enabled=ext_cfg.switches.edit_grounding,
+                            seed=seed,
+                        )
+                        return
+
+                    # V5.3.1 paired / unified mode: ReferenceRouter is the SOLE visual guidance gateway!
+                    def _hero_guidance_executor(front_img: str, front_mask: str | None, ref_dir: Path) -> dict | None:
+                        modality = 'image' if control.allow_image else ('video' if control.allow_video else None)
+                        if not control.use_wm2 or modality is None:
+                            return None
                         first_node = next((n for n in ir.nodes if n.prototype_id == pid), None)
-                        if first_node is not None:
+                        if first_node is None:
+                            return None
+                        proto = ir.prototype_map()[pid]
+                        lookdev_h = _resolve_lookdev(ir).lookdev_hash()
+                        readiness = PhaseReadiness(
+                            current_world_revision=state.workspace_hash,
+                            coarse_whitebox_passed=True,
+                            structural_proxy_passed=True,
+                            lookdev_frozen=_resolve_lookdev(ir).frozen,
+                        )
+                        anchor_first_frame = (
+                            Path(ir.style_bible.anchor_ref)
+                            if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
+                            else None
+                        )
+                        holder: dict[str, Any] = {}
+                        img_exec = (
+                            _make_routed_image_executor(
+                                dest_dir=ref_dir,
+                                scope='hero_prototype',
+                                target_id=pid,
+                                source_image=front_img,
+                                source_mask=front_mask,
+                                visible_context=f'Hero prototype {pid} ({proto.category}) rendered in scene context with neighbors.',
+                                refinement_focus=f'{proto.brief}. Checks: {", ".join(proto.checks)}.',
+                                seed=seed,
+                                holder=holder,
+                            )
+                            if control.allow_image
+                            else None
+                        )
+                        vid_exec = (
+                            _make_routed_video_executor(
+                                dest_dir=ref_dir,
+                                source_image=front_img,
+                                prompt_text=f'{proto.brief}. Style: {ir.style_bible.lighting if ir.style_bible else prompt}',
+                                first_frame=anchor_first_frame,
+                                holder=holder,
+                            )
+                            if control.allow_video
+                            else None
+                        )
+
+                        chosen_rcpt: ReferenceReceipt | None = None
+                        chosen_proposal: ProposedDesignDelta | None = None
+
+                        # 1. Scheduled manifest slot `sched_wm2_hero` runs IDENTICALLY in BOTH Q1 and Q3 (and E1/E2/E3)!
+                        if is_primary and exp_policy.query_policy in ('scheduled', 'hybrid'):
                             wm2_req = ReferenceRequest(
-                                request_id=f'rq-wm2-{pid}',
+                                request_id=f'rq-wm2-sched-{pid}',
                                 task=first_node.id,
                                 world_revision=state.workspace_hash,
                                 source_scene='committed',
@@ -1257,107 +1738,339 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 known=['s4_proxy', 'lookdev_frozen'],
                                 unknown=['surface_detail', 'component_articulation'],
                                 already_checked=['hero_front'],
-                                requested_modality='image',
+                                requested_modality=modality,
                                 requested_views=['hero_front', 'hero_side'],
                                 preserve=['whitebox_envelope', 'spatial_relations'],
                                 decision_if_useful=f'Refine hero prototype {pid} geometry and materials',
                                 fallback='Refine via code-only design',
-                            )
-                            rcpt = router.request_design_reference(
-                                wm2_req,
-                                readiness=PhaseReadiness(
-                                    current_world_revision=state.workspace_hash,
-                                    coarse_whitebox_passed=True,
-                                    structural_proxy_passed=True,
-                                    lookdev_frozen=True,
+                                source_image_ref=front_img if modality == 'image' else None,
+                                structure_video_ref=front_img if modality == 'video' else None,
+                                first_frame_ref=(
+                                    str(anchor_first_frame)
+                                    if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                    else None
                                 ),
-                                image_executor=lambda _r: {
-                                    'backend_name': 'qwen_image_edit',
-                                    'sent': ['rgb', 'prompt'],
-                                    'accepted': ['rgb', 'prompt'],
-                                    'consumption_verified': ['rgb', 'prompt'],
-                                    'outcome': 'adopted',
-                                },
+                                exported_conditions=['rgb', 'instance_mask']
+                                if modality == 'image'
+                                else ['structure_video', 'prompt'],
                             )
-                            if not rcpt.allowed:
-                                hero_daemon = None
-                            else:
-                                design = ground_design_proposal(
-                                    ProposedDesignDelta(
-                                        design_id=f'design-wm2-{pid}',
-                                        request_id=rcpt.request_id,
+                            sched_rcpt = router.request_design_reference(
+                                wm2_req,
+                                readiness=readiness,
+                                image_executor=img_exec,
+                                video_executor=vid_exec,
+                            )
+                            if sched_rcpt.allowed and sched_rcpt.outcome in ('adopted', 'partially_adopted', 'reused'):
+                                chosen_rcpt = sched_rcpt
+                                if ext_cfg.switches.design_synthesis:
+                                    chosen_proposal = ProposedDesignDelta(
+                                        design_id=f'design-wm2-sched-{pid}',
+                                        request_id=sched_rcpt.request_id,
                                         source_world_revision=state.workspace_hash,
-                                        source_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                        source_lookdev_hash=lookdev_h,
                                         target_node_id=first_node.id,
                                         scope='G2',
                                         decision=f'Apply WM2 scheduled detail guidance to {pid}',
                                         next_check='l4_mesh_and_blind_ab',
+                                    )
+
+                        # 2. Active queries run ONLY in active (Q2) or hybrid (Q3/E1/E2/E3) policies.
+                        if exp_policy.query_policy in ('active', 'hybrid'):
+                            entry = qm.entries.get(pid) if qm else None
+                            issues = list(entry.unresolved_issues) if entry else []
+                            cur_score = entry.overall_score(qm.min_coverage) if (entry and qm) else None
+                            if drivers.active_query_fn is not None:
+                                active_out = _call_active_query_fn(
+                                    target_id=pid,
+                                    stage='S6',
+                                    readiness=readiness,
+                                    image_executor=img_exec,
+                                    video_executor=vid_exec,
+                                    source_image_ref=front_img,
+                                    issues=issues,
+                                    score=cur_score,
+                                )
+                                if active_out is not None:
+                                    a_rcpt, a_prop = active_out
+                                    if a_rcpt.allowed and a_rcpt.outcome in ('adopted', 'partially_adopted', 'reused'):
+                                        chosen_rcpt = a_rcpt
+                                        if ext_cfg.switches.design_synthesis and a_prop is not None:
+                                            chosen_proposal = a_prop
+                                        # If custom test active_query_fn supplied its own stub image_executor,
+                                        # materialize guidance ONLY because router explicitly authorized a_rcpt.
+                                        if (
+                                            modality == 'image'
+                                            and holder.get('guidance') is None
+                                            and daemon is not None
+                                            and a_rcpt.backend_called
+                                        ):
+                                            img_exec(
+                                                ReferenceRequest(
+                                                    request_id=a_rcpt.request_id,
+                                                    task=first_node.id,
+                                                    world_revision=state.workspace_hash,
+                                                    stage='S6',
+                                                    purpose='WM2',
+                                                    trigger_kind='active',
+                                                    question=f'Materialize authorized reference for {pid}',
+                                                    unknown=['surface_craft'],
+                                                    requested_views=['hero_front'],
+                                                    decision_if_useful=f'Refine {pid}',
+                                                    fallback='Retain code-only',
+                                                )
+                                            )
+                            elif chosen_rcpt is None and (issues or (cur_score is not None and cur_score < cfg.target_score)):
+                                # Default uncertainty-triggered active request (never fires when target has zero defects & meets target_score).
+                                act_req = ReferenceRequest(
+                                    request_id=f'rq-wm2-active-{key}-{pid}',
+                                    task=first_node.id,
+                                    world_revision=state.workspace_hash,
+                                    source_scene='committed',
+                                    stage='S6',
+                                    purpose='WM2',
+                                    trigger_kind='active',
+                                    question=f'Resolve defects on {pid}: {", ".join(issues) or "score below target"}',
+                                    known=['s4_proxy', 'lookdev_frozen'],
+                                    unknown=issues or ['surface_craft'],
+                                    already_checked=['hero_front'],
+                                    requested_modality=modality,
+                                    requested_views=['hero_front'],
+                                    preserve=['whitebox_envelope', 'spatial_relations'],
+                                    decision_if_useful=f'Refine {pid} craft to resolve detected defects',
+                                    fallback='Proceed with code-only refinement',
+                                    source_image_ref=front_img if modality == 'image' else None,
+                                    structure_video_ref=front_img if modality == 'video' else None,
+                                    first_frame_ref=(
+                                        str(anchor_first_frame)
+                                        if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                        else None
                                     ),
-                                    ir=ir,
-                                    receipt=rcpt,
-                                    current_world_revision=state.workspace_hash,
-                                    current_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                    exported_conditions=['rgb', 'instance_mask']
+                                    if modality == 'image'
+                                    else ['structure_video', 'prompt'],
                                 )
-                                trace_ctx = {'receipt': rcpt, 'design': design, 'design_id': f'design-wm2-{pid}'}
-                    elif (
-                        is_paired_arm
-                        and flags.query_policy in ('active', 'hybrid')
-                        and drivers.active_query_fn is not None
-                    ):
-                        readiness = PhaseReadiness(
-                            current_world_revision=state.workspace_hash,
-                            coarse_whitebox_passed=True,
-                            structural_proxy_passed=True,
-                            lookdev_frozen=True,
-                        )
-                        active_out = drivers.active_query_fn(
-                            ir=ir,
-                            target_id=pid,
-                            stage='S6',
-                            router=router,
-                            readiness=readiness,
-                            daemon=hero_daemon,
-                            video_adapter=drivers.video_adapter,
-                            lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
-                        )
-                        if active_out is not None:
-                            rcpt, proposal = active_out
-                            if rcpt.allowed and proposal is not None:
-                                design = ground_design_proposal(
-                                    proposal,
-                                    ir=ir,
-                                    receipt=rcpt,
-                                    current_world_revision=state.workspace_hash,
-                                    current_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                a_rcpt = router.request_design_reference(
+                                    act_req,
+                                    readiness=readiness,
+                                    image_executor=img_exec,
+                                    video_executor=vid_exec,
                                 )
-                                trace_ctx = {'receipt': rcpt, 'design': design, 'design_id': proposal.design_id}
-                            elif not rcpt.allowed:
-                                hero_daemon = None
+                                if a_rcpt.allowed and a_rcpt.outcome in ('adopted', 'partially_adopted', 'reused'):
+                                    chosen_rcpt = a_rcpt
+                                    if ext_cfg.switches.design_synthesis:
+                                        chosen_proposal = ProposedDesignDelta(
+                                            design_id=f'design-wm2-active-{key}-{pid}',
+                                            request_id=a_rcpt.request_id,
+                                            source_world_revision=state.workspace_hash,
+                                            source_lookdev_hash=lookdev_h,
+                                            target_node_id=first_node.id,
+                                            scope='G2',
+                                            decision=f'Apply active WM2 guidance to resolve {", ".join(issues) or "quality gap"} on {pid}',
+                                            next_check='l4_mesh_and_blind_ab',
+                                        )
+
+                        grounded_delta_dict: dict | None = None
+                        if chosen_rcpt is not None and chosen_proposal is not None and ext_cfg.switches.edit_grounding:
+                            design = ground_design_proposal(
+                                chosen_proposal,
+                                ir=ir,
+                                receipt=chosen_rcpt,
+                                current_world_revision=state.workspace_hash,
+                                current_lookdev_hash=lookdev_h,
+                            )
+                            grounded_delta_dict = design.model_dump()
+                            trace_holder['trace_context'] = {
+                                'receipt': chosen_rcpt,
+                                'design': design,
+                                'design_id': chosen_proposal.design_id,
+                            }
+
+                        if holder.get('guidance') is None and holder.get('video_reference') is None:
+                            return None
+                        return {
+                            'guidance': holder.get('guidance'),
+                            'video_reference': holder.get('video_reference'),
+                            'grounded_design_delta': grounded_delta_dict,
+                        }
+
                     edit(
                         key,
                         refine_hero_prototype,
-                        trace_context=trace_ctx,
+                        trace_holder=trace_holder,
                         prototype_id=pid,
                         source_ref=state.prototype_refs[pid]['source_ref'],
                         author_fn=drivers.author_hero_fn,
-                        daemon=hero_daemon,
+                        daemon=None,
+                        guidance_executor=_hero_guidance_executor,
+                        material_previews=mat_previews,
+                        design_synthesis_enabled=ext_cfg.switches.design_synthesis,
+                        edit_grounding_enabled=ext_cfg.switches.edit_grounding,
                         seed=seed,
                     )
 
                 def region(key, rid, seed):
-                    reg_daemon = daemon if flags.use_region_r2e else None
+                    trace_holder: dict[str, Any] = {}
+                    mat_previews = _region_material_previews(rid)
+                    if not is_paired_arm:
+                        edit(
+                            key,
+                            refine_region,
+                            region_id=rid,
+                            prototype_refs=state.prototype_refs,
+                            author_fn=drivers.author_region_fn,
+                            daemon=daemon if (control.use_wm3 and control.allow_image) else None,
+                            material_previews=mat_previews,
+                            design_synthesis_enabled=ext_cfg.switches.design_synthesis,
+                            edit_grounding_enabled=ext_cfg.switches.edit_grounding,
+                            seed=seed,
+                        )
+                        return
+
+                    # V5.3.1 paired / unified mode: WM3 routed strictly through ReferenceRouter & gated on concrete defect!
+                    def _region_guidance_executor(main_img: str, main_mask: str | None, ref_dir: Path) -> dict | None:
+                        modality = 'image' if control.allow_image else ('video' if control.allow_video else None)
+                        if not control.use_wm3 or modality is None:
+                            return None
+                        entry = qm.entries.get('region/' + rid) if qm else None
+                        issues = list(entry.unresolved_issues) if entry else []
+                        cur_score = entry.overall_score(qm.min_coverage) if (entry and qm) else None
+                        concrete_defect = (
+                            ', '.join(issues)
+                            if issues
+                            else (f'region_score_below_target:{cur_score:.2f}' if (cur_score is not None and cur_score < cfg.target_score) else None)
+                        )
+                        if not concrete_defect:
+                            return None
+                        first_node = next(
+                            (n for n in ir.nodes if n.region == rid and n.authoring_mode != 'group'), None
+                        )
+                        if first_node is None:
+                            return None
+                        lookdev_h = _resolve_lookdev(ir).lookdev_hash()
+                        readiness = PhaseReadiness(
+                            current_world_revision=state.workspace_hash,
+                            coarse_whitebox_passed=True,
+                            structural_proxy_passed=True,
+                            lookdev_frozen=_resolve_lookdev(ir).frozen,
+                        )
+                        anchor_first_frame = (
+                            Path(ir.style_bible.anchor_ref)
+                            if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
+                            else None
+                        )
+                        holder: dict[str, Any] = {}
+                        img_exec = (
+                            _make_routed_image_executor(
+                                dest_dir=ref_dir,
+                                scope='region',
+                                target_id=rid,
+                                source_image=main_img,
+                                source_mask=main_mask,
+                                visible_context=f'Region {rid} rendered in full scene lighting.',
+                                refinement_focus=f'Resolve concrete defects ({concrete_defect}) inside region {rid}.',
+                                seed=seed,
+                                holder=holder,
+                            )
+                            if control.allow_image
+                            else None
+                        )
+                        vid_exec = (
+                            _make_routed_video_executor(
+                                dest_dir=ref_dir,
+                                source_image=main_img,
+                                prompt_text=f'Region {rid} polish: {concrete_defect}',
+                                first_frame=anchor_first_frame,
+                                holder=holder,
+                            )
+                            if control.allow_video
+                            else None
+                        )
+                        is_sched = exp_policy.query_policy in ('scheduled', 'hybrid')
+                        wm3_req = ReferenceRequest(
+                            request_id=f'rq-wm3-{key}-{rid}',
+                            task='scene_global' if is_sched else first_node.id,
+                            world_revision=state.workspace_hash,
+                            source_scene='committed',
+                            stage='S10',
+                            purpose='WM3',
+                            trigger_kind='scheduled' if is_sched else 'active',
+                            scheduled_slot_id='sched_wm3_polish' if is_sched else None,
+                            question=f'Polish region {rid} to resolve defect: {concrete_defect}',
+                            known=['s4_lookdev', 'assembled_region'],
+                            unknown=issues or ['regional_cohesion'],
+                            already_checked=['overview_main'],
+                            requested_modality=modality,
+                            requested_views=['overview_main'],
+                            preserve=['whitebox_envelope', 'spatial_relations'],
+                            decision_if_useful=f'Apply WM3 polish to region {rid}',
+                            fallback='Retain committed region geometry',
+                            source_image_ref=main_img if modality == 'image' else None,
+                            structure_video_ref=main_img if modality == 'video' else None,
+                            first_frame_ref=(
+                                str(anchor_first_frame)
+                                if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                else None
+                            ),
+                            concrete_defect=concrete_defect,
+                            exported_conditions=['rgb'] if modality == 'image' else ['structure_video', 'prompt'],
+                        )
+                        rcpt = router.request_design_reference(
+                            wm3_req,
+                            readiness=readiness,
+                            image_executor=img_exec,
+                            video_executor=vid_exec,
+                        )
+                        grounded_delta_dict: dict | None = None
+                        if rcpt.allowed and rcpt.outcome in ('adopted', 'partially_adopted', 'reused'):
+                            if ext_cfg.switches.design_synthesis and ext_cfg.switches.edit_grounding:
+                                prop = ProposedDesignDelta(
+                                    design_id=f'design-wm3-{key}-{rid}',
+                                    request_id=rcpt.request_id,
+                                    source_world_revision=state.workspace_hash,
+                                    source_lookdev_hash=lookdev_h,
+                                    target_node_id=first_node.id,
+                                    scope='G2',
+                                    decision=f'Apply WM3 polish to {rid} for {concrete_defect}',
+                                    next_check='l4_mesh_and_blind_ab',
+                                )
+                                design = ground_design_proposal(
+                                    prop,
+                                    ir=ir,
+                                    receipt=rcpt,
+                                    current_world_revision=state.workspace_hash,
+                                    current_lookdev_hash=lookdev_h,
+                                )
+                                grounded_delta_dict = design.model_dump()
+                                trace_holder['trace_context'] = {
+                                    'receipt': rcpt,
+                                    'design': design,
+                                    'design_id': prop.design_id,
+                                }
+                        if holder.get('guidance') is None and holder.get('video_reference') is None:
+                            return None
+                        return {
+                            'guidance': holder.get('guidance'),
+                            'video_reference': holder.get('video_reference'),
+                            'grounded_design_delta': grounded_delta_dict,
+                        }
+
                     edit(
                         key,
                         refine_region,
+                        trace_holder=trace_holder,
                         region_id=rid,
                         prototype_refs=state.prototype_refs,
                         author_fn=drivers.author_region_fn,
-                        daemon=reg_daemon,
+                        daemon=None,
+                        guidance_executor=_region_guidance_executor,
+                        material_previews=mat_previews,
+                        design_synthesis_enabled=ext_cfg.switches.design_synthesis,
+                        edit_grounding_enabled=ext_cfg.switches.edit_grounding,
                         seed=seed,
                     )
 
                 if state.current_stage == 'stage4_hero':
-                    if (flags.use_hero_refine or flags.use_hero_r2e) and drivers.author_hero_fn:
+                    if control.use_hero_refine and drivers.author_hero_fn:
                         ids = receipt(
                             'heroes',
                             lambda: sorted(
@@ -1373,15 +2086,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             ),
                         )
                         for idx, pid in enumerate(ids):
-                            hero('hero-' + pid, pid, idx + 1)
+                            hero('hero-' + pid, pid, idx + 1, is_primary=(idx == 0))
                     finish('stage5_region')
 
                 if state.current_stage == 'stage5_region':
-                    if (flags.use_region_refine or flags.use_region_r2e) and drivers.author_region_fn:
+                    if control.use_region_refine and ext_cfg.switches.contextual_refinement and drivers.author_region_fn:
                         for idx, reg in enumerate(plan.regions):
                             if 'region/' + reg.id in qm.entries:
                                 region('region-' + reg.id, reg.id, 200 + idx)
-                    if flags.use_quality_map_loop:
+                    if control.use_quality_map_loop:
                         for rnd in range(cfg.max_adaptive_rounds):
                             key = f'adaptive-{rnd}'
                             if key in state.checkpoints:
@@ -1391,20 +2104,31 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             action = qm.next_action()
                             tid = action.target_id
                             if action.kind == 'capture_more_views':
-                                cap = inspect_views(
-                                    backend, Path(state.workspace), run / 'stage5' / key, ir, cfg,
-                                    view_offset=(rnd + 1) * cfg.max_capture_attempts,
+                                if not ext_cfg.switches.active_exploration:
+                                    # H4 ablation: active exploration disabled -> no auto focus recapture.
+                                    entry = qm.entries[tid]
+                                    entry.capture_attempts = cfg.max_capture_attempts
+                                else:
+                                    cap = inspect_views(
+                                        backend, Path(state.workspace), run / 'stage5' / key, ir, cfg,
+                                        view_offset=(rnd + 1) * cfg.max_capture_attempts,
+                                    )
+                                    refresh(cap, key)
+                                    entry = qm.entries[tid]
+                                    qm.record_capture_attempt(
+                                        tid,
+                                        new_coverage=entry.evidence_coverage,
+                                        view_count=entry.view_count,
+                                    )
+                            elif not ext_cfg.switches.active_redesign:
+                                # H8 ablation: active visual redesign disabled -> stop soft-score redesign loop.
+                                qm.record_repair_outcome(
+                                    tid, accepted=False, gain=0.0, remaining_issues=['active_redesign_disabled']
                                 )
-                                refresh(cap, key)
-                                entry = qm.entries[tid]
-                                qm.record_capture_attempt(
-                                    tid,
-                                    new_coverage=entry.evidence_coverage,
-                                    view_count=entry.view_count,
-                                )
+                                break
                             elif action.target_kind == 'prototype' and drivers.author_hero_fn:
-                                hero(key, tid, 100 + rnd)
-                            elif action.target_kind == 'region' and drivers.author_region_fn:
+                                hero(key, tid, 100 + rnd, is_primary=False)
+                            elif action.target_kind == 'region' and drivers.author_region_fn and ext_cfg.switches.contextual_refinement:
                                 region(key, tid.split('/', 1)[1], 100 + rnd)
                             else:
                                 qm.record_repair_outcome(
@@ -1429,7 +2153,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     finish('stage5_5_boundary')
 
             if state.current_stage == 'stage5_5_boundary':
-                if flags.use_boundary_coordination and ext_cfg.switches.transition_nodes and drivers.author_boundary_fn:
+                if control.use_boundary_coordination and ext_cfg.switches.transition_nodes and drivers.author_boundary_fn:
                     for idx, pair in enumerate(boundary_region_pairs(ir)):
                         a, b = pair['regions']
                         edit(
@@ -1468,7 +2192,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 if workspace_hash(dest) != state.workspace_hash:
                     raise Failure('stale_revision', 'delivery differs from selected version')
                 state.deliverable = read(dest / 'manifest.json')
-                final = inspect_views(backend, dest, run / 'atlas', ir, cfg)
+                if cfg.case:
+                    state.deliverable['case_id'] = cfg.case.get('case_id')
+                    state.deliverable['case_sha256'] = cfg.case.get('content_sha256')
+                atlas_cfg = (
+                    cfg
+                    if ext_cfg.switches.active_exploration
+                    else cfg.model_copy(update={'max_capture_attempts': 0})
+                )
+                final = inspect_views(backend, dest, run / 'atlas', ir, atlas_cfg)
                 state.deliverable['unverified'] = unverified_targets(final)
                 write(dest / 'manifest.json', state.deliverable)
                 samples = gate.checks['blender_reopen_and_bvh']['samples']
@@ -1505,6 +2237,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             if state.current_stage == 'stage7_independent':
                 atlas_cap = checked_cap('atlas')
                 samples_data = _load(run, state.checkpoints['samples'])
+                deliverable_dir = Path(state.deliverable['deliverable_dir'])
+                blend_sha = (
+                    filehash(deliverable_dir / 'scene.blend')
+                    if (deliverable_dir / 'scene.blend').is_file()
+                    else None
+                )
+                case_sha = (cfg.case or {}).get('content_sha256')
                 if not cfg.external_final:
                     state.independent_score = receipt(
                         'verdict',
@@ -1513,6 +2252,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             brief,
                             atlas_cap,
                             samples_data,
+                            coworld_root=source_root.parents[1],
+                            deliverable_blend_sha256=blend_sha,
+                            case_sha256=case_sha,
                         ),
                     )
                     write(run / 'independent/verdict.json', state.independent_score)
@@ -1520,7 +2262,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     coworld_root=source_root.parents[1],
                     case_id=(cfg.case or {}).get('case_id'),
                     case_entry=cfg.case,
-                    deliverable_dir=Path(state.deliverable['deliverable_dir']),
+                    deliverable_dir=deliverable_dir,
                     run_dir=run,
                     score_record=state.independent_score,
                     has_camera_evidence=bool(atlas_cap.cameras),
@@ -1532,7 +2274,34 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 state.metrics = _compute_metrics(
                     ir, plan, state, qm, usage, state.telemetry, previous + time.monotonic() - started
                 )
-                write(run / 'v531/reference-router-summary.json', router.telemetry())
+                r_tel = router.telemetry()
+                write(run / 'v531/reference-router-summary.json', r_tel)
+                holdout_audit = audit_holdout_isolation(run)
+                write(run / 'v531/holdout-audit.json', holdout_audit)
+
+                # Derive honest guidance label strictly from actual executed backend receipts (never guess from config!).
+                executed_receipts = [r for r in router.receipts if r.backend_called]
+                wm0_data = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
+                if not (control.allow_image or control.allow_video or control.use_wm0):
+                    guidance_label = 'disabled'
+                elif is_paired_arm:
+                    has_mock = any(
+                        (r.backend_name or '').endswith('_mock')
+                        for r in executed_receipts
+                    ) or (wm0_data is not None and wm0_data.get('mode') == 'offline_mock')
+                    has_local = any(
+                        not (r.backend_name or '').endswith('_mock')
+                        for r in executed_receipts
+                    ) or (wm0_data is not None and wm0_data.get('mode') == 'local_single_gpu')
+                    if has_mock:
+                        guidance_label = 'offline_mock'
+                    elif has_local:
+                        guidance_label = 'local_weights'
+                    else:
+                        guidance_label = 'not_triggered'
+                else:
+                    guidance_label = 'offline_mock' if (cfg.qwen_mock or cfg.video_mock) else 'local_weights'
+
                 paired_report = {
                     'profile': paired_limits.profile_name,
                     's3_baseline_hash': s3_baseline_hash,
@@ -1549,7 +2318,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     ),
                     'max_candidate_commits': paired_limits.max_candidate_commits,
                     'rollbacks': sum(1 for o in state.refinement_outcomes if o.get('reverted')),
-                    'holdout_leaked': False,
+                    'holdout_audit_verified': holdout_audit['audit_verified'],
+                    'holdout_leaked': holdout_audit['holdout_leaked'],
+                    'holdout_files_scanned': holdout_audit['files_scanned'],
                 }
                 write(
                     run / 'experiment-report.json',
@@ -1557,18 +2328,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         schema_version=2,
                         ablation_arm=cfg.arm,
                         backend='blender',
-                        guidance='disabled'
-                        if not (flags.allow_image or flags.allow_video or flags.use_global_anchor)
-                        else 'offline_mock'
-                        if (cfg.qwen_mock or cfg.video_mock)
-                        else 'local_weights',
+                        guidance=guidance_label,
                         comparison='independent_blender',
                         billing='not_obtained',
                         tier_bucket=ext_cfg.tier_bucket,
                         wave3_extensions=ext_cfg.model_dump(),
                         protocol_alignment_status=alignment.status,
                         role_runner=role_runner.telemetry(),
-                        reference_router=router.telemetry(),
+                        reference_router=r_tel,
                         reference_traces_count=len(ledger.list_reference_traces()),
                         paired_q=paired_report,
                         stop_decision=state.stop_decision,

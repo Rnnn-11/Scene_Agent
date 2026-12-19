@@ -256,9 +256,20 @@ class Verdict(Strict):
     passed: bool
     findings: list[Finding] = Field(min_length=1)
     motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    scores: dict[str, float] | None = None
+    defects_present: dict[str, bool] = Field(default_factory=dict)
 
 
-def judge_final(driver, brief, cap, samples):
+def judge_final(
+    driver,
+    brief,
+    cap,
+    samples,
+    *,
+    coworld_root: Path | None = None,
+    deliverable_blend_sha256: str | None = None,
+    case_sha256: str | None = None,
+):
     if not driver:
         raise Failure('missing_independent_judge', 'independent judge required')
     with tempfile.TemporaryDirectory() as folder:
@@ -288,7 +299,31 @@ def judge_final(driver, brief, cap, samples):
             raise Failure('invalid_score', 'invalid independent judgment') from exc
         validate_verdict(verdict, brief, views)
         rows = verdict.findings
-        return dict(verdict.model_dump(), must_pass_rate=sum(r.passed for r in rows) / len(rows))
+        out = dict(verdict.model_dump(), must_pass_rate=sum(r.passed for r in rows) / len(rows))
+        if deliverable_blend_sha256:
+            out['deliverable_blend_sha256'] = deliverable_blend_sha256
+        if case_sha256:
+            out['case_sha256'] = case_sha256
+        # When 8-dimension Scene v2 scores are supplied, compute authoritative overall & passed
+        # directly via pinned 3DCodeVerse Scene v2 rubric (weights, floors, defect penalties & caps).
+        if verdict.scores is not None:
+            from .protocol_align import score_with_native_scene_v2
+
+            root = Path(coworld_root).resolve() if coworld_root is not None else Path(__file__).resolve().parents[3]
+            try:
+                s2 = score_with_native_scene_v2(
+                    coworld_root=root,
+                    scores=verdict.scores,
+                    defects_present=verdict.defects_present,
+                    acceptance_results={f'item_{r.index}': r.passed for r in rows},
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                raise Failure('invalid_score', f'invalid Scene v2 scores: {exc}') from exc
+            out['overall'] = s2.overall
+            out['passed'] = bool(s2.passed and all(r.passed for r in rows))
+            out['rubric_version'] = '3dcodeverse_scene_v2'
+            out['scene_v2_score'] = s2.model_dump()
+        return out
 
 
 def validate_verdict(verdict, brief, views):

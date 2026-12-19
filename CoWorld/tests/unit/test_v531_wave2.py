@@ -632,18 +632,26 @@ def test_end_to_end_paired_q0_q1_q2_q3_shared_s3_baseline_and_trace(tmp_path):
         arm_dirs[arm] = rdir
 
     # 3. Audit all 4 paired arms together!
-    audit = audit_paired_q_runs(arm_dirs)
+    # Strict formal default MUST reject offline_mock & unaligned runs (fail-closed P0-5).
+    strict_audit = audit_paired_q_runs(arm_dirs)
+    assert strict_audit.valid_for_formal_comparison is False
+    assert any('offline_mock_forbidden_in_formal_comparison' in v for v in strict_audit.violations)
+    assert any('protocol_not_aligned' in v for v in strict_audit.violations)
+
+    # With explicit offline-smoke opt-in, structural fairness, Q1==Q3 scheduled parity & isolation MUST pass!
+    audit = audit_paired_q_runs(arm_dirs, allow_offline_mock=True, require_aligned=False)
     assert audit.valid_for_formal_comparison is True, audit.violations
     assert audit.shared_s3_hash == s3_obj.s3_baseline_hash
     assert audit.shared_limits_hash == limits.limits_hash()
     assert audit.q1_q3_manifest_match is True
     assert audit.hidden_views_isolated is True
 
-    # Arm-specific query-policy invariants verified end-to-end:
+    # Arm-specific query-policy invariants verified end-to-end (including exact Q1 == Q3 scheduled parity!):
     assert audit.per_arm['Q0']['wm_backend_calls'] == 0
-    assert audit.per_arm['Q1']['wm_scheduled'] >= 2 and audit.per_arm['Q1']['wm_active'] == 0
+    assert audit.per_arm['Q1']['wm_scheduled'] == 2 and audit.per_arm['Q1']['wm_active'] == 0
     assert audit.per_arm['Q2']['wm_scheduled'] == 0 and audit.per_arm['Q2']['wm_active'] >= 1
-    assert audit.per_arm['Q3']['wm_scheduled'] >= 1 and audit.per_arm['Q3']['wm_active'] >= 1
+    assert audit.per_arm['Q3']['wm_scheduled'] == audit.per_arm['Q1']['wm_scheduled']
+    assert audit.per_arm['Q3']['wm_active'] >= 1
 
     # Traceability verified in BOTH v531/reference-traces.json AND ledger.sqlite for Q2 & Q3!
     for arm in ('Q1', 'Q2', 'Q3'):

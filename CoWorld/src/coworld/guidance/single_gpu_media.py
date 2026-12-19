@@ -117,7 +117,7 @@ class SingleGPUVideoAdapter:
         }
         sent = ['structure_video', 'prompt']
         if self.cfg.backend == 'solar_single_gpu':
-            # Uses upstream single-process script; passes --first '' when E2 disables first-frame conditioning.
+            # Uses upstream single-process scripts/render.py (its --first defaults to '' when omitted, so E2 omits --first).
             argv = [
                 self.cfg.python_bin,
                 str(Path(self.cfg.repo_dir) / 'scripts/render.py'),

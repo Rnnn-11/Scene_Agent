@@ -29,6 +29,7 @@ class QwenDaemonClient:
         request_timeout_s: float = 300.0,
         mock: bool = False,
         log_path: Path | str | None = None,
+        gpu_lock_path: Path | str | None = None,
     ):
         self.weights = Path(weights).resolve() if weights is not None else None
         self.python_bin = Path(python_bin).absolute() if python_bin is not None else Path(sys.executable)
@@ -39,6 +40,8 @@ class QwenDaemonClient:
         self.request_timeout_s = float(request_timeout_s)
         self.mock = bool(mock)
         self.log_path = Path(log_path) if log_path is not None else None
+        self.gpu_lock_path = Path(gpu_lock_path).resolve() if gpu_lock_path is not None else None
+        self._gpu_lock_cm = None
 
         self._proc: subprocess.Popen | None = None
         self._started_once = False
@@ -115,6 +118,13 @@ class QwenDaemonClient:
             stderr_target = self._stderr_handle
         else:
             stderr_target = subprocess.DEVNULL
+
+        if self.gpu_lock_path is not None and self._gpu_lock_cm is None:
+            from .single_gpu_media import shared_gpu_device_lock
+
+            cm = shared_gpu_device_lock(self.gpu_lock_path)
+            cm.__enter__()
+            self._gpu_lock_cm = cm
 
         self._proc = subprocess.Popen(
             argv,
@@ -241,3 +251,9 @@ class QwenDaemonClient:
             except Exception:
                 pass
             self._stderr_handle = None
+        if self._gpu_lock_cm is not None:
+            try:
+                self._gpu_lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._gpu_lock_cm = None

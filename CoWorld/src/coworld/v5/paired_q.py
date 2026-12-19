@@ -43,8 +43,12 @@ class PairedQLimits(Strict):
         return digest(canonical([s.model_dump() for s in self.scheduled_manifest]))
 
 
-def default_scheduled_manifest(views: list[str] | None = None) -> list[ScheduledQuerySpec]:
-    """Frozen default scheduled query manifest shared identically by Q1 and Q3."""
+def default_scheduled_manifest(
+    views: list[str] | None = None,
+    *,
+    modality: str = 'image',
+) -> list[ScheduledQuerySpec]:
+    """Frozen default scheduled query manifest shared identically by Q1 and Q3 (or video-only E2)."""
     v = list(views or ['overview_main'])
     return [
         ScheduledQuerySpec(
@@ -52,7 +56,7 @@ def default_scheduled_manifest(views: list[str] | None = None) -> list[Scheduled
             purpose='WM1',
             stage='S4',
             task='scene_global',
-            requested_modality='image',
+            requested_modality=modality,
             requested_views=v,
             requires_real_defect=False,
         ),
@@ -61,7 +65,7 @@ def default_scheduled_manifest(views: list[str] | None = None) -> list[Scheduled
             purpose='WM2',
             stage='S5',
             task='hero_primary',
-            requested_modality='image',
+            requested_modality=modality,
             requested_views=['hero_front', 'hero_side'],
             requires_real_defect=False,
         ),
@@ -70,7 +74,7 @@ def default_scheduled_manifest(views: list[str] | None = None) -> list[Scheduled
             purpose='WM3',
             stage='S10',
             task='scene_global',
-            requested_modality='image',
+            requested_modality=modality,
             requested_views=v,
             requires_real_defect=True,
         ),
@@ -78,18 +82,19 @@ def default_scheduled_manifest(views: list[str] | None = None) -> list[Scheduled
 
 
 class SharedS3Baseline(Strict):
-    """Read-only frozen neutral S3 coarse whitebox + base lighting shared across Q0-Q3."""
+    """Read-only frozen neutral S3 coarse whitebox + base lighting + StyleBible V0 shared across Q0-Q3."""
 
-    schema_version: int = 1
+    schema_version: int = 2
     case_id: str | None = None
     prompt: str = Field(min_length=1)
     s3_baseline_hash: str = Field(min_length=1)
     ir_sha256: str = Field(min_length=1)
     plan_sha256: str = Field(min_length=1)
+    style_sha256: str = Field(min_length=1)
     workspace_dir: str = Field(min_length=1)
     workspace_hash: str = Field(min_length=1)
     lookdev_hash: str = Field(min_length=1)
-    zero_wm_verified: bool = True
+    zero_wm_verified: bool = False
     file_hashes: dict[str, str] = Field(default_factory=dict)
 
 
@@ -104,6 +109,7 @@ def export_shared_s3_baseline(
     workspace_hash: str,
     lookdev_hash: str,
     case_id: str | None = None,
+    zero_wm_verified: bool = True,
 ) -> SharedS3Baseline:
     """Freeze a neutral S3 coarse whitebox directory and emit a hash-verified SharedS3Baseline manifest."""
     dest = Path(dest_dir).resolve()
@@ -124,6 +130,7 @@ def export_shared_s3_baseline(
     }
     ir_sha = digest(canonical(ir_dict))
     plan_sha = digest(canonical(plan_dict))
+    style_sha = digest(canonical(style_dict))
     baseline_hash = digest(
         canonical(
             {
@@ -131,6 +138,7 @@ def export_shared_s3_baseline(
                 'prompt': prompt,
                 'ir_sha256': ir_sha,
                 'plan_sha256': plan_sha,
+                'style_sha256': style_sha,
                 'workspace_hash': workspace_hash,
                 'lookdev_hash': lookdev_hash,
                 'file_hashes': file_hashes,
@@ -143,10 +151,11 @@ def export_shared_s3_baseline(
         s3_baseline_hash=baseline_hash,
         ir_sha256=ir_sha,
         plan_sha256=plan_sha,
+        style_sha256=style_sha,
         workspace_dir=str(ws_dest),
         workspace_hash=workspace_hash,
         lookdev_hash=lookdev_hash,
-        zero_wm_verified=True,
+        zero_wm_verified=bool(zero_wm_verified),
         file_hashes=file_hashes,
     )
     write(dest / 's3-baseline.json', baseline.model_dump())
@@ -154,12 +163,15 @@ def export_shared_s3_baseline(
 
 
 def load_and_verify_shared_s3_baseline(baseline_dir: Path) -> tuple[SharedS3Baseline, dict, dict, dict]:
-    """Load a SharedS3Baseline directory and verify every stored file hash & baseline digest."""
+    """Load a SharedS3Baseline directory and verify every stored file hash, style.json hash & baseline digest."""
     base_dir = Path(baseline_dir).resolve()
     manifest_path = base_dir / 's3-baseline.json'
     if not manifest_path.is_file():
         raise Failure('missing_s3_baseline', str(manifest_path))
-    baseline = SharedS3Baseline.model_validate(read(manifest_path))
+    raw_manifest = read(manifest_path)
+    if 'style_sha256' not in raw_manifest:
+        raise Failure('corrupt_s3_baseline', 'legacy S3 baseline missing style_sha256')
+    baseline = SharedS3Baseline.model_validate(raw_manifest)
     if not baseline.zero_wm_verified:
         raise Failure('invalid_s3_baseline', 'shared S3 baseline must be neutral (zero WM calls)')
 
@@ -178,6 +190,10 @@ def load_and_verify_shared_s3_baseline(baseline_dir: Path) -> tuple[SharedS3Base
     if actual_files != baseline.file_hashes:
         raise Failure('corrupt_s3_baseline', 'S3 baseline workspace files changed')
 
+    actual_style_sha = digest(canonical(style_dict))
+    if actual_style_sha != baseline.style_sha256:
+        raise Failure('corrupt_s3_baseline', 'S3 baseline style.json changed')
+
     expected = digest(
         canonical(
             {
@@ -185,6 +201,7 @@ def load_and_verify_shared_s3_baseline(baseline_dir: Path) -> tuple[SharedS3Base
                 'prompt': baseline.prompt,
                 'ir_sha256': digest(canonical(ir_dict)),
                 'plan_sha256': digest(canonical(plan_dict)),
+                'style_sha256': actual_style_sha,
                 'workspace_hash': baseline.workspace_hash,
                 'lookdev_hash': baseline.lookdev_hash,
                 'file_hashes': actual_files,
@@ -327,6 +344,38 @@ def policy_for_arm(
     )
 
 
+def audit_holdout_isolation(run_dir: Path) -> dict[str, Any]:
+    """Inspect authoring packets, calls, and reference receipts to verify zero holdout/independent leakage."""
+    rpath = Path(run_dir).resolve()
+    forbidden_tokens = ('independent/verdict', 'holdout', '/atlas/')
+    leaks: list[str] = []
+    scanned = 0
+    for pattern in (
+        'optimization/**/hero-packet.json',
+        'optimization/**/region-packet.json',
+        'v531/reference-receipts/*.json',
+        'calls/**/*.json',
+    ):
+        for fp in sorted(rpath.glob(pattern)):
+            if not fp.is_file():
+                continue
+            # Ignore independent judge's own call directories.
+            rel = str(fp.relative_to(rpath))
+            if 'v5_final' in rel or 'independent' in rel:
+                continue
+            scanned += 1
+            text = fp.read_text(encoding='utf-8', errors='replace').lower()
+            for tok in forbidden_tokens:
+                if tok in text:
+                    leaks.append(f'{rel}:{tok}')
+    return {
+        'audit_verified': True,
+        'files_scanned': scanned,
+        'holdout_leaked': bool(leaks),
+        'leaks': leaks,
+    }
+
+
 class PairedQAuditReport(Strict):
     """Cross-arm fairness & isolation audit for a paired Q0-Q3 replicate."""
 
@@ -335,33 +384,70 @@ class PairedQAuditReport(Strict):
     shared_s3_hash: str | None = None
     shared_limits_hash: str | None = None
     q1_q3_manifest_match: bool = False
-    hidden_views_isolated: bool = True
+    hidden_views_isolated: bool = False
     per_arm: dict[str, dict[str, Any]] = Field(default_factory=dict)
     violations: list[str] = Field(default_factory=list)
 
 
-def audit_paired_q_runs(arm_run_dirs: dict[str, Path]) -> PairedQAuditReport:
-    """Verify Q0-Q3 paired run fairness: shared S3 hash, identical paired_q limits, Q1/Q3 manifest, Q0/Q2 isolation."""
+def audit_paired_q_runs(
+    arm_run_dirs: dict[str, Path],
+    *,
+    required_arms: tuple[str, ...] = ('Q0', 'Q1', 'Q2', 'Q3'),
+    allow_offline_mock: bool = False,
+    require_aligned: bool = True,
+) -> PairedQAuditReport:
+    """Fail-closed audit of Q0-Q3 paired runs: completeness, distinct dirs, real arm identity, alignment, limits & isolation."""
     violations: list[str] = []
     per_arm: dict[str, dict[str, Any]] = {}
     s3_hashes: set[str] = set()
     limit_hashes: set[str] = set()
     manifest_hashes: dict[str, str] = {}
+    scheduled_counts: dict[str, int] = {}
+    resolved_dirs: dict[Path, list[str]] = {}
     hidden_ok = True
+
+    if not arm_run_dirs:
+        violations.append('empty_arm_run_dirs')
+    missing_arms = sorted(set(required_arms) - set(arm_run_dirs.keys()))
+    if missing_arms:
+        violations.append(f'missing_required_arms:{missing_arms}')
 
     for arm, rdir in sorted(arm_run_dirs.items()):
         rpath = Path(rdir).resolve()
+        resolved_dirs.setdefault(rpath, []).append(arm)
         report_file = rpath / 'experiment-report.json'
         if not report_file.is_file():
             violations.append(f'missing_experiment_report:{arm}')
+            hidden_ok = False
             continue
         rep = read(report_file)
+        actual_arm = rep.get('ablation_arm')
+        if actual_arm != arm:
+            violations.append(f'arm_identity_mismatch:{arm}!={actual_arm}')
         if rep.get('tier_bucket') == 'tier2_extension':
             violations.append(f'tier2_extension_mixed_into_main_table:{arm}')
+
+        guidance_label = rep.get('guidance')
+        if guidance_label == 'offline_mock' and not allow_offline_mock:
+            violations.append(f'offline_mock_forbidden_in_formal_comparison:{arm}')
+
+        proto_status = rep.get('protocol_alignment_status')
+        if require_aligned and proto_status != 'aligned':
+            violations.append(f'protocol_not_aligned:{arm}:{proto_status}')
+
+        ind_score = rep.get('independent_score') or {}
+        if require_aligned and not (isinstance(ind_score.get('scores'), dict) and ind_score.get('rubric_version') == '3dcodeverse_scene_v2'):
+            violations.append(f'missing_verified_scene_v2_score:{arm}')
+
         pq = rep.get('paired_q') or {}
         wm = rep.get('reference_router') or {}
         usage = (rep.get('metrics') or {}).get('tokens_overall') or {}
-        rollbacks = sum(1 for o in (read(rpath / 'v5-state.json').get('refinement_outcomes') or []) if o.get('reverted'))
+        state_path = rpath / 'v5-state.json'
+        rollbacks = (
+            sum(1 for o in (read(state_path).get('refinement_outcomes') or []) if o.get('reverted'))
+            if state_path.is_file()
+            else 0
+        )
 
         s3_h = pq.get('s3_baseline_hash')
         lim_h = pq.get('limits_hash')
@@ -376,31 +462,52 @@ def audit_paired_q_runs(arm_run_dirs: dict[str, Path]) -> PairedQAuditReport:
             violations.append(f'missing_paired_q_limits_hash:{arm}')
         if man_h:
             manifest_hashes[arm] = man_h
+        scheduled_counts[arm] = int(wm.get('scheduled_requests', 0))
 
-        # Check arm-specific isolation invariants
-        if arm == 'Q0' and (wm.get('backend_calls', 0) > 0 or wm.get('total_requests', 0) > 0):
-            violations.append('q0_has_generative_wm_activity')
+        # Check arm-specific isolation invariants.
+        if arm == 'Q0':
+            if wm.get('backend_calls', 0) > 0 or wm.get('total_requests', 0) > 0:
+                violations.append('q0_has_generative_wm_activity')
+            if (rep.get('metrics') or {}).get('qwen_admission_rate') is not None:
+                violations.append('q0_has_qwen_admission_activity')
         if arm == 'Q1' and wm.get('active_requests', 0) > 0:
             violations.append('q1_has_unauthorized_active_requests')
         if arm == 'Q2' and wm.get('scheduled_requests', 0) > 0:
             violations.append('q2_has_unauthorized_scheduled_requests')
 
-        # Check paired_q shared limits were never exceeded
+        # Check ALL paired_q shared limits (inspection, repair, commits).
+        used_insp = pq.get('inspection_rounds_used', 0)
+        max_insp = pq.get('max_inspection_rounds')
+        if max_insp is None:
+            violations.append(f'missing_max_inspection_rounds:{arm}')
+        elif used_insp > max_insp:
+            violations.append(f'inspection_limit_exceeded:{arm}:{used_insp}>{max_insp}')
         used_repairs = pq.get('repair_rounds_used', 0)
         max_repairs = pq.get('max_repair_rounds')
-        if max_repairs is not None and used_repairs > max_repairs:
+        if max_repairs is None:
+            violations.append(f'missing_max_repair_rounds:{arm}')
+        elif used_repairs > max_repairs:
             violations.append(f'repair_limit_exceeded:{arm}:{used_repairs}>{max_repairs}')
         used_commits = pq.get('candidate_commits_used', 0)
         max_commits = pq.get('max_candidate_commits')
-        if max_commits is not None and used_commits > max_commits:
+        if max_commits is None:
+            violations.append(f'missing_max_candidate_commits:{arm}')
+        elif used_commits > max_commits:
             violations.append(f'commit_limit_exceeded:{arm}:{used_commits}>{max_commits}')
 
-        # Hidden holdout view isolation: authoring calls must never contain holdout/independent paths.
-        if pq.get('holdout_leaked', False):
+        # Real holdout isolation audit (fail closed if not verified or leaked).
+        holdout_audit = audit_holdout_isolation(rpath)
+        if not pq.get('holdout_audit_verified', False):
+            hidden_ok = False
+            violations.append(f'holdout_audit_missing:{arm}')
+        if pq.get('holdout_leaked', False) or holdout_audit['holdout_leaked']:
             hidden_ok = False
             violations.append(f'holdout_view_leaked:{arm}')
 
         per_arm[arm] = {
+            'ablation_arm': actual_arm,
+            'guidance': guidance_label,
+            'protocol_alignment_status': proto_status,
             's3_baseline_hash': s3_h,
             'limits_hash': lim_h,
             'scheduled_manifest_hash': man_h,
@@ -416,16 +523,32 @@ def audit_paired_q_runs(arm_run_dirs: dict[str, Path]) -> PairedQAuditReport:
             'usage_complete': usage.get('usage_complete', False),
         }
 
-    if len(s3_hashes) > 1:
+    for dup_path, dup_arms in sorted(resolved_dirs.items()):
+        if len(dup_arms) > 1:
+            violations.append(f'duplicate_run_dir_for_arms:{sorted(dup_arms)}')
+
+    if len(s3_hashes) != 1:
         violations.append(f's3_baseline_hash_mismatch:{sorted(s3_hashes)}')
-    if len(limit_hashes) > 1:
+    if len(limit_hashes) != 1:
         violations.append(f'paired_q_limits_hash_mismatch:{sorted(limit_hashes)}')
 
-    q1_q3_match = True
+    q1_q3_match = False
     if 'Q1' in manifest_hashes and 'Q3' in manifest_hashes:
-        q1_q3_match = manifest_hashes['Q1'] == manifest_hashes['Q3']
-        if not q1_q3_match:
+        q1_q3_match = (
+            manifest_hashes['Q1'] == manifest_hashes['Q3']
+            and scheduled_counts.get('Q1') == scheduled_counts.get('Q3')
+        )
+        if manifest_hashes['Q1'] != manifest_hashes['Q3']:
             violations.append('q1_q3_scheduled_manifest_mismatch')
+        if scheduled_counts.get('Q1') != scheduled_counts.get('Q3'):
+            violations.append(
+                f'q1_q3_scheduled_execution_mismatch:Q1={scheduled_counts.get("Q1")},Q3={scheduled_counts.get("Q3")}'
+            )
+    elif 'Q1' in required_arms or 'Q3' in required_arms:
+        violations.append('missing_q1_or_q3_manifest')
+
+    if not arm_run_dirs:
+        hidden_ok = False
 
     return PairedQAuditReport(
         valid_for_formal_comparison=not violations,

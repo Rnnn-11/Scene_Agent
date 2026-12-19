@@ -362,7 +362,7 @@ class BlenderNativeBackend:
             write(out / f'blender-{action}.json', data)
             return data
 
-    def _ensure(self, ws, ir=None):
+    def _ensure(self, ws, ir=None, log_dir: Path | None = None):
         self._require_blender()
         hashes = source_hashes(ws)
         meta = read(ws / 'world-ir-meta.json')
@@ -419,7 +419,10 @@ class BlenderNativeBackend:
                 return meta
         stamp.unlink(missing_ok=True)
         blend.unlink(missing_ok=True)
-        self._worker('build', ws, ws)
+        # Keep worker logs and diagnostics strictly outside the scene workspace so
+        # source/artifact transactions never observe extraneous build logs as edits.
+        build_log_dir = Path(log_dir) if log_dir is not None else ws.parent / f'.{ws.name}-build-logs'
+        self._worker('build', ws, build_log_dir)
         write(
             stamp, dict(key=key, blend=filehash(blend), sources=hashes, ir_sha256=meta['ir_sha256'])
         )
