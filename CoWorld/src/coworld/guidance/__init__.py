@@ -1,4 +1,5 @@
 """Multimodal visual guidance, persistent Qwen daemon, ReferenceRouter, G2/G3 grounding and single-GPU media."""
+from .flux_dev import FluxDevConfig, FluxDevReceipt, FluxDevT2IAdapter
 from .grounding import (
     ProposedDesignDelta,
     ReferenceAdoptionTrace,
@@ -48,6 +49,9 @@ __all__ = [
     'AdmissionTier',
     'CheckResult',
     'ExplorationFrame',
+    'FluxDevConfig',
+    'FluxDevReceipt',
+    'FluxDevT2IAdapter',
     'GuidanceResult',
     'NullWorldModelGuide',
     'PhaseReadiness',

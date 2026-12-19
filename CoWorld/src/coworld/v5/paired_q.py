@@ -356,6 +356,8 @@ def audit_paired_q_runs(arm_run_dirs: dict[str, Path]) -> PairedQAuditReport:
             violations.append(f'missing_experiment_report:{arm}')
             continue
         rep = read(report_file)
+        if rep.get('tier_bucket') == 'tier2_extension':
+            violations.append(f'tier2_extension_mixed_into_main_table:{arm}')
         pq = rep.get('paired_q') or {}
         wm = rep.get('reference_router') or {}
         usage = (rep.get('metrics') or {}).get('tokens_overall') or {}

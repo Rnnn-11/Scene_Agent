@@ -1,5 +1,13 @@
 """CoWorld V5 adaptive hierarchical Blender pipeline."""
 
+from .extensions import (
+    H_ABLATION_TARGET,
+    W_STAGE_MATRIX,
+    ExtensionProfileName,
+    MechanismSwitches,
+    ResolvedExtensionConfig,
+    resolve_extension_config,
+)
 from .inspector import (
     CameraPrecheckResult,
     DeterministicInspector,
@@ -57,14 +65,18 @@ __all__ = [
     'CameraPrecheckResult',
     'DeterministicInspector',
     'ExperimentPolicy',
+    'ExtensionProfileName',
     'FocusSelection',
+    'H_ABLATION_TARGET',
     'InspectorSummary',
     'MaterialPreviewCache',
     'MaterialPreviewEntry',
+    'MechanismSwitches',
     'PairedQAuditReport',
     'PairedQLimits',
     'PostRenderCheck',
     'ProtocolAlignmentReport',
+    'ResolvedExtensionConfig',
     'RoleSpec',
     'RoleTaskResult',
     'RoleTaskRunner',
@@ -75,6 +87,7 @@ __all__ = [
     'V5Drivers',
     'V5Stage',
     'V5State',
+    'W_STAGE_MATRIX',
     'WalkthroughDeduplicator',
     'WalkthroughRequest',
     'audit_paired_q_runs',
@@ -84,6 +97,7 @@ __all__ = [
     'load_and_verify_shared_s3_baseline',
     'make_q0_policy',
     'policy_for_arm',
+    'resolve_extension_config',
     'run_v5',
     'score_with_native_scene_v2',
     'verify_protocol_alignment',

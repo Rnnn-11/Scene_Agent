@@ -11,6 +11,8 @@ from typing import Any, Callable
 from ..backends import CaptureBundle, make_backend
 from ..backends.blender import source_hashes
 from ..guidance import (
+    FluxDevConfig,
+    FluxDevT2IAdapter,
     GuidanceResult,
     NullWorldModelGuide,
     PhaseReadiness,
@@ -27,6 +29,8 @@ from ..guidance import (
 from ..ledger import Ledger
 from ..optimization import (
     BlindABVerdict,
+    CounterfactualDiagnoser,
+    JointTransactionCoordinator,
     QualityMap,
     coordinate_boundary,
     rebalance_heroes,
@@ -63,6 +67,7 @@ from .evidence import (
     quality_map,
     unverified_targets,
 )
+from .extensions import resolve_extension_config
 from .paired_q import (
     PairedQLimits,
     default_scheduled_manifest,
@@ -253,6 +258,8 @@ class V5Drivers:
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict] | None = None
     independent_judge_fn: Callable[[dict, dict, list], dict] | None = None
     active_query_fn: Callable[..., Any] | None = None
+    diagnose_fn: Callable[..., Any] | None = None
+    joint_edit_fn: Callable[..., Any] | None = None
     video_adapter: Any = None
     world_model_guide: Any = None
     backend_cfg: dict | None = None
@@ -518,6 +525,26 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         ledger = Ledger(run / 'ledger.sqlite')
         paired_limits = _resolve_paired_limits(cfg)
         role_runner, exp_policy = _make_role_runner(run, cfg, paired_limits)
+        ext_cfg = resolve_extension_config(
+            arm=cfg.arm,
+            extension_profile=cfg.extension_profile,
+            enable_counterfactual_diagnosis=cfg.enable_counterfactual_diagnosis,
+            enable_joint_transactions=cfg.enable_joint_transactions,
+            base_policy=exp_policy,
+        )
+        if ext_cfg.extension_profile is not None:
+            exp_policy = exp_policy.model_copy(
+                update={'wm0': ext_cfg.wm0, 'wm1': ext_cfg.wm1, 'wm2': ext_cfg.wm2, 'wm3': ext_cfg.wm3}
+            )
+            role_runner = RoleTaskRunner(run_dir=run, policy=exp_policy, max_llm_concurrency=1)
+        diagnoser = CounterfactualDiagnoser(
+            run_dir=run,
+            enabled=ext_cfg.enable_counterfactual_diagnosis,
+        )
+        joint_coord = JointTransactionCoordinator(
+            run_dir=run,
+            enabled=ext_cfg.enable_joint_transactions,
+        )
         router = ReferenceRouter(
             run_dir=run,
             policy=exp_policy,
@@ -828,6 +855,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     raise Failure('invalid_intent', 'unanchored prompt')
                 write(run / 'intent.json', intent.model_dump())
                 state.checkpoints['intent'] = _store(run, intent.model_dump())
+                if ext_cfg.wm0:
+                    # Tier-2 Q3_WM0: requires genuine local FLUX.1-dev or explicit offline mock (never faked by code).
+                    flux_cfg = FluxDevConfig(
+                        weights_dir=cfg.flux_weights or '/mnt/images-ks3-hd/models/vae/FLUX_1-dev',
+                        python_bin=cfg.flux_python or '/tmp/coworld-media/bin/python',
+                        mock=cfg.flux_mock,
+                        gpu_lock_path=str(run.parent / '.v531-gpu0.lock'),
+                    )
+                    wm0_adapter = FluxDevT2IAdapter(flux_cfg)
+                    wm0_rcpt = wm0_adapter.generate(prompt=prompt, out_dir=run / 'reference/wm0-ideation', seed=0)
+                    write(run / 'v531/wm0-ideation.json', wm0_rcpt.model_dump())
                 finish('stage1_plan')
 
             if state.current_stage == 'stage1_plan':
@@ -872,7 +910,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if style.version != 'V0' or style.anchor_ref or style.anchor_sha256:
                         raise Failure('invalid_style', 'expected unanchored V0')
                     seed.style_bible = style
-                    if drivers.subdivide_call:
+                    if drivers.subdivide_call and ext_cfg.switches.dynamic_expansion:
 
                         def subdivide(name, stage, context, images, schema, validate):
                             if name not in state.checkpoints:
@@ -976,6 +1014,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         break
             if state.current_stage == 'stage2_coarse':
                 coarse_holder: dict[str, Any] = {}
+                coarse_cfg = (
+                    cfg
+                    if ext_cfg.switches.active_exploration
+                    else cfg.model_copy(update={'max_capture_attempts': 0})
+                )
                 role_runner.run_task(
                     spec=inspector_spec,
                     task_id='stage2:coarse_inspect',
@@ -984,7 +1027,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         coarse_holder.setdefault(
                             'cap',
                             inspect_views(
-                                backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, cfg
+                                backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, coarse_cfg
                             ),
                         ).model_dump()
                     ),
@@ -1376,10 +1419,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 should_stop=True, reason='round_limit', accepted=False
                             )
                         write(run / 'optimization/stop-decision.json', state.stop_decision)
+                    if drivers.diagnose_fn is not None:
+                        drivers.diagnose_fn(
+                            ir=ir,
+                            world_revision=state.workspace_hash,
+                            committed_ws=Path(state.workspace),
+                            diagnoser=diagnoser,
+                        )
                     finish('stage5_5_boundary')
 
             if state.current_stage == 'stage5_5_boundary':
-                if flags.use_boundary_coordination and drivers.author_boundary_fn:
+                if flags.use_boundary_coordination and ext_cfg.switches.transition_nodes and drivers.author_boundary_fn:
                     for idx, pair in enumerate(boundary_region_pairs(ir)):
                         a, b = pair['regions']
                         edit(
@@ -1390,6 +1440,21 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             prototype_refs=state.prototype_refs,
                             author_fn=drivers.author_boundary_fn,
                         )
+                if drivers.joint_edit_fn is not None:
+                    if not tx_revision_store.is_file() or not tx_committed_dir.is_dir():
+                        sync_tx_baseline(Path(state.workspace), state.workspace_hash)
+                    jres = drivers.joint_edit_fn(
+                        ir=ir,
+                        world_revision=state.workspace_hash,
+                        committed_ws=tx_committed_dir,
+                        revision_store=tx_revision_store,
+                        coordinator=joint_coord,
+                    )
+                    if jres is not None and getattr(jres, 'status', None) == 'committed':
+                        with tempfile.TemporaryDirectory(dir=run) as tmp:
+                            promoted = Path(tmp) / 'workspace'
+                            shutil.copytree(tx_committed_dir, promoted)
+                            freeze(promoted)
                 finish('stage6_deliver')
 
             if state.current_stage == 'stage6_deliver':
@@ -1499,6 +1564,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         else 'local_weights',
                         comparison='independent_blender',
                         billing='not_obtained',
+                        tier_bucket=ext_cfg.tier_bucket,
+                        wave3_extensions=ext_cfg.model_dump(),
                         protocol_alignment_status=alignment.status,
                         role_runner=role_runner.telemetry(),
                         reference_router=router.telemetry(),

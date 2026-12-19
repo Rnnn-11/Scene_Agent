@@ -230,6 +230,16 @@ class V5Config(Strict):
     paired_q_limits: dict | None = None
     video_backend: Literal['solar_single_gpu', 'worldrender_single_gpu'] | None = None
     video_mock: bool = False
+    extension_profile: Literal[
+        'Q3_WM0',
+        'W0', 'W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7',
+        'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8',
+    ] | None = None
+    enable_counterfactual_diagnosis: bool = False
+    enable_joint_transactions: bool = False
+    flux_weights: str | None = None
+    flux_python: str | None = None
+    flux_mock: bool = False
     external_final: bool = False
     blender_capture_size: list[int] = Field(
         default_factory=lambda: [256, 192], min_length=2, max_length=2

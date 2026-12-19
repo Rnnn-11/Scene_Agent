@@ -60,6 +60,12 @@ def parser():
     gen.add_argument("--shared-s3-baseline", help="Path to frozen neutral S3 baseline directory shared across Q0-Q3.")
     gen.add_argument("--video-backend", choices=("solar_single_gpu", "worldrender_single_gpu"), default=None, help="Single-GPU local video world model backend.")
     gen.add_argument("--video-mock", action="store_true", help="Use explicit offline mock video adapter for unit tests.")
+    gen.add_argument("--extension", choices=("Q3_WM0", "W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7", "H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"), default=None, help="Tier-2 extension profile (strictly reported separately from Tier-1 main table).")
+    gen.add_argument("--enable-diagnosis", action="store_true", help="Enable Wave 3 gated counterfactual diagnosis (Tier-2 extension).")
+    gen.add_argument("--enable-joint-tx", action="store_true", help="Enable Wave 3 multi-object joint transactions (Tier-2 extension).")
+    gen.add_argument("--flux-weights", help="Path to local FLUX.1-dev checkpoint for Q3_WM0 extension.")
+    gen.add_argument("--flux-python", help="Path to CUDA Python for local FLUX.1-dev.")
+    gen.add_argument("--flux-mock", action="store_true", help="Use explicit offline mock FLUX.1-dev for Q3_WM0 unit tests.")
     gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
     gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
     gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
@@ -226,6 +232,12 @@ def execute(a):
                 shared_s3_baseline=a.shared_s3_baseline or frozen.get("shared_s3_baseline"),
                 video_backend=a.video_backend or frozen.get("video_backend"),
                 video_mock=a.video_mock or frozen.get("video_mock", False),
+                extension_profile=a.extension or frozen.get("extension_profile"),
+                enable_counterfactual_diagnosis=a.enable_diagnosis or frozen.get("enable_counterfactual_diagnosis", False),
+                enable_joint_transactions=a.enable_joint_tx or frozen.get("enable_joint_transactions", False),
+                flux_weights=a.flux_weights or frozen.get("flux_weights"),
+                flux_python=a.flux_python or frozen.get("flux_python"),
+                flux_mock=a.flux_mock or frozen.get("flux_mock", False),
             )
             prompt_text = a.prompt if a.prompt is not None else (case or {}).get("prompt")
             if not a.prepare_only and not a.live:
