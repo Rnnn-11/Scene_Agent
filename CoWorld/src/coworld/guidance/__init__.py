@@ -35,6 +35,7 @@ from .visual_guide import (
     PromptSpec,
     build_four_slot_prompt,
     check_cross_view_consistency,
+    load_guidance_result,
     run_visual_guidance,
 )
 from .world_model import (
@@ -73,6 +74,7 @@ __all__ = [
     'archive_reference_bundle',
     'build_four_slot_prompt',
     'check_cross_view_consistency',
+    'load_guidance_result',
     'decide_admission',
     'ground_design_proposal',
     'record_adoption_trace',

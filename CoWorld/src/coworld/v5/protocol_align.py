@@ -331,19 +331,22 @@ def verify_protocol_alignment(
     checks['reopened_scene_present'] = reopened_ok
     checks['deliverable_case_bound'] = deliverable_case_bound
 
-    # 4. Native Scene v2 score record recomputation & deliverable/case binding.
+    # 4. Native Scene v2 score record recomputation, mandatory findings, & deliverable/case binding.
     native_score_bound = False
     if score_record is not None and isinstance(score_record, dict):
         scores_dict = score_record.get('scores')
         if isinstance(scores_dict, dict) and 'overall' in score_record and 'passed' in score_record:
             ok_s, _, _ = verify_scene_v2_scores(scores_dict)
             if ok_s and native_rubric_verified:
-                findings = score_record.get('findings') or []
+                findings = score_record.get('findings')
+                raw_acc = score_record.get('acceptance_results')
                 acc_res = (
                     {f'item_{r["index"]}': bool(r.get('passed')) for r in findings if isinstance(r, dict) and 'index' in r}
                     if isinstance(findings, list) and findings
-                    else score_record.get('acceptance_results')
+                    else (raw_acc if isinstance(raw_acc, dict) and raw_acc else None)
                 )
+                if not acc_res:
+                    gaps.append('missing_mandatory_acceptance_findings')
                 recomputed = score_with_native_scene_v2(
                     coworld_root=root,
                     scores=scores_dict,
@@ -367,10 +370,12 @@ def verify_protocol_alignment(
                     )
                     if not (blend_bound and case_bound):
                         gaps.append('score_deliverable_unbound')
-                    else:
+                    elif acc_res:
                         native_score_bound = True
     if not native_score_bound and not any(
-        g.startswith('native_score_recompute_mismatch') or g == 'score_deliverable_unbound' for g in gaps
+        g.startswith('native_score_recompute_mismatch')
+        or g in ('score_deliverable_unbound', 'missing_mandatory_acceptance_findings')
+        for g in gaps
     ):
         gaps.append('missing_native_scene_v2_score_record')
     checks['native_score_bound'] = native_score_bound

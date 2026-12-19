@@ -251,6 +251,19 @@ class Finding(Strict):
     views: list[str] = Field(min_length=1)
 
 
+class SceneV2DimensionScores(Strict):
+    """Official 3DCodeVerse Scene v2 eight-dimension rubric scores (all required, 0..1)."""
+
+    brief_fidelity: float = Field(ge=0.0, le=1.0)
+    composition_and_camera: float = Field(ge=0.0, le=1.0)
+    lighting_atmosphere: float = Field(ge=0.0, le=1.0)
+    asset_quality_detail: float = Field(ge=0.0, le=1.0)
+    spatial_coherence_scale: float = Field(ge=0.0, le=1.0)
+    materials_shaders_effects: float = Field(ge=0.0, le=1.0)
+    animation_life: float = Field(ge=0.0, le=1.0)
+    technical_cleanliness: float = Field(ge=0.0, le=1.0)
+
+
 class Verdict(Strict):
     overall: float = Field(ge=0.0, le=1.0)
     passed: bool
@@ -258,6 +271,17 @@ class Verdict(Strict):
     motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     scores: dict[str, float] | None = None
     defects_present: dict[str, bool] = Field(default_factory=dict)
+
+
+class SceneV2Verdict(Strict):
+    """Strict V5.3.1 final judge schema requiring all eight 3DCodeVerse Scene v2 dimensions & binary defects."""
+
+    overall: float = Field(ge=0.0, le=1.0)
+    passed: bool
+    scores: SceneV2DimensionScores
+    defects_present: dict[str, bool]
+    findings: list[Finding] = Field(min_length=1)
+    motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 def judge_final(
@@ -269,6 +293,7 @@ def judge_final(
     coworld_root: Path | None = None,
     deliverable_blend_sha256: str | None = None,
     case_sha256: str | None = None,
+    require_scene_v2: bool = False,
 ):
     if not driver:
         raise Failure('missing_independent_judge', 'independent judge required')
@@ -293,27 +318,31 @@ def judge_final(
                         ],
                     )
                 )
+        raw_out = driver(brief, views, dynamic)
+        schema_cls = SceneV2Verdict if require_scene_v2 else Verdict
         try:
-            verdict = Verdict.model_validate(driver(brief, views, dynamic))
+            verdict = schema_cls.model_validate(raw_out)
         except (ValidationError, ValueError, TypeError) as exc:
             raise Failure('invalid_score', 'invalid independent judgment') from exc
         validate_verdict(verdict, brief, views)
         rows = verdict.findings
-        out = dict(verdict.model_dump(), must_pass_rate=sum(r.passed for r in rows) / len(rows))
+        dumped = verdict.model_dump()
+        out = dict(dumped, must_pass_rate=sum(r.passed for r in rows) / len(rows))
         if deliverable_blend_sha256:
             out['deliverable_blend_sha256'] = deliverable_blend_sha256
         if case_sha256:
             out['case_sha256'] = case_sha256
         # When 8-dimension Scene v2 scores are supplied, compute authoritative overall & passed
         # directly via pinned 3DCodeVerse Scene v2 rubric (weights, floors, defect penalties & caps).
-        if verdict.scores is not None:
+        scores_dict = dumped.get('scores')
+        if scores_dict is not None:
             from .protocol_align import score_with_native_scene_v2
 
             root = Path(coworld_root).resolve() if coworld_root is not None else Path(__file__).resolve().parents[3]
             try:
                 s2 = score_with_native_scene_v2(
                     coworld_root=root,
-                    scores=verdict.scores,
+                    scores=scores_dict,
                     defects_present=verdict.defects_present,
                     acceptance_results={f'item_{r.index}': r.passed for r in rows},
                 )

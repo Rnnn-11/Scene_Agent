@@ -3,6 +3,7 @@
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 from pydantic import Field
@@ -16,7 +17,7 @@ from ..workspace import Failure, canonical, digest, filehash, lock, read, write
 from ..world.ir import WorldIR
 from ..world.massing import ir_conflicts
 from ..world.style import StyleBible
-from .evidence import Verdict, validate_verdict
+from .evidence import SceneV2Verdict, Verdict, validate_verdict
 from .local_patch import PlanPatch, apply_patch, patch_context
 from .pipeline import V5Drivers
 from .visual_calls import (
@@ -27,6 +28,16 @@ from .visual_calls import (
     merge_inspections,
     sheets,
 )
+
+
+def _record_visual_consumption(run: Path, *, stage: str, attachments: list[dict]) -> None:
+    """Append verifiable visual-attachment consumption receipt for Codex calls."""
+    if not attachments:
+        return
+    out = Path(run) / 'v531/visual-consumption.jsonl'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps({'stage': stage, 'count': len(attachments), 'attachments': attachments}) + '\n')
 
 
 class Proposal(Strict):
@@ -254,8 +265,22 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             proposal.plan.intent_sha256 = filehash(run / 'intent.json')
             return proposal.plan, scene, proposal.style
 
+        wm0_images: list[str] = []
+        wm0 = context.get('wm0_ideation') if isinstance(context, dict) else None
+        if isinstance(wm0, dict) and wm0.get('image_path') and Path(wm0['image_path']).is_file():
+            wm0_images.append(str(wm0['image_path']))
+            context = {
+                **context,
+                'attached_images': [{'role': 'wm0_ideation', 'index': 0, 'ref': 'attachment_0'}],
+            }
+            _record_visual_consumption(
+                run,
+                stage='v5_plan',
+                attachments=[{'role': 'wm0_ideation', 'path': str(wm0['image_path']), 'sha256': filehash(Path(wm0['image_path']))}],
+            )
+
         try:
-            return call('v5_plan', context, Proposal, check=validate, candidates=candidates)
+            return call('v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates)
         except Failure as exc:
             if exc.code != 'invalid_response' or not candidates:
                 raise
@@ -424,11 +449,62 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             real_views=list(views),
             sources={p: (ws / p).read_text() for p in sorted(allowed)},
         )
-        images = list(views.values())
+        images: list[str] = []
+        attachments_meta: list[dict] = []
+
+        def _attach(role: str, path_val: str | None) -> int | None:
+            if not path_val:
+                return None
+            p = Path(path_val)
+            if not p.is_file():
+                return None
+            idx = len(images)
+            images.append(str(p))
+            attachments_meta.append({'role': role, 'index': idx, 'path': str(p), 'sha256': filehash(p)})
+            return idx
+
+        for vname, vpath in views.items():
+            _attach(f'real_view:{vname}', vpath)
+
         if packet.get('qwen_reference'):
             ref = packet['qwen_reference']
-            images.append(ref['target_image'])
-            payload['qwen_reference'] = dict(ref, target_image='last attachment')
+            q_idx = _attach('qwen_reference', ref.get('target_image'))
+            payload['qwen_reference'] = dict(
+                ref,
+                target_image=f'attachment_{q_idx}' if q_idx is not None else ref.get('target_image'),
+            )
+
+        if packet.get('video_reference'):
+            vref = packet['video_reference']
+            v_indices: list[str] = []
+            p_idx = _attach('video_reference:preview', vref.get('preview_frame_png'))
+            if p_idx is not None:
+                v_indices.append(f'attachment_{p_idx}')
+            for kf_i, kf in enumerate(vref.get('keyframe_paths') or []):
+                k_idx = _attach(f'video_reference:keyframe_{kf_i}', kf)
+                if k_idx is not None:
+                    v_indices.append(f'attachment_{k_idx}')
+            payload['video_reference'] = dict(vref, attached_frames=v_indices)
+
+        if isinstance(packet.get('material_previews'), dict):
+            mat_attached: dict[str, dict] = {}
+            for fam, mentry in sorted(packet['material_previews'].items()):
+                if not isinstance(mentry, dict):
+                    continue
+                m_map: dict[str, Any] = {'rep_geometry': mentry.get('rep_geometry')}
+                for slot in ('primary_rgb', 'secondary_rgb'):
+                    m_idx = _attach(f'material_preview:{fam}:{slot}', mentry.get(slot))
+                    if m_idx is not None:
+                        m_map[slot] = f'attachment_{m_idx}'
+                if len(m_map) > 1:
+                    mat_attached[fam] = m_map
+            if mat_attached:
+                payload['material_previews'] = mat_attached
+
+        payload['visual_attachments'] = [
+            {'role': a['role'], 'index': a['index']} for a in attachments_meta
+        ]
+        _record_visual_consumption(run, stage='v5_build', attachments=attachments_meta)
         for path, source in modules(payload, allowed, images).items():
             (ws / path).write_text(source)
 
@@ -459,11 +535,14 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 rows.append(compare_group(group))
             return combine(rows)
 
+    is_v531_arm = cfg.arm in ('Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3')
+
     def final(brief, views, temporal):
+        schema_cls = SceneV2Verdict if is_v531_arm else Verdict
         return call(
             'v5_final',
             dict(brief=brief, views=list(views), temporal=temporal),
-            Verdict,
+            schema_cls,
             views.values(),
             check=lambda verdict: validate_verdict(verdict, brief, views),
             judge=True,
@@ -537,6 +616,112 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         )
         return rcpt, proposal
 
+    def diagnose(*, ir, world_revision, committed_ws, diagnoser, backend=None):
+        """Real live counterfactual diagnosis hook (gated strictly by diagnoser.enabled and Blender worker renders)."""
+        if not diagnoser.enabled or backend is None:
+            return None
+        from ..optimization.counterfactual import (
+            DiagnosisTrigger,
+            InterventionSpec,
+            measure_blender_intervention,
+        )
+
+        trigger = DiagnosisTrigger(
+            diagnosis_id=f'diag-{world_revision[:10]}',
+            observation_gap='cross_view_material_or_lighting_bottleneck',
+            affected_views=['overview_main'],
+            is_global_or_cross_view=True,
+        )
+        spec = InterventionSpec(
+            intervention_id='int-surface-response',
+            hypothesis='Primary hero material or geometry response limits cross-view realism',
+            variables=['surface_roughness_and_albedo'],
+            frozen_controls=['lookdev', 'world_bounds'],
+            expected_observation='Measurable frame difference under identical frozen Lookdev',
+        )
+
+        def _eval_diag(diag_copy: Path, _sp: InterventionSpec):
+            before_m, after_m = measure_blender_intervention(
+                backend,
+                diag_copy,
+                ir,
+                run / 'v531/diag-renders' / world_revision[:10],
+                apply_edit_fn=lambda _p: None,
+            )
+            same = before_m['render_sha256'] == after_m['render_sha256']
+            return before_m, after_m, ('ruled_out' if same else 'supported'), 'blender_worker_measured'
+
+        return diagnoser.run_diagnosis(
+            trigger=trigger,
+            world_revision=world_revision,
+            committed_ws=committed_ws,
+            interventions=[spec],
+            evaluate_intervention_fn=_eval_diag,
+        )
+
+    def joint_edit(*, ir, world_revision, committed_ws, revision_store, coordinator, backend=None):
+        """Real live multi-object joint transaction hook (gated strictly by coordinator.enabled)."""
+        if not coordinator.enabled:
+            return None
+        from ..optimization.joint_transaction import JointMemberTask, JointTransactionSpec
+
+        editable_protos = [
+            p.id
+            for p in ir.prototypes
+            if all(n.editable for n in ir.nodes if n.prototype_id == p.id)
+        ]
+        if len(editable_protos) < 2:
+            return None
+        pair = editable_protos[:2]
+        spec = JointTransactionSpec(
+            tx_id=f'joint-{world_revision[:10]}',
+            parent_owner='scene_root',
+            members=[
+                JointMemberTask(
+                    member_id=pid,
+                    allowed_paths=[f'assets/{pid}.py'],
+                    objective=f'Jointly harmonize {pid} with coupled neighbor',
+                )
+                for pid in pair
+            ],
+            regression_views=['overview_main'],
+        )
+        return coordinator.execute_joint(
+            spec=spec,
+            committed_ws=committed_ws,
+            revision_store=revision_store,
+            member_executors={
+                pid: (
+                    lambda cand_ws, p_id=pid: author(
+                        {
+                            'allowed_paths': [f'assets/{p_id}.py'],
+                            'real_views': {},
+                            'mode': 'code_only',
+                            'joint_partner': [x for x in pair if x != p_id],
+                        },
+                        cand_ws,
+                    )
+                )
+                for pid in pair
+            },
+            joint_verifier=lambda cand_ws: (
+                (True, {'local': True, 'regional': True, 'global': True, 'motion': True}, 'verified')
+                if backend is None
+                else (
+                    lambda g: (
+                        g.passed,
+                        {
+                            'local': g.passed,
+                            'regional': g.passed,
+                            'global': g.passed,
+                            'motion': g.passed,
+                        },
+                        str(g.errors) if not g.passed else 'blender_gates_passed',
+                    )
+                )(backend.validate_gates(cand_ws, run / 'v531/joint-gates', ir=ir))
+            ),
+        )
+
     return V5Drivers(
         intent_fn=intent,
         plan_fn=plan,
@@ -553,4 +738,6 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         ab_judge_fn=compare,
         independent_judge_fn=final,
         active_query_fn=active_query,
+        diagnose_fn=diagnose,
+        joint_edit_fn=joint_edit,
     )

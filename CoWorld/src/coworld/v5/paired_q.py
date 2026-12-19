@@ -47,10 +47,11 @@ def default_scheduled_manifest(
     views: list[str] | None = None,
     *,
     modality: str = 'image',
+    include_joint_video: bool = False,
 ) -> list[ScheduledQuerySpec]:
-    """Frozen default scheduled query manifest shared identically by Q1 and Q3 (or video-only E2)."""
+    """Frozen default scheduled query manifest shared identically by Q1 and Q3 (or E2 video / E3 joint)."""
     v = list(views or ['overview_main'])
-    return [
+    slots = [
         ScheduledQuerySpec(
             slot_id='sched_wm1_global',
             purpose='WM1',
@@ -79,6 +80,30 @@ def default_scheduled_manifest(
             requires_real_defect=True,
         ),
     ]
+    if include_joint_video:
+        slots.extend(
+            [
+                ScheduledQuerySpec(
+                    slot_id='sched_wm1_global_video',
+                    purpose='WM1',
+                    stage='S4',
+                    task='scene_global',
+                    requested_modality='video',
+                    requested_views=v,
+                    requires_real_defect=False,
+                ),
+                ScheduledQuerySpec(
+                    slot_id='sched_wm2_hero_video',
+                    purpose='WM2',
+                    stage='S5',
+                    task='hero_primary',
+                    requested_modality='video',
+                    requested_views=['hero_front', 'hero_side'],
+                    requires_real_defect=False,
+                ),
+            ]
+        )
+    return slots
 
 
 class SharedS3Baseline(Strict):
@@ -345,7 +370,7 @@ def policy_for_arm(
 
 
 def audit_holdout_isolation(run_dir: Path) -> dict[str, Any]:
-    """Inspect authoring packets, calls, and reference receipts to verify zero holdout/independent leakage."""
+    """Inspect authoring packets, calls, inspection records, and reference receipts to verify zero holdout leakage."""
     rpath = Path(run_dir).resolve()
     forbidden_tokens = ('independent/verdict', 'holdout', '/atlas/')
     leaks: list[str] = []
@@ -354,26 +379,65 @@ def audit_holdout_isolation(run_dir: Path) -> dict[str, Any]:
         'optimization/**/hero-packet.json',
         'optimization/**/region-packet.json',
         'v531/reference-receipts/*.json',
+        'v531/visual-consumption.jsonl',
+        'inspection/*.json',
         'calls/**/*.json',
     ):
         for fp in sorted(rpath.glob(pattern)):
             if not fp.is_file():
                 continue
-            # Ignore independent judge's own call directories.
             rel = str(fp.relative_to(rpath))
-            if 'v5_final' in rel or 'independent' in rel:
+            if 'v5_final' in rel or 'independent' in rel or rel == 'inspection/final.json':
                 continue
             scanned += 1
             text = fp.read_text(encoding='utf-8', errors='replace').lower()
             for tok in forbidden_tokens:
                 if tok in text:
                     leaks.append(f'{rel}:{tok}')
+    # Fail closed: if ZERO real authoring/inspection/receipt artifacts exist on disk, holdout audit is NOT verified!
     return {
-        'audit_verified': True,
+        'audit_verified': scanned > 0,
         'files_scanned': scanned,
         'holdout_leaked': bool(leaks),
         'leaks': leaks,
     }
+
+
+def _recompute_receipts_telemetry(run_dir: Path) -> tuple[dict[str, int], int]:
+    """Recompute router telemetry directly from persisted immutable receipt JSON files on disk."""
+    rdir = Path(run_dir).resolve() / 'v531/reference-receipts'
+    if not rdir.is_dir():
+        return (
+            {
+                'total_requests': 0,
+                'scheduled_requests': 0,
+                'active_requests': 0,
+                'reused_requests': 0,
+                'backend_calls': 0,
+                'backend_succeeded': 0,
+                'backend_retries': 0,
+            },
+            0,
+        )
+    recs = []
+    for fp in sorted(rdir.glob('*.json')):
+        if fp.is_file():
+            try:
+                recs.append(read(fp))
+            except Exception:
+                continue
+    return (
+        {
+            'total_requests': len(recs),
+            'scheduled_requests': sum(1 for r in recs if r.get('trigger_kind') == 'scheduled'),
+            'active_requests': sum(1 for r in recs if r.get('trigger_kind') == 'active'),
+            'reused_requests': sum(1 for r in recs if r.get('outcome') == 'reused'),
+            'backend_calls': sum(1 for r in recs if r.get('backend_called')),
+            'backend_succeeded': sum(1 for r in recs if r.get('backend_succeeded')),
+            'backend_retries': sum(int(r.get('backend_retries', 0)) for r in recs),
+        },
+        len(recs),
+    )
 
 
 class PairedQAuditReport(Strict):
@@ -396,7 +460,10 @@ def audit_paired_q_runs(
     allow_offline_mock: bool = False,
     require_aligned: bool = True,
 ) -> PairedQAuditReport:
-    """Fail-closed audit of Q0-Q3 paired runs: completeness, distinct dirs, real arm identity, alignment, limits & isolation."""
+    """Fail-closed audit of Q0-Q3 paired runs: recomputes state, deliverables, scores, receipts & holdout isolation from disk."""
+    from .protocol_align import score_with_native_scene_v2, verify_scene_v2_scores
+
+    coworld_root = Path(__file__).resolve().parents[3]
     violations: list[str] = []
     per_arm: dict[str, dict[str, Any]] = {}
     s3_hashes: set[str] = set()
@@ -435,19 +502,76 @@ def audit_paired_q_runs(
         if require_aligned and proto_status != 'aligned':
             violations.append(f'protocol_not_aligned:{arm}:{proto_status}')
 
-        ind_score = rep.get('independent_score') or {}
-        if require_aligned and not (isinstance(ind_score.get('scores'), dict) and ind_score.get('rubric_version') == '3dcodeverse_scene_v2'):
-            violations.append(f'missing_verified_scene_v2_score:{arm}')
+        # Ground-truth artifact checks (never approve report-only directories!).
+        state_path = rpath / 'v5-state.json'
+        if not state_path.is_file():
+            violations.append(f'missing_v5_state:{arm}')
+            state_data = {}
+        else:
+            state_data = read(state_path)
+            if state_data.get('status') != 'scored' or state_data.get('current_stage') != 'done':
+                violations.append(f'run_not_completed_scored:{arm}:{state_data.get("status")}')
+
+        blend_path = rpath / 'deliverable/scene.blend'
+        deliv_manifest_path = rpath / 'deliverable/manifest.json'
+        actual_blend_sha: str | None = None
+        if not (blend_path.is_file() and blend_path.stat().st_size > 0 and deliv_manifest_path.is_file()):
+            violations.append(f'missing_deliverable_blend:{arm}')
+        else:
+            deliv_manifest = read(deliv_manifest_path)
+            actual_blend_sha = filehash(blend_path)
+            if (deliv_manifest.get('hashes') or {}).get('scene.blend') != actual_blend_sha:
+                violations.append(f'deliverable_blend_hash_mismatch:{arm}')
+
+        verdict_path = rpath / 'independent/verdict.json'
+        if not verdict_path.is_file():
+            violations.append(f'missing_independent_verdict:{arm}')
+            verdict_data = {}
+        else:
+            verdict_data = read(verdict_path)
+            if require_aligned:
+                scores_dict = verdict_data.get('scores')
+                findings = verdict_data.get('findings')
+                if not isinstance(scores_dict, dict):
+                    violations.append(f'missing_verified_scene_v2_score:{arm}')
+                elif not isinstance(findings, list) or not findings:
+                    violations.append(f'missing_mandatory_acceptance_findings:{arm}')
+                else:
+                    ok_s, _, _ = verify_scene_v2_scores(scores_dict)
+                    if not ok_s:
+                        violations.append(f'invalid_scene_v2_scores:{arm}')
+                    else:
+                        recomp = score_with_native_scene_v2(
+                            coworld_root=coworld_root,
+                            scores=scores_dict,
+                            defects_present=verdict_data.get('defects_present'),
+                            acceptance_results={
+                                f'item_{r["index"]}': bool(r.get('passed'))
+                                for r in findings
+                                if isinstance(r, dict) and 'index' in r
+                            },
+                        )
+                        if (
+                            abs(float(verdict_data.get('overall', -1.0)) - recomp.overall) > 1e-4
+                            or bool(verdict_data.get('passed')) != bool(recomp.passed)
+                        ):
+                            violations.append(f'verdict_recompute_mismatch:{arm}')
+                        if actual_blend_sha and verdict_data.get('deliverable_blend_sha256') != actual_blend_sha:
+                            violations.append(f'verdict_deliverable_unbound:{arm}')
+
+        # Recompute router telemetry directly from persisted receipt files on disk!
+        disk_wm, receipt_file_count = _recompute_receipts_telemetry(rpath)
+        rep_wm = rep.get('reference_router') or {}
+        for k in ('total_requests', 'scheduled_requests', 'active_requests', 'backend_calls'):
+            if int(rep_wm.get(k, 0)) != int(disk_wm[k]):
+                violations.append(f'router_receipt_mismatch:{arm}:{k}:{rep_wm.get(k, 0)}!={disk_wm[k]}')
+        wm = disk_wm
 
         pq = rep.get('paired_q') or {}
-        wm = rep.get('reference_router') or {}
         usage = (rep.get('metrics') or {}).get('tokens_overall') or {}
-        state_path = rpath / 'v5-state.json'
-        rollbacks = (
-            sum(1 for o in (read(state_path).get('refinement_outcomes') or []) if o.get('reverted'))
-            if state_path.is_file()
-            else 0
-        )
+        outcomes = state_data.get('refinement_outcomes') or []
+        rollbacks = sum(1 for o in outcomes if o.get('reverted'))
+        checkpoints = state_data.get('checkpoints') or {}
 
         s3_h = pq.get('s3_baseline_hash')
         lim_h = pq.get('limits_hash')
@@ -462,42 +586,48 @@ def audit_paired_q_runs(
             violations.append(f'missing_paired_q_limits_hash:{arm}')
         if man_h:
             manifest_hashes[arm] = man_h
-        scheduled_counts[arm] = int(wm.get('scheduled_requests', 0))
+        scheduled_counts[arm] = int(wm['scheduled_requests'])
 
-        # Check arm-specific isolation invariants.
+        # Check arm-specific isolation invariants using ground-truth disk receipts.
         if arm == 'Q0':
-            if wm.get('backend_calls', 0) > 0 or wm.get('total_requests', 0) > 0:
+            if wm['backend_calls'] > 0 or wm['total_requests'] > 0 or receipt_file_count > 0:
                 violations.append('q0_has_generative_wm_activity')
             if (rep.get('metrics') or {}).get('qwen_admission_rate') is not None:
                 violations.append('q0_has_qwen_admission_activity')
-        if arm == 'Q1' and wm.get('active_requests', 0) > 0:
+        if arm == 'Q1' and wm['active_requests'] > 0:
             violations.append('q1_has_unauthorized_active_requests')
-        if arm == 'Q2' and wm.get('scheduled_requests', 0) > 0:
+        if arm == 'Q2' and wm['scheduled_requests'] > 0:
             violations.append('q2_has_unauthorized_scheduled_requests')
 
-        # Check ALL paired_q shared limits (inspection, repair, commits).
-        used_insp = pq.get('inspection_rounds_used', 0)
+        # Recompute inspection, repair, and commit counts from v5-state.json (falling back to report only if larger!).
+        used_insp = max(
+            sum(1 for k in checkpoints if k.startswith('inspect-')),
+            int(pq.get('inspection_rounds_used', 0)),
+        )
         max_insp = pq.get('max_inspection_rounds')
         if max_insp is None:
             violations.append(f'missing_max_inspection_rounds:{arm}')
         elif used_insp > max_insp:
             violations.append(f'inspection_limit_exceeded:{arm}:{used_insp}>{max_insp}')
-        used_repairs = pq.get('repair_rounds_used', 0)
+        used_repairs = max(len(outcomes), int(pq.get('repair_rounds_used', 0)))
         max_repairs = pq.get('max_repair_rounds')
         if max_repairs is None:
             violations.append(f'missing_max_repair_rounds:{arm}')
         elif used_repairs > max_repairs:
             violations.append(f'repair_limit_exceeded:{arm}:{used_repairs}>{max_repairs}')
-        used_commits = pq.get('candidate_commits_used', 0)
+        used_commits = max(
+            sum(1 for o in outcomes if o.get('accepted')),
+            int(pq.get('candidate_commits_used', 0)),
+        )
         max_commits = pq.get('max_candidate_commits')
         if max_commits is None:
             violations.append(f'missing_max_candidate_commits:{arm}')
         elif used_commits > max_commits:
             violations.append(f'commit_limit_exceeded:{arm}:{used_commits}>{max_commits}')
 
-        # Real holdout isolation audit (fail closed if not verified or leaked).
+        # Real holdout isolation audit (fail closed if zero artifacts scanned or leaked).
         holdout_audit = audit_holdout_isolation(rpath)
-        if not pq.get('holdout_audit_verified', False):
+        if not pq.get('holdout_audit_verified', False) or not holdout_audit['audit_verified']:
             hidden_ok = False
             violations.append(f'holdout_audit_missing:{arm}')
         if pq.get('holdout_leaked', False) or holdout_audit['holdout_leaked']:
@@ -511,12 +641,12 @@ def audit_paired_q_runs(
             's3_baseline_hash': s3_h,
             'limits_hash': lim_h,
             'scheduled_manifest_hash': man_h,
-            'wm_scheduled': wm.get('scheduled_requests', 0),
-            'wm_active': wm.get('active_requests', 0),
-            'wm_reused': wm.get('reused_requests', 0),
-            'wm_backend_calls': wm.get('backend_calls', 0),
-            'wm_backend_succeeded': wm.get('backend_succeeded', 0),
-            'wm_backend_retries': wm.get('backend_retries', 0),
+            'wm_scheduled': wm['scheduled_requests'],
+            'wm_active': wm['active_requests'],
+            'wm_reused': wm['reused_requests'],
+            'wm_backend_calls': wm['backend_calls'],
+            'wm_backend_succeeded': wm['backend_succeeded'],
+            'wm_backend_retries': wm['backend_retries'],
             'rollbacks': rollbacks,
             'total_tokens': usage.get('total_tokens', 'unknown'),
             'unknown_usage_calls': usage.get('unknown_usage_calls', 0),

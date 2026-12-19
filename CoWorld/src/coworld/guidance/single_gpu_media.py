@@ -54,6 +54,8 @@ class VideoGenerationReceipt(Strict):
     structure_video_sha256: str | None = None
     output_video: str
     preview_frame_png: str | None = None
+    keyframe_paths: list[str] = Field(default_factory=list)
+    structure_video_meta: dict[str, Any] = Field(default_factory=dict)
     exported: list[str] = Field(default_factory=list)
     sent: list[str] = Field(default_factory=list)
     accepted: list[str] = Field(default_factory=list)

@@ -176,7 +176,7 @@ def _generate_reference(
         previous=read(receipt)
         if previous['key']!=key or not target_out.is_file() or previous['target']!=filehash(target_out):
             raise Failure('stale_revision','visual guidance inputs or target changed')
-        metrics=previous['metrics']
+        metrics=dict(previous['metrics'], cache_hit=True)
     else:
         metrics = daemon.edit(
             image=source_image,
@@ -186,6 +186,7 @@ def _generate_reference(
             seed=seed,
             extra_images=extra_images,
         )
+        metrics = dict(metrics, cache_hit=False)
         write(receipt,dict(key=key,target=filehash(target_out),metrics=metrics))
     validation, admission = validate_reference(
         source_image,
@@ -213,7 +214,7 @@ def _generate_reference(
         source_mask_path=source_mask,
         source_depth_path=source_depth,
     )
-    return GuidanceResult(
+    res = GuidanceResult(
         scope=scope,
         target_id=target_id,
         bundle_dir=str(dest),
@@ -225,3 +226,18 @@ def _generate_reference(
         admission=admission,
         generation_metrics=metrics,
     )
+    write(dest / 'guidance-result.json', res.model_dump())
+    return res
+
+
+def load_guidance_result(bundle_dir: Path | str) -> GuidanceResult | None:
+    """Reload a persisted GuidanceResult bundle after crash/interruption without re-calling the image daemon."""
+    dest = Path(bundle_dir)
+    fp = dest / 'guidance-result.json'
+    if not fp.is_file():
+        return None
+    res = GuidanceResult.model_validate(read(fp))
+    target_png = Path(res.bundle_dir) / 'target.png'
+    if not target_png.is_file():
+        return None
+    return res

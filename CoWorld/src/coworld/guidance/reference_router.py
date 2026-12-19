@@ -177,22 +177,34 @@ class ReferenceRouter:
         self._load_persisted()
 
     def _load_persisted(self) -> None:
-        """Reload persisted receipts & within-run dedup cache so resumed runs never lose history or bypass quotas."""
+        """Reload persisted immutable receipts & within-run dedup cache across restarts."""
         if not self._receipt_dir.is_dir():
             return
         if self._order_path.is_file():
             order = read(self._order_path)
-            files = [self._receipt_dir / f'{rid}.json' for rid in order if (self._receipt_dir / f'{rid}.json').is_file()]
-            seen = {p.name for p in files}
+            files: list[Path] = []
+            seen: set[str] = set()
+            for entry in order:
+                # Support both new immutable filenames ('0001_rq.json') and legacy bare ids ('rq').
+                cand = (
+                    self._receipt_dir / entry
+                    if str(entry).endswith('.json')
+                    else self._receipt_dir / f'{entry}.json'
+                )
+                if cand.is_file() and cand.name not in seen:
+                    files.append(cand)
+                    seen.add(cand.name)
             files.extend(sorted(p for p in self._receipt_dir.glob('*.json') if p.name not in seen))
         else:
             files = sorted(self._receipt_dir.glob('*.json'))
+        self._persisted_files: list[str] = []
         for fp in files:
             try:
                 rec = ReferenceReceipt.model_validate(read(fp))
             except Exception:
                 continue
             self.receipts.append(rec)
+            self._persisted_files.append(fp.name)
             if rec.outcome in ('adopted', 'partially_adopted'):
                 self._within_run_cache[rec.dedup_key] = rec
 
@@ -220,6 +232,8 @@ class ReferenceRouter:
                     'modality': req.requested_modality,
                     'views': sorted(req.requested_views),
                     'question': ' '.join(req.question.strip().lower().split()),
+                    'unknown': sorted(u.strip().lower() for u in req.unknown),
+                    'concrete_defect': (req.concrete_defect or '').strip().lower(),
                     'input_hashes': input_hashes,
                 }
             )
@@ -228,8 +242,16 @@ class ReferenceRouter:
     def _record(self, receipt: ReferenceReceipt) -> ReferenceReceipt:
         self.receipts.append(receipt)
         self._receipt_dir.mkdir(parents=True, exist_ok=True)
-        write(self._receipt_dir / f'{receipt.request_id}.json', receipt.model_dump())
-        write(self._order_path, [r.request_id for r in self.receipts])
+        persisted = getattr(self, '_persisted_files', [])
+        seq = len(persisted) + 1
+        fname = f'{seq:04d}_{receipt.request_id}.json'
+        while (self._receipt_dir / fname).exists():
+            seq += 1
+            fname = f'{seq:04d}_{receipt.request_id}.json'
+        write(self._receipt_dir / fname, receipt.model_dump())
+        persisted.append(fname)
+        self._persisted_files = persisted
+        write(self._order_path, list(persisted))
         write(self.run_dir / 'v531/reference-router-summary.json', self.telemetry())
         return receipt
 
@@ -425,9 +447,12 @@ class ReferenceRouter:
                     alternative='omit_first_frame_for_e2_structure_only_video',
                 )
 
-        # 6. Within-run dedup & reuse (same world_revision + inputs + views + question).
+        # 6. Crash-resume idempotent reload & within-run dedup reuse (same world_revision + inputs + views + question).
         cached = self._within_run_cache.get(dkey)
         if cached is not None and cached.world_revision == readiness.current_world_revision:
+            # Exact same request_id replayed after interruption: return existing immutable receipt without duplicating!
+            if cached.request_id == req.request_id:
+                return cached
             return self._record(
                 cached.model_copy(
                     update={
@@ -435,6 +460,7 @@ class ReferenceRouter:
                         'outcome': 'reused',
                         'reused_from_request_id': cached.request_id,
                         'backend_called': False,
+                        'backend_succeeded': False,
                         'backend_retries': 0,
                         'reason': f'within_run_reuse:{cached.request_id}',
                     }
@@ -489,6 +515,10 @@ class ReferenceRouter:
                 verified = list(res.get('consumption_verified', []))
                 artifacts = list(res.get('artifact_paths', []))
                 outcome: ReceiptOutcome = res.get('outcome', 'adopted')
+                real_backend_called = bool(res.get('backend_called', outcome != 'reused'))
+                real_backend_succeeded = bool(
+                    res.get('backend_succeeded', real_backend_called and outcome != 'backend_failed')
+                )
                 receipt = ReferenceReceipt(
                     request_id=req.request_id,
                     dedup_key=dkey,
@@ -502,8 +532,8 @@ class ReferenceRouter:
                     outcome=outcome,
                     allowed=True,
                     backend_name=str(res.get('backend_name', backend_name)),
-                    backend_called=True,
-                    backend_succeeded=True,
+                    backend_called=real_backend_called,
+                    backend_succeeded=real_backend_succeeded,
                     backend_retries=retries,
                     exported=list(req.exported_conditions),
                     requested=[req.requested_modality],

@@ -558,6 +558,7 @@ def test_r2_p0_6_scene_v2_judge_wiring_and_protocol_align_rejects_tampered_score
         'scores': good_dims,
         'overall': s2.overall,
         'passed': s2.passed,
+        'findings': [{'index': 0, 'passed': True, 'evidence': 'verified', 'views': ['view_0']}],
         'deliverable_blend_sha256': blend_sha,
         'case_sha256': case['content_sha256'],
     }
@@ -798,7 +799,13 @@ def test_r2_p1_10_legacy_config_resume_and_router_restart_persistence(tmp_path):
     workers = list((coworld_root / 'runtime/blender').glob('v5_*.py'))
     files = {p.name: filehash(p) for p in templates + workers}
     old_files = dict(files)
-    old_files.update(KNOWN_PRIOR_RUNTIME_MANIFESTS[4])  # exact 915fa58 manifest
+    m915 = next(
+        m
+        for m in KNOWN_PRIOR_RUNTIME_MANIFESTS
+        if m.get('v5_runner.py') == '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc'
+        and 'v5_final.md' in m
+    )
+    old_files.update(m915)  # exact 915fa58 manifest
     old_runtime = {
         'size': [128, 96],
         'samples': 1,
@@ -1012,6 +1019,8 @@ def test_r2_p1_13_h3_to_h8_switches_have_real_behavioral_effects(tmp_path):
     _, _, reg_h7 = run_profile('ablate_h7', 'H7')
     assert reg_h7 == []
 
-    # H8 (active_redesign=False) halts soft-score adaptive redesign rounds (no adaptive-0 hero/region edit)!
+    # H8 (active_redesign=False) halts soft-score adaptive redesign rounds (compare against baseline Q3 where adaptive-0 runs!).
+    st_q3_base, _, _ = run_profile('base_h8', None)
     st_h8, hero_h8, _ = run_profile('ablate_h8', 'H8')
-    assert not any(o['stage'] == 'hero_refine' and o.get('tx_journal', '').endswith('adaptive-0/tx/journal.json') for o in st_h8['refinement_outcomes'])
+    assert any('adaptive-0' in o.get('tx_journal', '') for o in st_q3_base['refinement_outcomes'])
+    assert not any('adaptive-0' in o.get('tx_journal', '') for o in st_h8['refinement_outcomes'])
