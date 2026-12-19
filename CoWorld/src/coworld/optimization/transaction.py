@@ -2,15 +2,12 @@
 
 Implements CoWorld V5.3.1 Section 1.1 & Section 7.4:
 - One isolated candidate workspace per transaction.
-- Intermediate steps check execution safety, write scope, and recoverability only
-  (e.g., removing old windows before inserting new ones); quality comparison runs
-  only after completeness is restored.
-- Persistent tx-journal.json records base revision, read dependency versions,
-  allowed write scope, step checkpoints, and rollback pointer.
-- Interrupted transactions (open / stepping / verifying) recover cleanly without
-  mutating the committed baseline.
-- Commit checks current committed revision & read dependency versions; stale
-  commits are strictly rejected.
+- Intermediate steps check execution safety, write scope, and recoverability only;
+  quality comparison runs only after completeness is restored.
+- Stale/rejected transactions ONLY discard their own candidate directory and NEVER
+  modify the committed workspace (preventing clobbering newer committed revisions).
+- Lock-protected atomic commit via staged sibling rename + persistent commit-intent
+  log so mid-commit crashes recover cleanly with 100% revision/hash consistency.
 """
 
 import shutil
@@ -21,7 +18,7 @@ from typing import Callable, Literal
 from pydantic import Field
 
 from ..contracts import Strict
-from ..workspace import Failure, canonical, digest, filehash, read, write
+from ..workspace import Failure, canonical, digest, filehash, lock, read, write
 
 TxStatus = Literal['open', 'stepping', 'verifying', 'committed', 'rolled_back', 'aborted']
 
@@ -65,6 +62,55 @@ def _copy_dir(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
+def recover_commit_intent(committed_ws: Path, revision_store: Path) -> dict | None:
+    """Recover an interrupted atomic directory swap recorded in commit-intent.json.
+
+    Guarantees committed_ws contents and revision_store['workspace_hashes'] agree.
+    """
+    committed_ws = Path(committed_ws).resolve()
+    revision_store = Path(revision_store).resolve()
+    intent_path = revision_store.parent / '.tx-commit-intent.json'
+    if not intent_path.is_file():
+        return None
+    with lock(revision_store.parent / '.tx-commit.lock'):
+        if not intent_path.is_file():
+            return None
+        intent = read(intent_path)
+        stage_dir = Path(intent['stage_dir'])
+        backup_dir = Path(intent['backup_dir'])
+        target_state = intent['new_state']
+        target_hashes = target_state['workspace_hashes']
+
+        # Case 1: Swap completed and committed_ws already holds the staged target -> finish metadata write.
+        if committed_ws.is_dir() and _workspace_hashes(committed_ws) == target_hashes:
+            write(revision_store, target_state)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir)
+            intent_path.unlink(missing_ok=True)
+            return {'action': 'completed_forward', 'revision': target_state['revision']}
+
+        # Case 2: Swap moved committed_ws to backup_dir, then crashed before stage_dir -> committed_ws.
+        if not committed_ws.exists() and stage_dir.is_dir() and _workspace_hashes(stage_dir) == target_hashes:
+            stage_dir.rename(committed_ws)
+            write(revision_store, target_state)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            intent_path.unlink(missing_ok=True)
+            return {'action': 'completed_swap_forward', 'revision': target_state['revision']}
+
+        # Case 3: Crash before swap or stage corrupted -> restore backup_dir if committed_ws missing.
+        if not committed_ws.exists() and backup_dir.is_dir():
+            backup_dir.rename(committed_ws)
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        intent_path.unlink(missing_ok=True)
+        return {'action': 'rolled_back_intent', 'revision': read(revision_store)['revision']}
+
+
 class SingleCandidateTransaction:
     """Manages one multi-step isolated candidate transaction against a committed workspace."""
 
@@ -79,8 +125,11 @@ class SingleCandidateTransaction:
         self.committed_ws = Path(committed_ws).resolve()
         self.revision_store = Path(revision_store).resolve()
         self.journal_path = self.tx_dir / 'tx-journal.json'
+        self.commit_lock_path = self.revision_store.parent / '.tx-commit.lock'
+        self.commit_intent_path = self.revision_store.parent / '.tx-commit-intent.json'
 
     def _current_state(self) -> dict:
+        recover_commit_intent(self.committed_ws, self.revision_store)
         if not self.revision_store.is_file():
             raise Failure('missing_revision_store', str(self.revision_store))
         return read(self.revision_store)
@@ -103,17 +152,18 @@ class SingleCandidateTransaction:
             existing = self.load_journal()
             if existing.status in ('open', 'stepping', 'verifying'):
                 raise Failure('transaction_in_progress', f'unrecovered transaction {existing.tx_id}')
-        state = self._current_state()
-        base_rev = state['revision']
-        dep_versions = dict(state.get('dependencies', {}))
-        if read_versions:
-            dep_versions.update(read_versions)
+        with lock(self.commit_lock_path):
+            state = self._current_state()
+            base_rev = state['revision']
+            dep_versions = dict(state.get('dependencies', {}))
+            if read_versions:
+                dep_versions.update(read_versions)
 
-        self.tx_dir.mkdir(parents=True, exist_ok=True)
-        cand = self.tx_dir / 'candidate'
-        rollback = self.tx_dir / 'rollback'
-        _copy_dir(self.committed_ws, cand)
-        _copy_dir(self.committed_ws, rollback)
+            self.tx_dir.mkdir(parents=True, exist_ok=True)
+            cand = self.tx_dir / 'candidate'
+            rollback = self.tx_dir / 'rollback'
+            _copy_dir(self.committed_ws, cand)
+            _copy_dir(self.committed_ws, rollback)
 
         journal = TransactionJournal(
             tx_id=tx_id,
@@ -135,11 +185,7 @@ class SingleCandidateTransaction:
         complete_for_quality: bool = False,
         safety_check_fn: Callable[[Path], tuple[bool, str]] | None = None,
     ) -> TransactionJournal:
-        """Execute one intermediate or final edit step inside the isolated candidate.
-
-        Intermediate steps enforce write-scope & execution safety without triggering
-        premature quality rejection.
-        """
+        """Execute one intermediate or final edit step inside the isolated candidate."""
         journal = self.load_journal()
         if journal.status not in ('open', 'stepping'):
             raise Failure('invalid_transaction_state', f'cannot step in state {journal.status}')
@@ -158,7 +204,6 @@ class SingleCandidateTransaction:
         allowed = set(journal.allowed_paths)
         unauthorized = sorted(set(changed_from_base) - allowed)
         if unauthorized:
-            # Unauthorized write inside transaction immediately aborts & rolls back candidate.
             self.rollback(reason=f'unauthorized_write:{unauthorized}')
             raise Failure('unauthorized_write', f'out-of-scope edits: {unauthorized}')
 
@@ -166,7 +211,6 @@ class SingleCandidateTransaction:
         if safety_check_fn is not None:
             safety_ok, note = safety_check_fn(cand)
             if not safety_ok:
-                # Restore candidate to pre-step state? Keep journal recoverable; caller may retry or rollback.
                 step_rec = TxStepRecord(
                     step_index=len(journal.steps),
                     name=name,
@@ -199,35 +243,35 @@ class SingleCandidateTransaction:
         self._save_journal(journal)
         return journal
 
+    def _validate_not_stale(self, journal: TransactionJournal, state: dict) -> str | None:
+        if state['revision'] != journal.base_revision:
+            return f"stale_base_revision:{journal.base_revision}!={state['revision']}"
+        current_deps = state.get('dependencies', {})
+        for dep_key, expected_ver in journal.read_versions.items():
+            if current_deps.get(dep_key) != expected_ver:
+                return f"stale_dependency:{dep_key}({expected_ver}!={current_deps.get(dep_key)})"
+        return None
+
     def commit(
         self,
         *,
         verify_fn: Callable[[Path], tuple[bool, str]],
         updated_dependencies: dict[str, str] | None = None,
+        _simulate_crash_point: Literal['after_intent', 'after_backup_rename'] | None = None,
     ) -> TransactionJournal:
-        """Verify completeness, check for stale parent/dependencies, then atomically commit."""
+        """Verify completeness, check stale parent & read dependencies, then atomically swap under lock."""
         journal = self.load_journal()
         if journal.status not in ('open', 'stepping', 'verifying'):
             raise Failure('invalid_transaction_state', f'cannot commit in state {journal.status}')
         if not journal.steps or not journal.steps[-1].complete_for_quality:
             raise Failure('incomplete_transaction', 'final step must mark complete_for_quality=True before commit')
 
-        # 1. Check stale revision & dependency versions BEFORE touching committed workspace.
+        # 1. Pre-verification stale check (never touches committed_ws).
         state = self._current_state()
-        if state['revision'] != journal.base_revision:
-            self.rollback(reason=f"stale_base_revision:{journal.base_revision}!={state['revision']}")
-            raise Failure(
-                'stale_revision',
-                f"committed revision advanced from {journal.base_revision} to {state['revision']}",
-            )
-        current_deps = state.get('dependencies', {})
-        for dep_key, expected_ver in journal.read_versions.items():
-            if current_deps.get(dep_key) != expected_ver:
-                self.rollback(reason=f'stale_dependency:{dep_key}')
-                raise Failure(
-                    'stale_revision',
-                    f"dependency {dep_key} changed: read {expected_ver}, current {current_deps.get(dep_key)}",
-                )
+        stale_reason = self._validate_not_stale(journal, state)
+        if stale_reason:
+            self.rollback(reason=stale_reason)
+            raise Failure('stale_revision', stale_reason)
 
         journal = journal.model_copy(update={'status': 'verifying'})
         self._save_journal(journal)
@@ -238,50 +282,84 @@ class SingleCandidateTransaction:
             self.rollback(reason=f'verification_failed:{reason}')
             raise Failure('verification_failed', reason)
 
-        # 2. Re-check revision right before atomic promotion.
-        state_now = self._current_state()
-        if state_now['revision'] != journal.base_revision:
-            self.rollback(reason='stale_revision_race')
-            raise Failure('stale_revision', 'committed revision changed during verification')
+        # 2. Locked final stale check + staged atomic swap + commit-intent log.
+        with lock(self.commit_lock_path):
+            state_now = self._current_state()
+            stale_now = self._validate_not_stale(journal, state_now)
+            if stale_now:
+                self.rollback(reason=stale_now)
+                raise Failure('stale_revision', stale_now)
 
-        # 3. Promote candidate into committed workspace and advance revision store.
-        cand_hashes = _workspace_hashes(cand)
-        new_rev = digest(canonical([journal.base_revision, cand_hashes]))[:16]
-        _copy_dir(cand, self.committed_ws)
-        new_deps = dict(current_deps)
-        if updated_dependencies:
-            new_deps.update(updated_dependencies)
-        write(
-            self.revision_store,
-            {
+            cand_hashes = _workspace_hashes(cand)
+            new_rev = digest(canonical([journal.base_revision, cand_hashes]))[:16]
+            new_deps = dict(state_now.get('dependencies', {}))
+            if updated_dependencies:
+                new_deps.update(updated_dependencies)
+            new_state = {
                 'revision': new_rev,
                 'parent_revision': journal.base_revision,
                 'tx_id': journal.tx_id,
                 'dependencies': new_deps,
                 'workspace_hashes': cand_hashes,
-            },
-        )
+            }
+
+            stage_dir = self.committed_ws.parent / f'.stage-{journal.tx_id}-{new_rev}'
+            backup_dir = self.committed_ws.parent / f'.backup-{journal.tx_id}-{journal.base_revision}'
+            _copy_dir(cand, stage_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+
+            write(
+                self.commit_intent_path,
+                {
+                    'tx_id': journal.tx_id,
+                    'base_revision': journal.base_revision,
+                    'new_revision': new_rev,
+                    'stage_dir': str(stage_dir),
+                    'backup_dir': str(backup_dir),
+                    'new_state': new_state,
+                },
+            )
+            if _simulate_crash_point == 'after_intent':
+                raise RuntimeError('simulated_crash_after_intent')
+
+            self.committed_ws.rename(backup_dir)
+            if _simulate_crash_point == 'after_backup_rename':
+                raise RuntimeError('simulated_crash_after_backup_rename')
+
+            stage_dir.rename(self.committed_ws)
+            write(self.revision_store, new_state)
+            self.commit_intent_path.unlink(missing_ok=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
         journal = journal.model_copy(update={'status': 'committed', 'new_revision': new_rev})
         self._save_journal(journal)
         return journal
 
     def rollback(self, *, reason: str = 'manual_rollback') -> TransactionJournal:
-        """Restore committed baseline integrity and mark transaction rolled_back."""
+        """Discard ONLY this transaction's candidate directory. NEVER mutates committed_ws."""
         journal = self.load_journal()
-        rollback_dir = Path(journal.rollback_dir)
-        # Ensure committed workspace still matches rollback snapshot if commit never finished.
-        if journal.status != 'committed' and rollback_dir.is_dir():
-            if _workspace_hashes(self.committed_ws) != _workspace_hashes(rollback_dir):
-                _copy_dir(rollback_dir, self.committed_ws)
+        cand = Path(journal.candidate_dir)
+        if cand.exists():
+            shutil.rmtree(cand, ignore_errors=True)
         journal = journal.model_copy(update={'status': 'rolled_back', 'abort_reason': reason})
         self._save_journal(journal)
         return journal
 
     def recover_if_crashed(self) -> TransactionJournal | None:
-        """Recover from a crash while open/stepping/verifying by rolling back cleanly."""
+        """Recover any interrupted commit-intent swap first, then discard incomplete candidate."""
+        recover_commit_intent(self.committed_ws, self.revision_store)
         if not self.journal_path.exists():
             return None
         journal = self.load_journal()
         if journal.status in ('open', 'stepping', 'verifying'):
+            # If our own commit-intent was completed forward during recovery, reflect committed state.
+            state = read(self.revision_store) if self.revision_store.is_file() else {}
+            if state.get('tx_id') == journal.tx_id and state.get('parent_revision') == journal.base_revision:
+                journal = journal.model_copy(
+                    update={'status': 'committed', 'new_revision': state['revision']}
+                )
+                self._save_journal(journal)
+                return journal
             return self.rollback(reason=f'crash_recovery_from_{journal.status}')
         return journal

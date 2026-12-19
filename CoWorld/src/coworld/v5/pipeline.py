@@ -26,6 +26,7 @@ from ..optimization import (
     refine_region,
 )
 from ..optimization.hero_refine import transact
+from ..optimization.transaction import SingleCandidateTransaction
 from ..scene_records import SceneIntent, ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, lock, read, write
 from ..world.ir import (
@@ -34,8 +35,18 @@ from ..world.ir import (
     choose_backend,
     diagnose_repetition,
 )
+from ..world.lookdev import LookdevSnapshot, default_lookdev
 from ..world.massing import ir_conflicts
+from ..world.placement import ObstacleBox, PlacementProblem, solve_placement
 from ..world.recursive_plan import plan_recursively
+from ..world.snapshot import (
+    EnvironmentUnit,
+    InterfaceUnit,
+    ObjectUnit,
+    SharedMaterialUnit,
+    WorldSnapshot,
+    compute_invalidation,
+)
 from ..world.style import StyleBible
 from .evidence import (
     inspect_views,
@@ -44,7 +55,166 @@ from .evidence import (
     quality_map,
     unverified_targets,
 )
+from .protocol_align import verify_protocol_alignment
+from .role_runner import ExperimentPolicy, RoleSpec, RoleTaskRunner, make_q0_policy
 from .state import V5Config, V5State
+from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
+
+CURRENT_RUNTIME_VERSIONS = {
+    'v5_runner.py': '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc',
+    'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
+}
+
+KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Legacy runner-only diffs (paired with either current or 915fa58 v5_scene.py)
+    {'v5_runner.py': '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'},
+    {'v5_runner.py': '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74'},
+    {
+        'v5_runner.py': '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482',
+        'v5_scene.py': '44c2ee13507155eaddbd48ef9ad094f89be5d8b48c7606a3a921cd78f779ca1d',
+    },
+    {
+        'v5_runner.py': '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74',
+        'v5_scene.py': '44c2ee13507155eaddbd48ef9ad094f89be5d8b48c7606a3a921cd78f779ca1d',
+    },
+    # Exact parent commit 915fa58 manifest (both v5_runner.py and v5_scene.py)
+    {
+        'v5_runner.py': '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc',
+        'v5_scene.py': '44c2ee13507155eaddbd48ef9ad094f89be5d8b48c7606a3a921cd78f779ca1d',
+    },
+    # Wave 1 commit d45b34f manifest
+    {
+        'v5_runner.py': '982c52b2f9129ad99837b238fc3738a29a08af8c479a655f4c9515eb4e47b278',
+        'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
+    },
+)
+
+
+def _resolve_lookdev(ir: WorldIR) -> LookdevSnapshot:
+    raw = ir.environment.get('lookdev') if isinstance(ir.environment, dict) else None
+    if raw:
+        return LookdevSnapshot.model_validate(raw)
+    return default_lookdev(interior=ir.interior).freeze_at_s4()
+
+
+def _build_world_snapshot(revision: str, ir: WorldIR, ws: Path, lookdev: LookdevSnapshot, parent_revision: str | None = None) -> WorldSnapshot:
+    protos = ir.prototype_map()
+    objects: dict[str, ObjectUnit] = {}
+    mat_bindings: dict[str, set[str]] = {}
+    for node in ir.nodes:
+        if node.authoring_mode == 'group' or not node.prototype_id:
+            continue
+        proto = protos[node.prototype_id]
+        src_path = ws / 'assets' / f'{proto.id}.py'
+        src_sha = filehash(src_path) if src_path.is_file() else (proto.source_sha256 or 'unbuilt')
+        sz = node.effective_size()
+        bmin = [round(node.base[0] - sz[0] * 0.5, 4), round(node.base[1], 4), round(node.base[2] - sz[2] * 0.5, 4)]
+        bmax = [round(node.base[0] + sz[0] * 0.5, 4), round(node.base[1] + sz[1], 4), round(node.base[2] + sz[2] * 0.5, 4)]
+        fam = (
+            node.material_variant
+            or (proto.parametric.material_family if proto.parametric else None)
+            or proto.category
+        )
+        mat_bindings.setdefault(fam, set()).add(node.id)
+        objects[node.id] = ObjectUnit(
+            unit_id=node.id,
+            prototype_id=proto.id,
+            source_hash=src_sha,
+            instance_ids=[node.id],
+            bbox_min=bmin,
+            bbox_max=bmax,
+            material_families=[fam],
+        )
+
+    interfaces: dict[str, InterfaceUnit] = {}
+    for rel in ir.spatial_relations:
+        interfaces[rel.id] = InterfaceUnit(
+            interface_id=rel.id,
+            owner=rel.target,
+            version=1,
+            spec_hash=digest(canonical(rel.model_dump()))[:16],
+            connected_objects=sorted({rel.subject, rel.target}),
+        )
+
+    shared_materials: dict[str, SharedMaterialUnit] = {}
+    for fam, bound in sorted(mat_bindings.items()):
+        mspec = ir.materials.get(fam, {'family': fam})
+        shared_materials[fam] = SharedMaterialUnit(
+            family_id=fam,
+            material_hash=digest(canonical(mspec))[:16],
+            uv_scale=float(mspec.get('uv_scale', 1.0)) if isinstance(mspec, dict) else 1.0,
+            bound_objects=sorted(bound),
+        )
+
+    return WorldSnapshot(
+        revision=revision,
+        scene_type='committed',
+        parent_revision=parent_revision,
+        objects=objects,
+        interfaces=interfaces,
+        shared_materials=shared_materials,
+        environment=EnvironmentUnit(
+            lookdev_version=lookdev.version,
+            lookdev_hash=lookdev.lookdev_hash(),
+            sky_hash=digest(canonical(lookdev.sky.model_dump()))[:16],
+            exposure=lookdev.color_management.exposure,
+            view_transform=lookdev.color_management.view_transform,
+            frozen=lookdev.frozen,
+        ),
+    )
+
+
+def _run_placement_preflight(ir: WorldIR, out_path: Path) -> list[dict]:
+    """Run deterministic solve_placement verification over leaf nodes with explicit support/clearance specs."""
+    leaves = [n for n in ir.nodes if n.authoring_mode != 'group']
+    clearance_map: dict[str, list[tuple[str, float]]] = {}
+    for rel in ir.spatial_relations:
+        if rel.relation == 'clearance_from':
+            clearance_map.setdefault(rel.subject, []).append((rel.target, float(rel.min_clearance_m)))
+    by_id = {n.id: n for n in leaves}
+    reports: list[dict] = []
+    for node in leaves:
+        if node.support_y is None and node.id not in clearance_map:
+            continue
+        obstacles = []
+        min_clr = 0.0
+        for target_id, clr in clearance_map.get(node.id, []):
+            min_clr = max(min_clr, clr)
+            t = by_id.get(target_id)
+            if t is not None:
+                obstacles.append(ObstacleBox(id=t.id, base=list(t.base), size=t.effective_size()))
+        prob = PlacementProblem(
+            object_id=node.id,
+            initial_base=list(node.base),
+            size=node.effective_size(),
+            initial_yaw=float(node.yaw),
+            support_y=node.support_y,
+            min_clearance_m=min_clr,
+            obstacles=obstacles,
+        )
+        res = solve_placement(prob)
+        reports.append(res.model_dump())
+    write(out_path, {'checked': len(reports), 'results': reports})
+    return reports
+
+
+def _make_role_runner(run: Path, cfg: V5Config) -> RoleTaskRunner:
+    flags = cfg.flags()
+    if cfg.arm in ('C', 'Q0') or not (flags.use_global_anchor or flags.use_hero_r2e or flags.use_region_r2e):
+        policy = make_q0_policy()
+    else:
+        policy = ExperimentPolicy(
+            group='Q3',
+            query_policy='hybrid',
+            wm0=False,
+            wm1=flags.use_global_anchor,
+            wm2=flags.use_hero_r2e,
+            wm3=flags.use_region_r2e,
+            allow_image=True,
+            allow_video=False,
+            image_backend='qwen_image_edit',
+        )
+    return RoleTaskRunner(run_dir=run, policy=policy, max_llm_concurrency=1)
 
 
 @dataclass
@@ -256,17 +426,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 and not state.deliverable
                 and stored == prompt
                 and read(config_path) == cfg.model_dump()
-                and files.get('v5_runner.py')
-                == '982c52b2f9129ad99837b238fc3738a29a08af8c479a655f4c9515eb4e47b278'
+                and all(files.get(k) == v for k, v in CURRENT_RUNTIME_VERSIONS.items())
             ):
-                # Only unbuilt checkpoints from known validator versions can advance.
-                for previous_runner in (
-                    '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482',
-                    '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74',
-                    '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc',
-                ):
+                # Only unbuilt Stage 2 checkpoints matching complete known prior runtime manifests can advance.
+                for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
                     old_files = files.copy()
-                    old_files['v5_runner.py'] = previous_runner
+                    old_files.update(prior_manifest)
                     old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
                     if state.fingerprint == digest(canonical([prompt, cfg.model_dump(), old_runtime])):
                         state.fingerprint = current
@@ -330,10 +495,60 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         backend = make_backend('blender', runtime)
         flags = cfg.flags()
         ledger = Ledger(run / 'ledger.sqlite')
+        role_runner = _make_role_runner(run, cfg)
+        mat_preview_cache = MaterialPreviewCache(run / 'v531/material-previews')
+        walkthrough_dedup = WalkthroughDeduplicator(run / 'v531/walkthrough-cache')
+        tx_committed_dir = run / 'tx-committed'
+        tx_revision_store = run / 'tx-revision.json'
+        inspector_spec = RoleSpec(
+            role='Inspector',
+            prompt_instructions='Deterministic Blender geometry, precheck and coverage capture.',
+            allowed_tools=['inspect_geometry', 'render_local', 'render_global'],
+            requires_llm=False,
+        )
+        builder_spec = RoleSpec(
+            role='Builder',
+            prompt_instructions='Author and refine Blender geometry within authorized write scope.',
+            allowed_tools=['inspect_geometry', 'render_local'],
+            requires_llm=False,
+        )
         judge = drivers.ab_judge_fn or _default_ab_judge
         started, previous = time.monotonic(), state.elapsed_s
         daemon = None
         accumulated = state.telemetry.copy()
+
+        def sync_tx_baseline(ws_path: Path, rev_key: str):
+            lookdev = _resolve_lookdev(ir)
+            if tx_committed_dir.exists():
+                shutil.rmtree(tx_committed_dir)
+            shutil.copytree(ws_path, tx_committed_dir)
+            write(
+                tx_revision_store,
+                {
+                    'revision': rev_key,
+                    'parent_revision': None,
+                    'dependencies': {'lookdev': lookdev.lookdev_hash()},
+                    'workspace_hashes': {
+                        str(p.relative_to(tx_committed_dir)): filehash(p)
+                        for p in sorted(tx_committed_dir.rglob('*'))
+                        if p.is_file()
+                    },
+                },
+            )
+
+        def record_world_snapshot(ws_path: Path, rev_key: str, prev_rev: str | None = None):
+            lookdev = _resolve_lookdev(ir)
+            write(run / 'world/lookdev.json', lookdev.model_dump())
+            snap = _build_world_snapshot(rev_key, ir, ws_path, lookdev, parent_revision=prev_rev)
+            snaps_dir = run / 'world/snapshots'
+            latest_path = snaps_dir / 'latest.json'
+            if latest_path.is_file():
+                prev_snap = WorldSnapshot.model_validate(read(latest_path))
+                if prev_snap.revision != snap.revision:
+                    inv = compute_invalidation(prev_snap, snap, allow_environment_edit=True)
+                    write(snaps_dir / f'invalidation-{rev_key}.json', inv.model_dump())
+            write(snaps_dir / f'{rev_key}.json', snap.model_dump())
+            write(latest_path, snap.model_dump())
 
         def save():
             state.elapsed_s = previous + time.monotonic() - started
@@ -353,6 +568,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 write(run / 'world/scene-plan.json', data['plan'])
                 if qm:
                     write(run / 'optimization/quality-map.json', data['qm'])
+            write(run / 'v531/role-runner-telemetry.json', role_runner.telemetry())
             write(state_path, state.model_dump())
 
         def finish(next_stage):
@@ -368,6 +584,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
         def freeze(ws):
             nonlocal ir
+            prev_rev = state.workspace_hash
             bound = []
             for p in ir.prototypes:
                 rel = 'assets/' + p.id + '.py'
@@ -384,21 +601,42 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             if workspace_hash(dest) != key:
                 raise Failure('stale_revision', 'version hash mismatch')
             state.workspace_hash, state.workspace = key, str(dest)
+            sync_tx_baseline(dest, key)
+            record_world_snapshot(dest, key, prev_rev=prev_rev)
 
         def edit(name, fn, **kwargs):
             if name in state.checkpoints:
                 return
-            with tempfile.TemporaryDirectory(dir=run) as tmp:
-                scratch = Path(tmp) / 'workspace'
-                shutil.copytree(state.workspace, scratch)
-                wd = run / 'optimization' / name
-                parent = state.workspace_hash
+            wd = run / 'optimization' / name
+            parent = state.workspace_hash
+            if not tx_revision_store.is_file() or not tx_committed_dir.is_dir():
+                sync_tx_baseline(Path(state.workspace), parent)
+            lookdev = _resolve_lookdev(ir)
+            tx = SingleCandidateTransaction(
+                tx_dir=wd / 'tx',
+                committed_ws=tx_committed_dir,
+                revision_store=tx_revision_store,
+            )
+            tx.recover_if_crashed()
+            ws_files = sorted(
+                {
+                    *(f'assets/{p.id}.py' for p in ir.prototypes),
+                    'scene.blend',
+                    'build.json',
+                    'world-ir-meta.json',
+                }
+            )
+            tx.begin(tx_id=name, allowed_paths=ws_files, read_versions={'lookdev': lookdev.lookdev_hash()})
+
+            holder: dict[str, Any] = {}
+
+            def _run_edit_step(cand_ws: Path):
                 if fn is transact:
-                    result = fn(
+                    holder['result'] = fn(
                         ir=ir,
                         plan=plan,
                         backend=backend,
-                        ws=scratch,
+                        ws=cand_ws,
                         wd=wd,
                         judge=judge,
                         qm=qm,
@@ -406,27 +644,44 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         **kwargs,
                     )
                 else:
-                    result = fn(
+                    holder['result'] = fn(
                         ir=ir,
                         plan=plan,
                         backend=backend,
-                        workspace=scratch,
+                        workspace=cand_ws,
                         work_dir=wd,
                         ab_judge_fn=judge,
                         quality_map=qm,
                         max_repairs=cfg.max_failed_repairs,
                         **kwargs,
                     )
-                if result.accepted:
-                    freeze(scratch)
-                outcome = result.model_dump()
-                outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
-                outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
-                state.refinement_outcomes.append(outcome)
-                state.checkpoints[name] = _store(
-                    run, dict(parent=parent, version=state.workspace_hash, outcome=outcome)
-                )
-                save()
+
+            role_runner.run_task(
+                spec=builder_spec,
+                task_id=f'edit:{name}',
+                context={'name': name, 'parent': parent},
+                executor=lambda _: (
+                    tx.apply_step(name, _run_edit_step, complete_for_quality=True).model_dump()
+                ),
+            )
+            result = holder['result']
+            if result.accepted:
+                tx.commit(verify_fn=lambda _: (True, 'accepted_by_gate_and_ab'))
+                with tempfile.TemporaryDirectory(dir=run) as tmp:
+                    promoted = Path(tmp) / 'workspace'
+                    shutil.copytree(tx_committed_dir, promoted)
+                    freeze(promoted)
+            else:
+                tx.rollback(reason=result.status)
+            outcome = result.model_dump()
+            outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
+            outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
+            outcome['tx_journal'] = str(tx.journal_path)
+            state.refinement_outcomes.append(outcome)
+            state.checkpoints[name] = _store(
+                run, dict(parent=parent, version=state.workspace_hash, outcome=outcome)
+            )
+            save()
 
         def inspect(cap, key):
             def analyze():
@@ -566,6 +821,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     raise Failure(
                         'missing_temporal', 'temporal acceptance requires motion or camera path'
                     )
+                if cfg.arm == 'Q0' and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
+                    ir = ir.model_copy(
+                        update={
+                            'environment': {
+                                **dict(ir.environment or {}),
+                                'lookdev': default_lookdev(interior=ir.interior).freeze_at_s4().model_dump(),
+                            }
+                        }
+                    )
+                _run_placement_preflight(ir, run / 'world/placement-preflight.json')
                 write(run / 'world/repetition.json', diagnose_repetition(ir))
                 finish('stage2_coarse')
 
@@ -611,8 +876,79 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         save()
                         break
             if state.current_stage == 'stage2_coarse':
-                coarse = inspect_views(
-                    backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, cfg
+                coarse_holder: dict[str, Any] = {}
+                role_runner.run_task(
+                    spec=inspector_spec,
+                    task_id='stage2:coarse_inspect',
+                    context={'workspace': state.workspace},
+                    executor=lambda _: (
+                        coarse_holder.setdefault(
+                            'cap',
+                            inspect_views(
+                                backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, cfg
+                            ),
+                        ).model_dump()
+                    ),
+                )
+                coarse = coarse_holder['cap']
+                # Seed S6 material-family dual-light preview cache & S7 walkthrough dedup index under frozen S4 Lookdev.
+                lookdev_s4 = _resolve_lookdev(ir)
+                if cfg.arm == 'Q0' and hasattr(backend, 'render_material_preview'):
+                    seen_fams: dict[str, dict] = {}
+                    for p in ir.prototypes:
+                        fam = p.parametric.material_family if p.parametric else p.category
+                        if fam not in seen_fams:
+                            seen_fams[fam] = dict(ir.materials.get(fam, {'family': fam}))
+                    mat_long_edge = min(512, max(128, max(cfg.blender_capture_size)))
+                    for fam, mspec in sorted(seen_fams.items()):
+                        mat_preview_cache.get_or_render(
+                            family_id=fam,
+                            material_hash=digest(canonical(mspec))[:16],
+                            uv_scale=float(mspec.get('uv_scale', 1.0)) if isinstance(mspec, dict) else 1.0,
+                            rep_geometry_hash='sphere',
+                            lookdev_hash=lookdev_s4.lookdev_hash(),
+                            long_edge_px=mat_long_edge,
+                            render_fn=lambda dest, ms=mspec: (
+                                lambda r: (r['primary_rgb'], r['secondary_rgb'])
+                            )(
+                                backend.render_material_preview(
+                                    dest,
+                                    material_spec=ms,
+                                    lookdev=lookdev_s4.to_blender_payload(),
+                                    long_edge_px=mat_long_edge,
+                                    samples=min(4, cfg.blender_capture_samples),
+                                )
+                            ),
+                        )
+                w_reqs = [
+                    WalkthroughRequest(
+                        camera_key=c.name,
+                        frame=c.frame,
+                        position=list(c.position),
+                        target=list(c.target),
+                        fov=c.fov,
+                        track=c.track,
+                        requester='stage2_coarse',
+                    )
+                    for c in coarse.cameras
+                    if c.name in coarse.rgb_paths
+                ]
+                if w_reqs:
+                    walkthrough_dedup.resolve_batch(
+                        scene_version_hash=state.workspace_hash,
+                        lookdev_hash=lookdev_s4.lookdev_hash(),
+                        requests=w_reqs,
+                        render_batch_fn=lambda batch, _out: {
+                            req.camera_key: coarse.rgb_paths[req.camera_key] for req in batch
+                        },
+                    )
+                write(
+                    run / 'v531/preview-and-walkthrough.json',
+                    {
+                        'lookdev_hash': lookdev_s4.lookdev_hash(),
+                        'material_preview_cache': mat_preview_cache.telemetry(),
+                        'walkthrough_dedup': walkthrough_dedup.telemetry(),
+                    },
                 )
                 keep_cap('coarse', coarse)
                 finish('stage3_anchor')
@@ -734,7 +1070,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     )
 
                 if state.current_stage == 'stage4_hero':
-                    if flags.use_hero_r2e and drivers.author_hero_fn:
+                    if (flags.use_hero_refine or flags.use_hero_r2e) and drivers.author_hero_fn:
                         ids = receipt(
                             'heroes',
                             lambda: sorted(
@@ -754,7 +1090,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     finish('stage5_region')
 
                 if state.current_stage == 'stage5_region':
-                    if flags.use_region_r2e and drivers.author_region_fn:
+                    if (flags.use_region_refine or flags.use_region_r2e) and drivers.author_region_fn:
                         for idx, reg in enumerate(plan.regions):
                             if 'region/' + reg.id in qm.entries:
                                 region('region-' + reg.id, reg.id, 200 + idx)
@@ -858,17 +1194,31 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 finish('stage7_independent')
 
             if state.current_stage == 'stage7_independent':
+                atlas_cap = checked_cap('atlas')
+                samples_data = _load(run, state.checkpoints['samples'])
                 if not cfg.external_final:
                     state.independent_score = receipt(
                         'verdict',
                         lambda: judge_final(
                             drivers.independent_judge_fn,
                             brief,
-                            checked_cap('atlas'),
-                            _load(run, state.checkpoints['samples']),
+                            atlas_cap,
+                            samples_data,
                         ),
                     )
                     write(run / 'independent/verdict.json', state.independent_score)
+                alignment = verify_protocol_alignment(
+                    coworld_root=source_root.parents[1],
+                    case_id=(cfg.case or {}).get('case_id'),
+                    case_entry=cfg.case,
+                    deliverable_dir=Path(state.deliverable['deliverable_dir']),
+                    run_dir=run,
+                    score_record=state.independent_score,
+                    has_camera_evidence=bool(atlas_cap.cameras),
+                    has_temporal_evidence=bool(samples_data),
+                    independent_judge_isolated=bool(state.independent_score),
+                )
+                write(run / 'v531/protocol-alignment.json', alignment.model_dump())
                 usage = read(ledger.export_usage(run)[1])
                 state.metrics = _compute_metrics(
                     ir, plan, state, qm, usage, state.telemetry, previous + time.monotonic() - started
@@ -886,6 +1236,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         else 'local_weights',
                         comparison='independent_blender',
                         billing='not_obtained',
+                        protocol_alignment_status=alignment.status,
+                        role_runner=role_runner.telemetry(),
                         stop_decision=state.stop_decision,
                         deliverable=state.deliverable,
                         independent_score=state.independent_score,

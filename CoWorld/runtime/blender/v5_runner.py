@@ -445,6 +445,7 @@ def capture(req):
     scene.render.image_settings.color_mode = 'RGB'
 
     cam_data = bpy.data.cameras.new('V5CaptureCam')
+    cam_data.clip_start = float(req.get('clip_start', 0.10))
     cam_obj = bpy.data.objects.new('V5CaptureCam', cam_data)
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
@@ -533,26 +534,45 @@ PARITY_DIRS = (
 )
 
 
+def _reachable_shader_nodes(nt):
+    """Return nodes reachable upstream from the active Material Output node."""
+    outputs = [n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL']
+    if not outputs:
+        return list(nt.nodes)
+    active = next((n for n in outputs if getattr(n, 'is_active_output', False)), outputs[0])
+    visited = set()
+    stack = [active]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        for inp in node.inputs:
+            for link in inp.links:
+                if link.from_node not in visited:
+                    stack.append(link.from_node)
+    return list(visited)
+
+
 def _is_material_transparent(mat):
+    """Determine true transparency from shader graph/alpha/transmission (never Blender 5.2 default HASHED)."""
     if mat is None:
         return False
     if mat.get('coworld_transparent'):
         return True
-    if getattr(mat, 'blend_method', 'OPAQUE') in ('BLEND', 'HASHED', 'CLIP'):
-        return True
     nt = getattr(mat, 'node_tree', None)
     if not nt:
         return len(mat.diffuse_color) >= 4 and mat.diffuse_color[3] < 0.95
-    for node in nt.nodes:
+    for node in _reachable_shader_nodes(nt):
         if node.type in ('BSDF_TRANSPARENT', 'BSDF_GLASS', 'BSDF_REFRACTION'):
             return True
         if node.type == 'BSDF_PRINCIPLED':
             for key in ('Transmission', 'Transmission Weight'):
                 inp = node.inputs.get(key)
-                if inp is not None and not inp.is_linked and float(inp.default_value) > 0.1:
+                if inp is not None and (inp.is_linked or float(inp.default_value) > 0.1):
                     return True
             alpha = node.inputs.get('Alpha')
-            if alpha is not None and not alpha.is_linked and float(alpha.default_value) < 0.95:
+            if alpha is not None and (alpha.is_linked or float(alpha.default_value) < 0.95):
                 return True
     return False
 
@@ -655,7 +675,7 @@ def precheck(req):
 
         tc0 = time.perf_counter()
         formal = bool(cam.get('formal')) or cam.get('track') is not None
-        clip_start = float(cam.get('clip_start', 0.05))
+        clip_start = float(cam.get('clip_start', req.get('clip_start', 0.10)))
         if cam.get('track') is not None and cam['track'] in tracks:
             cobj = tracks[cam['track']]
             scene.frame_set(frame)
@@ -767,6 +787,37 @@ def precheck(req):
                         elif best_rec['transparent']:
                             trans_hits += 1
                 total_pts = float(len(sample_pts))
+                # Also cast a 3x3 screen-space frustum ray grid so close-ups of large flat faces
+                # (whose triangle centroids lie outside the narrow frustum) are detected accurately.
+                for sy_ndc in (-0.35, 0.0, 0.35):
+                    for sx_ndc in (-0.35, 0.0, 0.35):
+                        rdir = (
+                            forward
+                            + right_v * (sx_ndc * tan_half_x)
+                            + up_v * (sy_ndc * tan_half_y)
+                        ).normalized()
+                        best_d = math.inf
+                        best_rec = None
+                        for rec in entries:
+                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir)
+                            if hloc is not None and hdist > clip_start and hdist < best_d:
+                                best_d = hdist
+                                best_rec = rec
+                        if best_rec is not None and best_rec['nid'] == target_nid:
+                            in_frustum += 1
+                            visible += 1
+                            total_pts += 1.0
+                            xs.append((sx_ndc * 0.5 + 0.5) * width)
+                            ys.append((sy_ndc * 0.5 + 0.5) * height)
+                        elif best_rec is not None and best_rec['transparent']:
+                            # Check if target sits behind this transparent occluder along the same screen ray.
+                            for trec in target_recs:
+                                thit, _, _, tdist = trec['tree'].ray_cast(pos_w, rdir)
+                                if thit is not None and tdist > best_d:
+                                    in_frustum += 1
+                                    trans_hits += 1
+                                    total_pts += 1.0
+                                    break
                 in_frustum_ratio = round(in_frustum / total_pts, 4)
                 visible_ratio = round(visible / total_pts, 4)
                 transparent_ratio = round(trans_hits / total_pts, 4)
@@ -886,7 +937,7 @@ def preview(req):
         scene.render.image_settings.file_format = 'PNG'
         scene.render.image_settings.color_mode = 'RGB'
 
-        # Apply S4 lookdev sky/color management inside isolated preview without modifying formal scene.
+        # Apply full S4 lookdev sky, color management, and lights inside isolated preview without modifying formal scene.
         lookdev = req.get('lookdev') or {}
         cm = lookdev.get('color_management') or {}
         if cm.get('view_transform'):
@@ -896,23 +947,75 @@ def preview(req):
                     break
                 except (TypeError, ValueError):
                     continue
+        if cm.get('look'):
+            try:
+                scene.view_settings.look = cm['look']
+            except (TypeError, ValueError):
+                pass
         if cm.get('exposure') is not None:
             scene.view_settings.exposure = float(cm['exposure'])
+        if cm.get('gamma') is not None:
+            scene.view_settings.gamma = float(cm['gamma'])
 
         scene.world = bpy.data.worlds.new('MatPreviewWorld')
         scene.world.use_nodes = True
-        bg = scene.world.node_tree.nodes.get('Background')
+        wnt = scene.world.node_tree
+        bg = wnt.nodes.get('Background')
         sky = lookdev.get('sky') or {}
+        sky_mode = sky.get('mode', 'solid')
+        sky_col = sky.get('color_rgba', [0.35, 0.38, 0.42, 1.0])
         if bg:
-            bg.inputs[0].default_value = sky.get('color_rgba', [0.35, 0.38, 0.42, 1.0])
-            bg.inputs[1].default_value = float(sky.get('strength', 0.6))
+            bg.inputs[0].default_value = sky_col
+            bg.inputs[1].default_value = float(sky.get('strength', 1.0))
+        if sky_mode == 'gradient' and bg and sky.get('horizon_rgba'):
+            coord = wnt.nodes.new('ShaderNodeTexCoord')
+            sep = wnt.nodes.new('ShaderNodeSeparateXYZ')
+            ramp = wnt.nodes.new('ShaderNodeValToRGB')
+            ramp.color_ramp.elements[0].position = 0.0
+            ramp.color_ramp.elements[0].color = sky['horizon_rgba']
+            ramp.color_ramp.elements[1].position = 0.45
+            ramp.color_ramp.elements[1].color = sky_col
+            wnt.links.new(coord.outputs['Generated'], sep.inputs['Vector'])
+            wnt.links.new(sep.outputs['Z'], ramp.inputs['Fac'])
+            wnt.links.new(ramp.outputs['Color'], bg.inputs['Color'])
+        elif sky_mode == 'sky_texture' and bg:
+            try:
+                tex = wnt.nodes.new('ShaderNodeTexSky')
+                for candidate in ('NISHITA', 'HOSEK_WILKIE', 'PREETHAM'):
+                    try:
+                        tex.sky_type = candidate
+                        break
+                    except (TypeError, ValueError):
+                        continue
+                if sky.get('sun_elevation_deg') is not None and hasattr(tex, 'sun_elevation'):
+                    tex.sun_elevation = math.radians(float(sky['sun_elevation_deg']))
+                if sky.get('sun_rotation_deg') is not None and hasattr(tex, 'sun_rotation'):
+                    tex.sun_rotation = math.radians(float(sky['sun_rotation_deg']))
+                if hasattr(tex, 'turbidity'):
+                    tex.turbidity = float(sky.get('turbidity', 2.2))
+                wnt.links.new(tex.outputs['Color'], bg.inputs['Color'])
+            except Exception:
+                pass
 
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=0.8, location=(0, 0, 0.8))
-        ball = bpy.context.active_object
+        mspec = req.get('material_spec') or {}
+        rep_geom = req.get('rep_geometry', mspec.get('rep_geometry', 'sphere'))
+        if rep_geom == 'bevel_box':
+            bpy.ops.mesh.primitive_cube_add(size=1.3, location=(0, 0, 0.8))
+            sample_obj = bpy.context.active_object
+            bev = sample_obj.modifiers.new('Bevel', 'BEVEL')
+            bev.width = 0.08
+            bev.segments = 3
+        elif rep_geom == 'cylinder':
+            bpy.ops.mesh.primitive_cylinder_add(vertices=32, radius=0.7, depth=1.4, location=(0, 0, 0.8))
+            sample_obj = bpy.context.active_object
+        else:
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=0.8, location=(0, 0, 0.8))
+            sample_obj = bpy.context.active_object
+
         mat = bpy.data.materials.new('PreviewMat')
         mat.use_nodes = True
-        bsdf = mat.node_tree.nodes.get('Principled BSDF')
-        mspec = req.get('material_spec') or {}
+        mnt = mat.node_tree
+        bsdf = mnt.nodes.get('Principled BSDF')
         if bsdf:
             base_col = mspec.get('base_color', [0.65, 0.52, 0.42, 1.0])
             if len(base_col) == 3:
@@ -922,7 +1025,23 @@ def preview(req):
                 bsdf.inputs['Roughness'].default_value = float(mspec.get('roughness', 0.55))
             if 'Metallic' in bsdf.inputs:
                 bsdf.inputs['Metallic'].default_value = float(mspec.get('metallic', 0.0))
-        ball.data.materials.append(mat)
+            if 'IOR' in bsdf.inputs and mspec.get('ior') is not None:
+                bsdf.inputs['IOR'].default_value = float(mspec['ior'])
+            bump_strength = float(mspec.get('bump_strength', 0.0))
+            uv_scale = float(req.get('uv_scale', mspec.get('uv_scale', 1.0)))
+            if bump_strength > 0.0:
+                tcoord = mnt.nodes.new('ShaderNodeTexCoord')
+                mapping = mnt.nodes.new('ShaderNodeMapping')
+                mapping.inputs['Scale'].default_value = (uv_scale, uv_scale, uv_scale)
+                noise = mnt.nodes.new('ShaderNodeTexNoise')
+                noise.inputs['Scale'].default_value = 6.0
+                bump = mnt.nodes.new('ShaderNodeBump')
+                bump.inputs['Strength'].default_value = bump_strength
+                mnt.links.new(tcoord.outputs['Object'], mapping.inputs['Vector'])
+                mnt.links.new(mapping.outputs['Vector'], noise.inputs['Vector'])
+                mnt.links.new(noise.outputs['Fac'], bump.inputs['Height'])
+                mnt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
+        sample_obj.data.materials.append(mat)
 
         cam_data = bpy.data.cameras.new('MatPreviewCam')
         cam_obj = bpy.data.objects.new('MatPreviewCam', cam_data)
@@ -931,22 +1050,60 @@ def preview(req):
         cam_obj.location = Vector((0.0, -2.6, 1.25))
         cam_obj.rotation_euler = (Vector((0.0, 0.0, 0.8)) - cam_obj.location).to_track_quat('-Z', 'Y').to_euler()
 
-        primary_light = (lookdev.get('lights') or [{}])[0]
-        ldata = bpy.data.lights.new('CheckSun', 'SUN')
-        ldata.color = tuple(primary_light.get('color_rgb', [1.0, 0.96, 0.9]))
-        ldata.energy = float(primary_light.get('energy', 3.5))
-        lobj = bpy.data.objects.new('CheckSun', ldata)
-        scene.collection.objects.link(lobj)
+        # Inherit ALL lookdev lights with their true type/energy/color, selecting role=='primary' as the primary check key.
+        raw_lights = list(lookdev.get('lights') or [])
+        if not raw_lights:
+            raw_lights = [
+                {
+                    'name': 'DefaultSun',
+                    'light_type': 'SUN',
+                    'color_rgb': [1.0, 0.96, 0.9],
+                    'energy': 3.5,
+                    'rotation_euler': [0.65, 0.15, 0.45],
+                    'role': 'primary',
+                }
+            ]
+        created_lights = []
+        primary_entry = None
+        for idx_l, lspec in enumerate(raw_lights):
+            ltype = lspec.get('light_type', 'SUN')
+            ldata = bpy.data.lights.new(lspec.get('name', f'Light_{idx_l}'), ltype)
+            ldata.color = tuple(lspec.get('color_rgb', [1.0, 1.0, 1.0]))
+            ldata.energy = float(lspec.get('energy', 3.0))
+            if ltype == 'SUN' and hasattr(ldata, 'angle') and lspec.get('angle_deg') is not None:
+                ldata.angle = math.radians(float(lspec['angle_deg']))
+            if ltype == 'AREA' and hasattr(ldata, 'size') and lspec.get('size_m') is not None:
+                ldata.size = float(lspec['size_m'])
+            lobj = bpy.data.objects.new(lspec.get('name', f'Light_{idx_l}'), ldata)
+            lobj.rotation_euler = tuple(lspec.get('rotation_euler', [0.65, 0.15, 0.45]))
+            if lspec.get('location') is not None:
+                lobj.location = AXIS @ Vector(lspec['location'])
+            elif ltype != 'SUN':
+                lobj.location = Vector((2.2, -2.0, 2.4))
+            scene.collection.objects.link(lobj)
+            created_lights.append((lspec, lobj))
+            if primary_entry is None and lspec.get('role') == 'primary':
+                primary_entry = (lspec, lobj)
+        if primary_entry is None:
+            primary_entry = created_lights[0]
 
         t_ren = time.perf_counter()
-        prim_rot = tuple(primary_light.get('rotation_euler', [0.65, 0.15, 0.45]))
-        lobj.rotation_euler = prim_rot
         p1 = OUT / 'material_primary.png'
         scene.render.filepath = str(p1)
         bpy.ops.render.render(write_still=True)
 
-        # Secondary raking check light (+95 deg azimuth) isolated to preview only.
-        lobj.rotation_euler = (min(1.35, prim_rot[0] + 0.35), prim_rot[1], prim_rot[2] + math.radians(95.0))
+        # Secondary raking check light (+95 deg azimuth on the primary light only) isolated to preview.
+        pspec, pobj = primary_entry
+        if pspec.get('light_type', 'SUN') == 'SUN':
+            prim_rot = tuple(pobj.rotation_euler)
+            pobj.rotation_euler = (min(1.35, prim_rot[0] + 0.35), prim_rot[1], prim_rot[2] + math.radians(95.0))
+        else:
+            pivot = Vector((0.0, 0.0, 0.8))
+            rel = pobj.location - pivot
+            if rel.length < 0.5:
+                rel = Vector((2.2, -2.0, 1.6))
+            pobj.location = pivot + Matrix.Rotation(math.radians(95.0), 3, 'Z') @ rel
+            pobj.rotation_euler = (pivot - pobj.location).to_track_quat('-Z', 'Y').to_euler()
         p2 = OUT / 'material_secondary.png'
         scene.render.filepath = str(p2)
         bpy.ops.render.render(write_still=True)
@@ -954,6 +1111,8 @@ def preview(req):
         return dict(
             kind='material_dual_light',
             engine_used='CYCLES',
+            primary_light_name=pobj.name,
+            primary_light_type=pspec.get('light_type', 'SUN'),
             primary_rgb=str(p1),
             secondary_rgb=str(p2),
             long_edge_px=long_edge,

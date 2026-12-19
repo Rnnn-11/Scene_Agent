@@ -26,11 +26,55 @@ def _merge(row, extra, threshold):
     )
 
 
-def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
+def _recompute_row(row, threshold):
+    values = row['per_view'].values()
+    row.update(
+        pixels=sum(values),
+        views=sum(p > 0 for p in values),
+        verified_views=sum(p >= threshold for p in values),
+        status='verified' if (values and max(values) >= threshold) else 'unverified',
+    )
+
+
+def _apply_post_render_gate(cap, *, post_checks: list[dict], dark_scene_expected: bool = False):
+    """Run verify_rendered_frame on every captured RGB frame and exclude black/blown auto frames from verified coverage."""
+    invalid_auto_views: set[str] = set()
+    for cam in cap.cameras:
+        rgb_path = cap.rgb_paths.get(cam.name)
+        if not rgb_path or not Path(rgb_path).is_file():
+            continue
+        is_formal = cam.track is not None or cam.name.startswith('shot_')
+        chk = verify_rendered_frame(
+            Path(rgb_path),
+            camera_name=cam.name,
+            formal=is_formal,
+            dark_scene_expected=dark_scene_expected,
+        )
+        post_checks.append(chk.model_dump())
+        if not is_formal and chk.status == 'capture_failure':
+            invalid_auto_views.add(cam.name)
+
+    if invalid_auto_views:
+        for row in cap.coverage.values():
+            for vname in invalid_auto_views:
+                if vname in row.get('per_view', {}):
+                    row['per_view'][vname] = 0
+            _recompute_row(row, 512)
+            for part in row.get('components', {}).values():
+                for vname in invalid_auto_views:
+                    if vname in part.get('per_view', {}):
+                        part['per_view'][vname] = 0
+                _recompute_row(part, 64)
+    return invalid_auto_views
+
+
+def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float = 0.10):
     def capture(folder, **kwargs):
         for attempt in range(cfg.max_capture_attempts + 1):
             dest = folder if not attempt else folder / f'recapture-{attempt}'
             try:
+                if hasattr(backend, 'precheck_cameras'):
+                    kwargs.setdefault('clip_start', clip_start)
                 return backend.capture_views_and_masks(ws, dest, ir=ir, **kwargs)
             except Failure as exc:
                 if (
@@ -40,7 +84,9 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                     raise
                 write(dest / 'capture-error.json', {'reason': exc.code, 'detail': str(exc)})
 
+    post_checks: list[dict] = []
     cap = capture(out, interior=ir.interior)
+    _apply_post_render_gate(cap, post_checks=post_checks)
     width, height = cfg.blender_capture_size
     total = width * height * len(cap.cameras)
     for attempt in range(cfg.max_capture_attempts):
@@ -65,7 +111,6 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                 c.name = f'focus_{attempt}_{nid}_{i}'
                 built.append(c)
             if hasattr(backend, 'precheck_cameras'):
-                # Append deterministic fallback ring candidates so obstructed default viewpoints can shift cleanly.
                 extra_cands = generate_focus_candidates(
                     ir,
                     nid,
@@ -88,6 +133,7 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                 auto_target_candidates=auto_candidates,
                 width=w,
                 height=h,
+                clip_start=clip_start,
                 max_select_per_target=2,
             )
             write(out / f'precheck-attempt-{attempt}.json', summary.model_dump())
@@ -102,6 +148,7 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                 width=w,
                 height=h,
             )
+            _apply_post_render_gate(extra, post_checks=post_checks)
             total += w * h * len(extra.cameras)
             cap.cameras.extend(extra.cameras)
             cap.rgb_paths.update(extra.rgb_paths)
@@ -114,6 +161,7 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0):
                 for name, part in row['components'].items():
                     _merge(part, more['components'][name], 64)
                     part['coverage_ratio'] = part['pixels'] / total
+    write(out / 'post-render-checks.json', {'checks': post_checks})
     write(out / 'capture-bundle.json', cap.model_dump())
     return cap
 

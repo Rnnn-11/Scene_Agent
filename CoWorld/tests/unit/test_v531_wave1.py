@@ -24,7 +24,10 @@ from PIL import Image
 
 from coworld.backends.base import CameraSpec
 from coworld.backends.blender import BlenderNativeBackend
-from coworld.optimization.transaction import SingleCandidateTransaction
+from coworld.case_import import load_case
+from coworld.cli import parser as cli_parser
+from coworld.optimization.hero_refine import BlindABVerdict
+from coworld.optimization.transaction import SingleCandidateTransaction, recover_commit_intent
 from coworld.scene_records import Acceptance, Region, ScenePlan
 from coworld.v5 import (
     DeterministicInspector,
@@ -37,10 +40,12 @@ from coworld.v5 import (
     WalkthroughRequest,
     make_q0_policy,
     run_v5,
+    score_with_native_scene_v2,
     verify_protocol_alignment,
     verify_rendered_frame,
     verify_scene_v2_scores,
 )
+from coworld.v5.evidence import _apply_post_render_gate
 from coworld.workspace import Failure, read, write
 from coworld.world.ir import ParametricStyle, Prototype, RecursiveNode, WorldIR
 from coworld.world.lookdev import ColorManagementSpec, LightSpec, LookdevSnapshot, SkySpec, default_lookdev
@@ -455,7 +460,7 @@ def test_inspector_camera_precheck_four_edge_cases_and_formal_failure(tmp_path):
     assert summary.formal_failures[0].auto_replaceable is False
     assert any('inside_closed_solid:solid_wall' in r for r in summary.formal_failures[0].reasons)
 
-    # Case A intercepted, Case B valid near-surface closeup accepted (< 0.35m!)
+    # Case A intercepted, Case B valid near-surface closeup accepted (< 0.35m, > clip_start=0.05!)
     sel_wall = selections['solid_wall']
     assert sel_wall.status == 'selected'
     assert sel_wall.selected_camera.name == 'auto_valid_closeup'
@@ -468,11 +473,12 @@ def test_inspector_camera_precheck_four_edge_cases_and_formal_failure(tmp_path):
     assert sel_hollow.status == 'selected'
     assert sel_hollow.selected_precheck.visible_ratio > 0.0
 
-    # Case D transparent occluder marked uncertain rather than silently rejected
+    # Case D transparent occluder marked uncertain AND routed through cheap preview screening!
     sel_glass = selections['behind_glass']
     assert sel_glass.status == 'selected_uncertain_preview'
     assert sel_glass.selected_precheck.status == 'uncertain'
     assert 'transparent_occluder' in sel_glass.selected_precheck.reasons
+    assert sel_glass.cheap_preview_paths and Path(next(iter(sel_glass.cheap_preview_paths.values()))).is_file()
     assert summary.auto_intercepted_invalid == 1
     assert summary.auto_uncertain_for_preview == 1
     assert 'eval_ms' in summary.timings_ms and 'bvh_build_ms' in summary.timings_ms
@@ -869,19 +875,22 @@ def build(instance_spec, collection, root_origin):
     assert state['metrics']['qwen_admission_rate'] is None  # Zero generative visual requests in Q0!
     assert state['deliverable']['status'] == 'reopened'
 
-    # 6c. 3DCodeVerse Scene v2 lock & rubric alignment check
+    # 6c. 3DCodeVerse Scene v2 lock & rubric alignment check (now strictly detects generic deliverable vs canal case!)
     coworld_root = Path(__file__).resolve().parents[2]
-    align = verify_protocol_alignment(
+    mismatch = verify_protocol_alignment(
         coworld_root=coworld_root,
         case_id='scn_hard_canal_town',
         deliverable_dir=Path(state['deliverable']['deliverable_dir']),
+        run_dir=run_dir,
         has_camera_evidence=True,
         has_temporal_evidence=True,
         independent_judge_isolated=True,
     )
-    assert align.locks_match_v531 is True
-    assert align.reopened_scene_present is True
-    assert align.status == 'aligned'
+    assert mismatch.locks_match_v531 is True
+    assert mismatch.reopened_scene_present is True
+    assert mismatch.deliverable_case_bound is False
+    assert mismatch.status == 'misaligned'
+    assert 'deliverable_case_mismatch' in mismatch.gaps
 
     ok_scores, weighted, errs = verify_scene_v2_scores(
         {
@@ -896,3 +905,505 @@ def build(instance_spec, collection, root_origin):
         }
     )
     assert ok_scores and not errs and 0.85 < weighted < 0.90
+
+
+# ---------------------------------------------------------------------------
+# Regression tests directly reproducing ALL 9 Review Findings (P0 + P1)
+# ---------------------------------------------------------------------------
+
+def test_review_p0_1_q0_arm_wires_all_wave1_modules_and_runs_code_refinement(tmp_path):
+    """P0-1: Q0 arm is accepted by CLI, keeps full code refinement with 0 WM, and executes all Wave 1 modules."""
+    args = cli_parser().parse_args(['generate', '--v5', '--ablation', 'Q0', '--run', 'r_q0', '--prompt', 'test'])
+    assert args.ablation == 'Q0'
+
+    plan = _minimal_plan()
+    s4 = default_lookdev().freeze_at_s4()
+    hero_v1 = """
+import bpy
+
+def build(instance_spec, collection, root_origin):
+    anchor = bpy.data.objects.new(instance_spec['id'], None)
+    anchor.parent = root_origin
+    anchor.location = tuple(instance_spec['base'])
+    collection.objects.link(anchor)
+    w, h, d = instance_spec['size']
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    obj = bpy.context.active_object
+    obj.name = instance_spec['id'] + '_body'
+    obj.parent = anchor
+    obj.location = (0.0, h * 0.5, 0.0)
+    obj.scale = (w, h, d)
+    obj['coworld_id'] = instance_spec['id']
+    mat = bpy.data.materials.new('HeroV1')
+    mat.use_nodes = True
+    mat.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.4, 0.4, 0.4, 1.0)
+    obj.data.materials.append(mat)
+    for col in list(obj.users_collection):
+        col.objects.unlink(obj)
+    collection.objects.link(obj)
+    return anchor
+"""
+    hero_v2 = hero_v1.replace('(0.4, 0.4, 0.4, 1.0)', '(0.85, 0.25, 0.2, 1.0)')
+
+    ir = WorldIR(
+        style='photoreal',
+        environment={'lookdev': s4.model_dump()},
+        prototypes=[
+            Prototype(
+                id='hero_tower',
+                authoring_mode='hero_code',
+                category='structure',
+                brief='Refinable test tower',
+                checks=['grounded'],
+            ),
+        ],
+        nodes=[
+            RecursiveNode(
+                id='tower_01',
+                parent='main_zone',
+                region='main_zone',
+                depth=1,
+                layer='core',
+                accessible=True,
+                authoring_mode='hero_code',
+                prototype_id='hero_tower',
+                base=[0.0, 0.0, 0.0],
+                size=[2.0, 3.0, 2.0],
+                support_y=0.0,
+                brief='Test hero tower',
+                checks=['grounded'],
+            ),
+        ],
+    )
+    cfg = V5Config(
+        arm='Q0',
+        blender_capture_size=[128, 96],
+        blender_capture_samples=2,
+        max_capture_attempts=1,
+        max_adaptive_rounds=1,
+    )
+    applied = {'hero': 0}
+
+    def author_hero(packet, cand_ws):
+        assert packet['mode'] == 'code_only' and packet['qwen_reference'] is None
+        applied['hero'] += 1
+        (cand_ws / 'assets/hero_tower.py').write_text(hero_v2, encoding='utf-8')
+
+    def ab_accept(left, right, _meta):
+        # Pick whichever side has higher red channel (hero_v2 is reddish vs neutral gray hero_v1).
+        def red_mean(paths):
+            with Image.open(next(iter(paths.values()))) as img:
+                arr = np.asarray(img.convert('RGB'), dtype=np.float32)
+            return float(arr[..., 0].mean() - arr[..., 2].mean())
+
+        winner = 'A' if red_mean(left) > red_mean(right) else 'B'
+        return BlindABVerdict(
+            winner=winner, accepted=True, gain=0.15, geometry=0.92, material=0.92, spatial=0.92
+        )
+
+    drivers = V5Drivers(
+        plan_fn=lambda prompt, brief, wd, ledger: (plan, ir, _minimal_style()),
+        coarse_hero_fn=lambda cur_ir, cur_plan, p, wd, ledger: {'hero_tower': hero_v1},
+        inspect_fn=lambda cur_ir, cap, wd, ledger: {
+            'hero_tower': {'geometry': 0.65, 'material': 0.60, 'spatial': 0.85, 'issues': ['plain_surface']},
+        },
+        author_hero_fn=author_hero,
+        ab_judge_fn=ab_accept,
+        independent_judge_fn=lambda brief, views, dynamic: {
+            'overall': 0.86,
+            'passed': True,
+            'findings': [{'index': 0, 'passed': True, 'evidence': 'Refined tower verified', 'views': [next(iter(views))]}],
+        },
+        backend_cfg={'size': [128, 96], 'samples': 2},
+    )
+
+    run_dir = tmp_path / 'q0_full_wired'
+    state = run_v5(run_dir, 'a generic test courtyard with a tower', cfg, drivers)
+    assert state['ablation_arm'] == 'Q0'
+    assert state['status'] == 'scored'
+    assert state['metrics']['qwen_admission_rate'] is None
+    assert applied['hero'] >= 1
+    assert len(state['refinement_outcomes']) >= 1
+    assert any(o['accepted'] for o in state['refinement_outcomes'])
+
+    # Verify ALL Wave 1 modules produced real artifacts inside run_dir!
+    assert (run_dir / 'world/lookdev.json').is_file()
+    assert (run_dir / 'world/placement-preflight.json').is_file()
+    assert (run_dir / 'world/snapshots/latest.json').is_file()
+    assert list((run_dir / 'world/snapshots').glob('invalidation-*.json'))
+    assert list((run_dir / 'optimization').rglob('tx-journal.json'))
+    assert (run_dir / 'v531/role-runner-telemetry.json').is_file()
+    rr_tel = read(run_dir / 'v531/role-runner-telemetry.json')
+    assert rr_tel['inspector_llm_calls'] == 0 and rr_tel['generative_wm_requests'] == 0
+    assert (run_dir / 'v531/preview-and-walkthrough.json').is_file()
+    pw = read(run_dir / 'v531/preview-and-walkthrough.json')
+    assert pw['material_preview_cache']['misses'] >= 1
+    assert pw['walkthrough_dedup']['misses'] >= 1
+    assert (run_dir / 'v531/protocol-alignment.json').is_file()
+    assert (run_dir / 'stage2/coarse-capture/post-render-checks.json').is_file()
+
+
+def test_review_p0_2_stale_tx_never_clobbers_committed_workspace_and_crash_recovers(tmp_path):
+    """P0-2: Stale Tx B based on V0 must NOT overwrite Tx A's committed V1, and mid-commit crash recovers."""
+    ws = tmp_path / 'ws'
+    (ws / 'assets').mkdir(parents=True)
+    (ws / 'assets/mod.py').write_text('VAL = "base"\n', encoding='utf-8')
+    rev_store = tmp_path / 'rev.json'
+    write(rev_store, {'revision': 'V0', 'dependencies': {'lookdev': 'L0'}})
+
+    # Open BOTH Tx A and Tx B from V0
+    tx_a = SingleCandidateTransaction(tx_dir=tmp_path / 'txA', committed_ws=ws, revision_store=rev_store)
+    tx_b = SingleCandidateTransaction(tx_dir=tmp_path / 'txB', committed_ws=ws, revision_store=rev_store)
+    tx_a.begin(tx_id='txA', allowed_paths=['assets/mod.py'])
+    tx_b.begin(tx_id='txB', allowed_paths=['assets/mod.py'])
+
+    # Tx A commits V1 ("A")
+    tx_a.apply_step('set_A', lambda c: (c / 'assets/mod.py').write_text('VAL = "A"\n', encoding='utf-8'), complete_for_quality=True)
+    res_a = tx_a.commit(verify_fn=lambda _: (True, 'ok'))
+    assert res_a.status == 'committed'
+    state_after_a = read(rev_store)
+    assert (ws / 'assets/mod.py').read_text() == 'VAL = "A"\n'
+
+    # Tx B (based on V0) tries to commit -> rejected as stale AND MUST NOT clobber ws back to "base"!
+    tx_b.apply_step('set_B', lambda c: (c / 'assets/mod.py').write_text('VAL = "B"\n', encoding='utf-8'), complete_for_quality=True)
+    with pytest.raises(Failure) as exc:
+        tx_b.commit(verify_fn=lambda _: (True, 'ok'))
+    assert exc.value.code == 'stale_revision'
+    assert read(rev_store)['revision'] == state_after_a['revision']
+    assert (ws / 'assets/mod.py').read_text() == 'VAL = "A"\n'
+
+    # Simulated mid-commit crash after backup rename -> recover_commit_intent finishes forward atomically!
+    tx_c = SingleCandidateTransaction(tx_dir=tmp_path / 'txC', committed_ws=ws, revision_store=rev_store)
+    tx_c.begin(tx_id='txC', allowed_paths=['assets/mod.py'])
+    tx_c.apply_step('set_C', lambda c: (c / 'assets/mod.py').write_text('VAL = "C"\n', encoding='utf-8'), complete_for_quality=True)
+    with pytest.raises(RuntimeError, match='simulated_crash_after_backup_rename'):
+        tx_c.commit(verify_fn=lambda _: (True, 'ok'), _simulate_crash_point='after_backup_rename')
+    rec = recover_commit_intent(ws, rev_store)
+    assert rec is not None and rec['action'] == 'completed_swap_forward'
+    assert (ws / 'assets/mod.py').read_text() == 'VAL = "C"\n'
+    assert tx_c.recover_if_crashed().status == 'committed'
+
+
+def test_review_p0_3_protocol_alignment_strict_case_hash_and_native_scene_v2_scorer(tmp_path):
+    """P0-3: Empty inputs cannot pass aligned; load_case() hash matches; native Scene v2 caps/penalties work."""
+    coworld_root = Path(__file__).resolve().parents[2]
+
+    # 1. Missing case & deliverable with 3 booleans True -> MUST NOT return 'aligned'!
+    empty_rep = verify_protocol_alignment(
+        coworld_root=coworld_root,
+        has_camera_evidence=True,
+        has_temporal_evidence=True,
+        independent_judge_isolated=True,
+    )
+    assert empty_rep.status != 'aligned'
+    assert 'missing_case_id' in empty_rep.gaps
+    assert 'missing_deliverable_dir' in empty_rep.gaps
+
+    # 2. Native load_case('scn_hard_canal_town') MUST match canonical hash without double-hashing content_sha256!
+    case = load_case(
+        'scn_hard_canal_town',
+        catalog=coworld_root / 'configs/cases.yaml',
+        repo=coworld_root / 'vendor/3dcodeverse',
+    )
+    case_rep = verify_protocol_alignment(
+        coworld_root=coworld_root,
+        case_id='scn_hard_canal_town',
+        case_entry=case,
+    )
+    assert case_rep.case_hash_verified is True
+    assert case_rep.native_rubric_verified is True
+
+    # 3. Native Scene v2 scorer applies binary defect penalties, caps, floors, and mandatory acceptance!
+    high_scores = {
+        'brief_fidelity': 0.92,
+        'composition_and_camera': 0.90,
+        'lighting_atmosphere': 0.90,
+        'asset_quality_detail': 0.88,
+        'spatial_coherence_scale': 0.92,
+        'materials_shaders_effects': 0.88,
+        'animation_life': 0.85,
+        'technical_cleanliness': 0.94,
+    }
+    clean = score_with_native_scene_v2(
+        coworld_root=coworld_root,
+        scores=high_scores,
+        defects_present={'floating_asset': False},
+        acceptance_results={'must1': True, 'must2': True},
+    )
+    assert clean.passed is True and clean.overall > 0.85
+
+    capped = score_with_native_scene_v2(
+        coworld_root=coworld_root,
+        scores=high_scores,
+        defects_present={'floating_asset': True},
+        acceptance_results={'must1': True, 'must2': True},
+    )
+    assert capped.penalties_total >= 0.10
+    assert capped.overall <= 0.60  # floating_asset cap = 0.60 in pinned scene.yaml!
+    assert capped.passed is False
+
+
+def test_review_p1_4_and_5_clip_sync_black_frame_gate_and_opaque_hashed_wall(tmp_path):
+    """P1-4 & P1-5: 0.075m near-clip blocked; black auto frame excluded from coverage; HASHED opaque wall not transparent."""
+    plan = _minimal_plan()
+    hashed_wall_src = """
+import bpy
+
+def build(instance_spec, collection, root_origin):
+    anchor = bpy.data.objects.new(instance_spec['id'], None)
+    anchor.parent = root_origin
+    anchor.location = tuple(instance_spec['base'])
+    collection.objects.link(anchor)
+    w, h, d = instance_spec['size']
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    obj = bpy.context.active_object
+    obj.name = instance_spec['id'] + '_mesh'
+    obj.parent = anchor
+    obj.location = (0.0, h * 0.5, 0.0)
+    obj.scale = (w, h, d)
+    obj['coworld_id'] = instance_spec['id']
+    mat = bpy.data.materials.new('OpaqueHashedWall')
+    mat.use_nodes = True
+    # Simulate Blender 5.2 default blend_method='HASHED' on an ordinary opaque material!
+    if hasattr(mat, 'blend_method'):
+        mat.blend_method = 'HASHED'
+    obj.data.materials.append(mat)
+    for col in list(obj.users_collection):
+        col.objects.unlink(obj)
+    collection.objects.link(obj)
+    return anchor
+"""
+    ir = WorldIR(
+        style='photoreal',
+        prototypes=[
+            Prototype(id='opaque_wall', authoring_mode='hero_code', category='wall', brief='Opaque wall', checks=['opaque']),
+            Prototype(
+                id='target_box',
+                authoring_mode='parametric',
+                category='prop',
+                brief='Target behind opaque wall',
+                checks=['solid'],
+                parametric=ParametricStyle(archetype='prop_solid'),
+            ),
+        ],
+        nodes=[
+            RecursiveNode(
+                id='wall_01',
+                parent='main_zone',
+                region='main_zone',
+                depth=1,
+                layer='core',
+                accessible=True,
+                authoring_mode='hero_code',
+                prototype_id='opaque_wall',
+                base=[0.0, 0.0, 2.0],
+                size=[5.0, 4.0, 0.4],
+                brief='Opaque wall with HASHED blend_method',
+                checks=['opaque'],
+            ),
+            RecursiveNode(
+                id='tgt_01',
+                parent='main_zone',
+                region='main_zone',
+                depth=1,
+                layer='core',
+                accessible=True,
+                authoring_mode='parametric',
+                prototype_id='target_box',
+                base=[0.0, 0.0, 0.0],
+                size=[1.0, 1.5, 1.0],
+                brief='Target completely occluded by wall_01',
+                checks=['solid'],
+            ),
+        ],
+    )
+    ws = tmp_path / 'ws_clip'
+    backend = BlenderNativeBackend({'size': [128, 96], 'samples': 2})
+    backend.assemble(ir, plan, ws, custom_sources={'opaque_wall': hashed_wall_src})
+
+    inspector = DeterministicInspector(backend)
+    # 1. Camera at 0.075m from wall face (wall face is z=2.2, cam at z=2.275) with default clip_start=0.10 -> INVALID!
+    # 2. Camera looking through opaque HASHED wall at tgt_01 -> INVALID (target_occluded, transparent_ratio=0.0)!
+    _, sels, summary = inspector.precheck_and_select(
+        workspace=ws,
+        out_dir=tmp_path / 'precheck_4_5',
+        ir=ir,
+        auto_target_candidates={
+            'wall_01': [
+                CameraSpec(name='too_close_075', position=[0.0, 1.5, 2.275], target=[0.0, 1.5, 2.0], fov=50.0),
+                CameraSpec(name='safe_220', position=[0.0, 1.5, 2.42], target=[0.0, 1.5, 2.0], fov=50.0),
+            ],
+            'tgt_01': [
+                CameraSpec(name='blocked_by_hashed', position=[0.0, 0.8, 4.0], target=[0.0, 0.8, 0.0], fov=50.0),
+            ],
+        },
+    )
+    assert sels['wall_01'].selected_camera.name == 'safe_220'
+    assert len(sels['wall_01'].rejected_candidates) == 1
+    assert any('near_clip' in r or 'near_plane' in r for r in sels['wall_01'].rejected_candidates[0].reasons)
+
+    assert sels['tgt_01'].status == 'unverified'
+    rej = sels['tgt_01'].rejected_candidates[0]
+    assert rej.transparent_ratio == 0.0
+    assert 'target_occluded' in rej.reasons
+
+    # 3. Post-render black-frame gate zeroes out verified coverage for a black auto frame!
+    black_png = tmp_path / 'black.png'
+    Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8)).save(black_png)
+    from coworld.backends.base import CaptureBundle
+
+    fake_cap = CaptureBundle(
+        backend='blender',
+        capture_mode='exterior',
+        cameras=[CameraSpec(name='focus_0_tgt_01_0', position=[0, 1, 3], target=[0, 1, 0])],
+        rgb_paths={'focus_0_tgt_01_0': str(black_png)},
+        mask_paths={},
+        coverage={
+            'tgt_01': {
+                'per_view': {'focus_0_tgt_01_0': 4000},
+                'pixels': 4000,
+                'views': 1,
+                'coverage_ratio': 0.5,
+                'verified_views': 1,
+                'status': 'verified',
+                'components': {},
+            }
+        },
+        out_dir=str(tmp_path),
+    )
+    checks_log: list[dict] = []
+    invalid_views = _apply_post_render_gate(fake_cap, post_checks=checks_log)
+    assert 'focus_0_tgt_01_0' in invalid_views
+    assert fake_cap.coverage['tgt_01']['status'] == 'unverified'
+    assert fake_cap.coverage['tgt_01']['verified_views'] == 0
+
+
+def test_review_p1_6_material_preview_inherits_primary_light_not_index_0(tmp_path):
+    """P1-6: S6 material preview must select role=='primary' light (even at index 1) and reflect energy changes."""
+    backend = BlenderNativeBackend()
+    fill = LightSpec(name='FillArea', light_type='AREA', role='fill', energy=0.5, location=[2.0, 2.0, 2.0], size_m=2.0)
+    ld_dim = LookdevSnapshot(
+        lights=[fill, LightSpec(name='KeySun', light_type='SUN', role='primary', energy=0.1, rotation_euler=[0.6, 0.1, 0.3])],
+        sky=SkySpec(mode='gradient', color_rgba=[0.1, 0.15, 0.25, 1.0], horizon_rgba=[0.2, 0.18, 0.15, 1.0], strength=0.3),
+        color_management=ColorManagementSpec(view_transform='Standard', exposure=0.0),
+    ).freeze_at_s4()
+    ld_bright = ld_dim.revise(
+        lights=[fill, LightSpec(name='KeySun', light_type='SUN', role='primary', energy=20.0, rotation_euler=[0.6, 0.1, 0.3])],
+    ).freeze_at_s4()
+
+    r_dim = backend.render_material_preview(
+        tmp_path / 'mat_dim',
+        material_spec={'base_color': [0.7, 0.7, 0.7, 1.0], 'roughness': 0.5},
+        lookdev=ld_dim.to_blender_payload(),
+        long_edge_px=96,
+        samples=2,
+    )
+    r_bright = backend.render_material_preview(
+        tmp_path / 'mat_bright',
+        material_spec={'base_color': [0.7, 0.7, 0.7, 1.0], 'roughness': 0.5},
+        lookdev=ld_bright.to_blender_payload(),
+        long_edge_px=96,
+        samples=2,
+    )
+    assert r_dim['primary_light_name'] == 'KeySun' and r_bright['primary_light_name'] == 'KeySun'
+    with Image.open(r_dim['primary_rgb']) as i1, Image.open(r_bright['primary_rgb']) as i2:
+        diff = float(np.abs(np.asarray(i2, dtype=np.float32) - np.asarray(i1, dtype=np.float32)).mean())
+    assert diff > 15.0  # 200x primary light energy change MUST clearly change preview pixels!
+
+
+def test_review_p1_7_placement_vertical_lock_and_45deg_rotated_beam():
+    """P1-7: Never violate support_y via discrete Y search, and allow 10x1 beam at 45 deg inside 8x8 host."""
+    # Error A: obstacle at (0,0,0), support_y=0.0 locked, Y search axis tries to lift to y=1.0 -> MUST NOT solve!
+    prob_a = PlacementProblem(
+        object_id='crate_01',
+        initial_base=[0.0, 0.0, 0.0],
+        size=[1.0, 1.0, 1.0],
+        support_y=0.0,
+        obstacles=[ObstacleBox(id='blocker', base=[0.0, 0.0, 0.0], size=[1.0, 1.0, 1.0])],
+        axes=[SearchAxis(name='y', min_val=0.0, max_val=2.0, step=0.5)],
+    )
+    res_a = solve_placement(prob_a)
+    assert res_a.status != 'SOLVED'
+
+    # Error B: 10x1 beam fits diagonally at 45 deg inside 8x8 host (7.778m <= 8.0m) -> MUST solve, NOT INFEASIBLE!
+    prob_b = PlacementProblem(
+        object_id='long_beam',
+        initial_base=[0.0, 0.0, 0.0],
+        size=[10.0, 0.5, 1.0],
+        initial_yaw=0.0,
+        host_bounds_xz=[-4.0, 4.0, -4.0, 4.0],
+        axes=[SearchAxis(name='yaw', min_val=0.0, max_val=90.0, step=15.0)],
+    )
+    res_b = solve_placement(prob_b)
+    assert res_b.status == 'SOLVED'
+    assert abs(res_b.selected.yaw - 45.0) < 1e-6
+
+
+def test_review_p1_8_walkthrough_dedup_isolates_frames_and_verifies_hash(tmp_path):
+    """P1-8: Same camera_key across frame 1 and frame 2 must not overwrite frame 1; tampering invalidates hit."""
+    dedup = WalkthroughDeduplicator(tmp_path / 'wt')
+    calls = {'n': 0}
+
+    def render_by_frame(reqs: list[WalkthroughRequest], out_dir: Path) -> dict[str, str]:
+        calls['n'] += 1
+        out = {}
+        for r in reqs:
+            p = out_dir / f'{r.camera_key}.png'
+            # Encode frame number into pixel value so we can prove which frame was returned!
+            val = min(255, r.frame * 50)
+            Image.fromarray(np.full((16, 16, 3), val, dtype=np.uint8)).save(p)
+            out[r.camera_key] = str(p)
+        return out
+
+    f1 = WalkthroughRequest(camera_key='cam_main', frame=1, position=[0, 2, 5], target=[0, 1, 0])
+    f2 = WalkthroughRequest(camera_key='cam_main', frame=2, position=[0, 2, 5], target=[0, 1, 0])
+
+    r1 = dedup.resolve_batch(scene_version_hash='s1', lookdev_hash='l1', requests=[f1], render_batch_fn=render_by_frame)
+    r2 = dedup.resolve_batch(scene_version_hash='s1', lookdev_hash='l1', requests=[f2], render_batch_fn=render_by_frame)
+    r1_again = dedup.resolve_batch(scene_version_hash='s1', lookdev_hash='l1', requests=[f1], render_batch_fn=render_by_frame)
+
+    assert calls['n'] == 2  # r1_again was a cache hit
+    assert r1_again['cam_main']['dedup_hit'] is True
+    with Image.open(r1_again['cam_main']['rgb_path']) as im1, Image.open(r2['cam_main']['rgb_path']) as im2:
+        assert int(np.asarray(im1)[0, 0, 0]) == 50   # Frame 1 pixels intact!
+        assert int(np.asarray(im2)[0, 0, 0]) == 100  # Frame 2 pixels intact!
+
+    # Tampering with cached PNG causes hash mismatch -> cache miss and clean re-render!
+    Image.fromarray(np.full((16, 16, 3), 255, dtype=np.uint8)).save(r1_again['cam_main']['rgb_path'])
+    r1_fixed = dedup.resolve_batch(scene_version_hash='s1', lookdev_hash='l1', requests=[f1], render_batch_fn=render_by_frame)
+    assert calls['n'] == 3 and r1_fixed['cam_main']['dedup_hit'] is False
+    with Image.open(r1_fixed['cam_main']['rgb_path']) as im1_fixed:
+        assert int(np.asarray(im1_fixed)[0, 0, 0]) == 50
+
+
+def test_review_p1_9_cross_version_915fa58_stage2_checkpoint_migrates(tmp_path, monkeypatch):
+    """P1-9: Real 915fa58 unbuilt Stage 2 checkpoint (both v5_runner.py + v5_scene.py hashes) resumes cleanly."""
+    from coworld.v5 import pipeline
+    from coworld.workspace import filehash
+
+    cfg = V5Config(arm='C')
+    drivers = V5Drivers(plan_fn=lambda *_: None)
+
+    def prior_915fa58(path):
+        if path.name == 'v5_runner.py':
+            return '5b790455548715bceaf8c90a31ac0058cd32a1b54a12221dfa1beea768c7c2fc'
+        if path.name == 'v5_scene.py':
+            return '44c2ee13507155eaddbd48ef9ad094f89be5d8b48c7606a3a921cd78f779ca1d'
+        return filehash(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pipeline, 'filehash', prior_915fa58)
+        old_state = run_v5(tmp_path, 'legacy stage2 prompt', cfg, drivers, prepare_only=True)
+    old_state['current_stage'] = 'stage2_coarse'
+    old_state['status'] = 'blocked'
+    write(tmp_path / 'v5-state.json', old_state)
+
+    # Unbuilt Stage 2 checkpoint from 915fa58 migrates cleanly!
+    migrated = run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)
+    assert migrated['fingerprint'] != old_state['fingerprint']
+
+    # Post-build stage3_anchor checkpoint from 915fa58 is STILL strictly rejected!
+    old_state['current_stage'] = 'stage3_anchor'
+    write(tmp_path / 'v5-state.json', old_state)
+    with pytest.raises(Failure, match='backend changed'):
+        run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)

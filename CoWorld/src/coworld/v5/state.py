@@ -6,7 +6,7 @@ from pydantic import Field
 
 from ..contracts import Strict
 
-AblationArm = Literal['C', 'D', 'E', 'F', 'G']
+AblationArm = Literal['C', 'D', 'E', 'F', 'G', 'Q0']
 V5Stage = Literal[
     'stage0_intent',
     'stage1_plan',
@@ -22,7 +22,7 @@ V5Stage = Literal[
 
 
 class AblationFlags(Strict):
-    """Exact capability toggles for ablation arms C, D, E, F and G."""
+    """Capability toggles for legacy arms C-G and V5.3.1 Q0 (full code refinement, zero generative vision)."""
 
     arm: AblationArm
     use_global_anchor: bool
@@ -30,6 +30,8 @@ class AblationFlags(Strict):
     use_region_r2e: bool
     use_quality_map_loop: bool
     use_boundary_coordination: bool
+    use_hero_refine: bool = False
+    use_region_refine: bool = False
 
 
 ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
@@ -40,6 +42,18 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_region_r2e=False,
         use_quality_map_loop=False,
         use_boundary_coordination=False,
+        use_hero_refine=False,
+        use_region_refine=False,
+    ),
+    'Q0': AblationFlags(
+        arm='Q0',
+        use_global_anchor=False,
+        use_hero_r2e=False,
+        use_region_r2e=False,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
     ),
     'D': AblationFlags(
         arm='D',
@@ -48,6 +62,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_region_r2e=False,
         use_quality_map_loop=False,
         use_boundary_coordination=False,
+        use_hero_refine=False,
+        use_region_refine=False,
     ),
     'E': AblationFlags(
         arm='E',
@@ -56,6 +72,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_region_r2e=False,
         use_quality_map_loop=False,
         use_boundary_coordination=False,
+        use_hero_refine=True,
+        use_region_refine=False,
     ),
     'F': AblationFlags(
         arm='F',
@@ -64,6 +82,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_region_r2e=True,
         use_quality_map_loop=False,
         use_boundary_coordination=False,
+        use_hero_refine=True,
+        use_region_refine=True,
     ),
     'G': AblationFlags(
         arm='G',
@@ -72,6 +92,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_region_r2e=True,
         use_quality_map_loop=True,
         use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
     ),
 }
 

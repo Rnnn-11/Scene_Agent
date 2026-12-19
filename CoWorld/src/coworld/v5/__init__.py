@@ -13,6 +13,8 @@ from .pipeline import V5Drivers, run_v5
 from .protocol_align import (
     SCENE_V2_WEIGHTS,
     ProtocolAlignmentReport,
+    SceneV2ScoreResult,
+    score_with_native_scene_v2,
     verify_protocol_alignment,
     verify_scene_v2_scores,
 )
@@ -55,6 +57,7 @@ __all__ = [
     'RoleTaskResult',
     'RoleTaskRunner',
     'SCENE_V2_WEIGHTS',
+    'SceneV2ScoreResult',
     'V5Config',
     'V5Drivers',
     'V5Stage',
@@ -64,6 +67,7 @@ __all__ = [
     'generate_focus_candidates',
     'make_q0_policy',
     'run_v5',
+    'score_with_native_scene_v2',
     'verify_protocol_alignment',
     'verify_rendered_frame',
     'verify_scene_v2_scores',

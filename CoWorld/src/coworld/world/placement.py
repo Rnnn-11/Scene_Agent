@@ -5,12 +5,9 @@ Step 2: Exact geometry / ray / BVH clearance & contact check.
 Step 3: Bounded discrete search over approved intervals with fixed step size,
         deterministic axis order, evaluation cap, and tie-breaking by (soft_cost, stable_id).
 
-Explicitly distinguishes:
-- SOLVED: feasible placement verified against all hard constraints.
-- UNRESOLVED: bounded search exhausted without a feasible candidate (returns best delta,
-  tried range, and replan options — never pretends infeasibility is proven).
-- INFEASIBLE: provable constraint contradiction (e.g., empty interval, object larger than
-  available span minus clearance, conflicting locked anchors).
+Explicitly enforces hard vertical locks (support_y / waterline_y) on EVERY candidate,
+and checks rotated projections (including arbitrary allowed yaw angles) before declaring
+INFEASIBLE vs UNRESOLVED.
 """
 
 import itertools
@@ -44,7 +41,6 @@ class SearchAxis(Strict):
         if vals[-1] < self.max_val - 1e-6:
             vals.append(round(self.max_val, 6))
         if self.preferred is not None:
-            # Deterministic order: closest to preferred first, then ascending value.
             vals.sort(key=lambda v: (round(abs(v - self.preferred), 6), v))
         return vals
 
@@ -109,11 +105,15 @@ class PlacementResult(Strict):
     replan_options: list[str] = Field(default_factory=list)
 
 
-def _aabb_bounds(base: list[float], size: list[float], yaw: float) -> tuple[list[float], list[float]]:
-    rad = math.radians(yaw)
+def _rotated_extents_xz(w: float, d: float, yaw_deg: float) -> tuple[float, float]:
+    rad = math.radians(yaw_deg)
     c, s = abs(math.cos(rad)), abs(math.sin(rad))
-    hx = 0.5 * (size[0] * c + size[2] * s)
-    hz = 0.5 * (size[0] * s + size[2] * c)
+    return (w * c + d * s, w * s + d * c)
+
+
+def _aabb_bounds(base: list[float], size: list[float], yaw: float) -> tuple[list[float], list[float]]:
+    ex, ez = _rotated_extents_xz(size[0], size[2], yaw)
+    hx, hz = 0.5 * ex, 0.5 * ez
     return (
         [base[0] - hx, base[1], base[2] - hz],
         [base[0] + hx, base[1] + size[1], base[2] + hz],
@@ -142,24 +142,49 @@ def _check_provable_infeasibility(problem: PlacementProblem) -> str | None:
                 f'_vs_waterline_base={expected_water_base}'
             )
 
+    # Check if an explicit Y axis excludes the locked vertical elevation completely.
+    y_axes = [a for a in problem.axes if a.name == 'y']
+    locked_y = (
+        problem.support_y
+        if problem.support_y is not None
+        else (problem.waterline_y - problem.draft_m if problem.waterline_y is not None else None)
+    )
+    if locked_y is not None and y_axes:
+        for ya in y_axes:
+            if locked_y < ya.min_val - problem.tolerance_m or locked_y > ya.max_val + problem.tolerance_m:
+                return f'y_axis_excludes_locked_elevation:{locked_y:.4f}_outside_[{ya.min_val},{ya.max_val}]'
+
     if problem.host_bounds_xz is not None:
         min_x, max_x, min_z, max_z = problem.host_bounds_xz
         if min_x > max_x or min_z > max_z:
             return 'empty_host_bounds_xz'
-        min_w = min(
-            [problem.size[0]]
-            + [a.min_val for a in problem.axes if a.name == 'width']
-        )
-        min_d = min(
-            [problem.size[2]]
-            + [a.min_val for a in problem.axes if a.name == 'depth']
-        )
-        # Even at optimal 90-deg rotation, minimum footprint cannot fit inside host minus clearance.
+        min_w = min([problem.size[0]] + [a.min_val for a in problem.axes if a.name == 'width'])
+        min_d = min([problem.size[2]] + [a.min_val for a in problem.axes if a.name == 'depth'])
         avail_x = (max_x - min_x) - 2.0 * problem.min_clearance_m
         avail_z = (max_z - min_z) - 2.0 * problem.min_clearance_m
-        can_fit_0 = min_w <= avail_x + problem.tolerance_m and min_d <= avail_z + problem.tolerance_m
-        can_fit_90 = min_d <= avail_x + problem.tolerance_m and min_w <= avail_z + problem.tolerance_m
-        if not (can_fit_0 or can_fit_90):
+        tol = problem.tolerance_m
+        if avail_x < -tol or avail_z < -tol:
+            return f'host_smaller_than_clearance:avail=({avail_x:.3f},{avail_z:.3f})'
+
+        # Check exact allowed yaw angles (supports arbitrary rotations such as 45-degree diagonal beams!).
+        yaw_axes = [a for a in problem.axes if a.name == 'yaw']
+        if yaw_axes:
+            candidate_yaws = [problem.initial_yaw]
+            for ya in yaw_axes:
+                candidate_yaws.extend(ya.values())
+                # Also sample continuous 1-degree steps inside [min_val, max_val] for provability check.
+                lo_deg, hi_deg = ya.min_val, ya.max_val
+                steps = max(1, min(360, int(math.ceil(hi_deg - lo_deg))))
+                for i in range(steps + 1):
+                    candidate_yaws.append(lo_deg + (hi_deg - lo_deg) * i / steps)
+        else:
+            candidate_yaws = [problem.initial_yaw]
+
+        def _fits_at_yaw(deg: float) -> bool:
+            ex, ez = _rotated_extents_xz(min_w, min_d, deg)
+            return ex <= avail_x + tol and ez <= avail_z + tol
+
+        if not any(_fits_at_yaw(deg) for deg in candidate_yaws):
             return (
                 f'object_exceeds_host_span:min_footprint=({min_w:.3f},{min_d:.3f})'
                 f'_avail=({avail_x:.3f},{avail_z:.3f})'
@@ -187,11 +212,7 @@ def solve_placement(
     *,
     exact_evaluator: Callable[[list[float], list[float], float], tuple[bool, float | None, list[str]]] | None = None,
 ) -> PlacementResult:
-    """Run deterministic 3-step spatial placement solver.
-
-    `exact_evaluator` (optional) hooks real Blender ray/BVH evaluation:
-    given (base, size, yaw) -> (passed, min_clearance_m, violation_messages).
-    """
+    """Run deterministic 3-step spatial placement solver."""
     infeasible_reason = _check_provable_infeasibility(problem)
     if infeasible_reason is not None:
         return PlacementResult(
@@ -204,11 +225,20 @@ def solve_placement(
 
     def evaluate(base: list[float], size: list[float], yaw: float) -> PlacementCandidate:
         violations: list[str] = []
+        tol = problem.tolerance_m
+
+        # Re-enforce hard vertical locks on EVERY candidate (analytic & discrete search).
+        if problem.support_y is not None and abs(base[1] - problem.support_y) > tol:
+            violations.append(f'violates_support_y:{base[1]:.4f}!={problem.support_y:.4f}')
+        if problem.waterline_y is not None:
+            expected_y = problem.waterline_y - problem.draft_m
+            if abs(base[1] - expected_y) > tol:
+                violations.append(f'violates_waterline_draft:{base[1]:.4f}!={expected_y:.4f}')
+
         a_min, a_max = _aabb_bounds(base, size, yaw)
         if problem.host_bounds_xz is not None:
             min_x, max_x, min_z, max_z = problem.host_bounds_xz
             c = problem.min_clearance_m
-            tol = problem.tolerance_m
             if a_min[0] < min_x + c - tol or a_max[0] > max_x - c + tol:
                 violations.append('outside_host_x')
             if a_min[2] < min_z + c - tol or a_max[2] > max_z - c + tol:
@@ -221,7 +251,7 @@ def solve_placement(
             b_min, b_max = _aabb_bounds(obs.base, obs.size, 0.0)
             dist = _box_distance(a_min, a_max, b_min, b_max)
             min_dist = dist if min_dist is None else min(min_dist, dist)
-            if dist + problem.tolerance_m < problem.min_clearance_m:
+            if dist + tol < problem.min_clearance_m:
                 violations.append(f'clearance_violation:{obs.id}:{dist:.4f}m')
 
         if exact_evaluator is not None:
@@ -231,7 +261,6 @@ def solve_placement(
             if not ok:
                 violations.extend(bvh_errs or ['exact_bvh_failed'])
 
-        # Soft cost: deviation from preferred values / analytic initial pose.
         soft_cost = 0.0
         for axis in problem.axes:
             pref = axis.preferred

@@ -5,9 +5,11 @@ Implements CoWorld V5.3.1 Section 5.3:
   mutating S4 Lookdev) are cached & reused per (material_family_hash, uv_scale,
   rep_geometry_hash, lookdev_hash) and automatically invalidated on any change.
 - S7 assembly & S8 dressing walkthroughs deduplicate identical (scene_version_hash,
-  camera_key, frame) captures so shared shots are rendered once and reused.
+  lookdev_hash, camera_pose_or_track, frame) captures into immutable per-shot files
+  and verify saved image sha256 on every cache hit (preventing cross-frame overwrites).
 """
 
+import shutil
 from pathlib import Path
 from typing import Callable
 
@@ -26,6 +28,8 @@ class MaterialPreviewEntry(Strict):
     lookdev_hash: str
     primary_rgb: str
     secondary_rgb: str
+    primary_sha256: str = ''
+    secondary_sha256: str = ''
     long_edge_px: int = 512
 
 
@@ -79,7 +83,7 @@ class MaterialPreviewCache:
         render_fn: Callable[[Path], tuple[str, str]],
         long_edge_px: int = 512,
     ) -> tuple[MaterialPreviewEntry, bool]:
-        """Return (entry, cache_hit). Invokes render_fn(out_dir) -> (primary_png, secondary_png) on miss."""
+        """Return (entry, cache_hit). Verifies stored PNG hashes on hit."""
         key = self.make_key(
             family_id=family_id,
             material_hash=material_hash,
@@ -91,7 +95,13 @@ class MaterialPreviewCache:
         raw = index.get(key)
         if raw is not None:
             entry = MaterialPreviewEntry.model_validate(raw)
-            if Path(entry.primary_rgb).is_file() and Path(entry.secondary_rgb).is_file():
+            p1, p2 = Path(entry.primary_rgb), Path(entry.secondary_rgb)
+            if (
+                p1.is_file()
+                and p2.is_file()
+                and (not entry.primary_sha256 or filehash(p1) == entry.primary_sha256)
+                and (not entry.secondary_sha256 or filehash(p2) == entry.secondary_sha256)
+            ):
                 self.hits += 1
                 return entry, True
 
@@ -108,6 +118,8 @@ class MaterialPreviewCache:
             lookdev_hash=lookdev_hash,
             primary_rgb=str(primary_path),
             secondary_rgb=str(secondary_path),
+            primary_sha256=filehash(Path(primary_path)),
+            secondary_sha256=filehash(Path(secondary_path)),
             long_edge_px=long_edge_px,
         )
         index[key] = entry.model_dump()
@@ -131,11 +143,16 @@ class WalkthroughRequest(Strict):
 
 
 class WalkthroughDeduplicator:
-    """Deduplicates identical (scene_version_hash, camera_pose_or_track, frame) captures in S7/S8."""
+    """Deduplicates identical (scene_version_hash, lookdev_hash, camera_pose_or_track, frame) captures.
+
+    Every unique shot is stored under its immutable shot_key filename (`shots/<skey>.png`)
+    and verified against `rgb_sha256` on every cache hit, preventing cross-frame overwrites.
+    """
 
     def __init__(self, cache_dir: Path):
         self.cache_dir = Path(cache_dir).resolve()
         self.index_path = self.cache_dir / 'walkthrough-dedup-index.json'
+        self.shots_dir = self.cache_dir / 'shots'
         self.hits = 0
         self.misses = 0
 
@@ -170,6 +187,13 @@ class WalkthroughDeduplicator:
             )
         )[:20]
 
+    def _valid_cached(self, entry: dict | None) -> bool:
+        if not entry:
+            return False
+        path = Path(entry.get('rgb_path', ''))
+        expected = entry.get('rgb_sha256')
+        return path.is_file() and bool(expected) and filehash(path) == expected
+
     def resolve_batch(
         self,
         *,
@@ -178,7 +202,7 @@ class WalkthroughDeduplicator:
         requests: list[WalkthroughRequest],
         render_batch_fn: Callable[[list[WalkthroughRequest], Path], dict[str, str]],
     ) -> dict[str, dict]:
-        """Deduplicate both within-batch and across-batch requests under the same scene & lookdev version."""
+        """Deduplicate within-batch & across-batch requests with immutable per-shot files & hash checks."""
         index = self._load()
         resolved: dict[str, dict] = {}
         to_render: dict[str, WalkthroughRequest] = {}
@@ -188,30 +212,45 @@ class WalkthroughDeduplicator:
             skey = self.shot_key(scene_version_hash, lookdev_hash, req)
             key_for_req.append((req, skey))
             cached = index.get(skey)
-            if cached and Path(cached['rgb_path']).is_file():
+            if self._valid_cached(cached):
                 self.hits += 1
                 resolved[req.camera_key] = {**cached, 'dedup_hit': True}
             elif skey in to_render:
-                # Duplicate within the exact same batch.
                 self.hits += 1
             else:
                 self.misses += 1
                 to_render[skey] = req
 
         if to_render:
-            batch_list = list(to_render.values())
-            out_dir = self.cache_dir / f'batch_{scene_version_hash[:10]}_{lookdev_hash[:10]}'
-            out_dir.mkdir(parents=True, exist_ok=True)
-            rendered = render_batch_fn(batch_list, out_dir)
+            # Group unique uncached shots into isolated scratch directory per batch so frame N never clobbers frame M.
+            batch_key = digest(canonical(sorted(to_render.keys())))[:12]
+            scratch_dir = self.cache_dir / f'scratch_{batch_key}'
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            self.shots_dir.mkdir(parents=True, exist_ok=True)
+
+            # Give every uncached request a unique camera_key if two different frames share the same camera_key in one batch.
+            dispatched: list[tuple[str, WalkthroughRequest, WalkthroughRequest]] = []
+            used_names: set[str] = set()
             for skey, req in to_render.items():
-                path = rendered[req.camera_key]
+                if req.camera_key in used_names:
+                    unique_req = req.model_copy(update={'camera_key': f'{req.camera_key}_f{req.frame}_{skey[:6]}'})
+                else:
+                    unique_req = req
+                used_names.add(unique_req.camera_key)
+                dispatched.append((skey, req, unique_req))
+
+            rendered = render_batch_fn([u for _, _, u in dispatched], scratch_dir)
+            for skey, req, unique_req in dispatched:
+                src_path = Path(rendered[unique_req.camera_key])
+                immutable_dest = self.shots_dir / f'{skey}.png'
+                shutil.copyfile(src_path, immutable_dest)
                 entry = {
                     'shot_key': skey,
                     'scene_version_hash': scene_version_hash,
                     'lookdev_hash': lookdev_hash,
                     'frame': req.frame,
-                    'rgb_path': str(path),
-                    'rgb_sha256': filehash(Path(path)),
+                    'rgb_path': str(immutable_dest),
+                    'rgb_sha256': filehash(immutable_dest),
                 }
                 index[skey] = entry
             self._save(index)

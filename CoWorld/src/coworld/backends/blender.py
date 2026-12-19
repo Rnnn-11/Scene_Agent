@@ -546,6 +546,7 @@ class BlenderNativeBackend:
         width=None,
         height=None,
         samples=None,
+        clip_start: float = 0.10,
     ):
         ws, out = Path(workspace), Path(out_dir).resolve()
         self._require_blender()
@@ -580,6 +581,7 @@ class BlenderNativeBackend:
             width=width or size[0],
             height=height or size[1],
             samples=samples or self.cfg.get('samples', 6),
+            clip_start=float(clip_start),
         )
         write(out / 'capture-request.json', req)
         data = self._worker('capture', ws, out, req)
@@ -614,6 +616,7 @@ class BlenderNativeBackend:
         camera_specs: list[dict],
         width: int = 256,
         height: int = 192,
+        clip_start: float = 0.10,
     ) -> dict:
         """Run deterministic 0-LLM BVH camera precheck in Blender BEFORE invoking Cycles."""
         ws, out = Path(workspace), Path(out_dir).resolve()
@@ -621,7 +624,12 @@ class BlenderNativeBackend:
         if not (ws / 'scene.blend').is_file():
             raise Failure('missing_deliverable', 'scene.blend')
         self._ensure(ws, ir)
-        req = dict(cameras=camera_specs, width=int(width), height=int(height))
+        req = dict(
+            cameras=camera_specs,
+            width=int(width),
+            height=int(height),
+            clip_start=float(clip_start),
+        )
         write(out / 'precheck-request.json', req)
         return self._worker('precheck', ws, out, req)
 

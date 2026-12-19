@@ -62,6 +62,7 @@ class FocusSelection(Strict):
     selected_cameras: list[CameraSpec] = Field(default_factory=list)
     rejected_candidates: list[CameraPrecheckResult] = Field(default_factory=list)
     selected_precheck: CameraPrecheckResult | None = None
+    cheap_preview_paths: dict[str, str] = Field(default_factory=dict)
 
 
 class InspectorSummary(Strict):
@@ -182,8 +183,9 @@ class DeterministicInspector:
         auto_target_candidates: dict[str, list[CameraSpec]] | None = None,
         width: int = 256,
         height: int = 192,
-        clip_start: float = 0.05,
+        clip_start: float = 0.10,
         max_select_per_target: int = 1,
+        screen_uncertain_with_preview: bool = True,
     ) -> tuple[list[CameraSpec], dict[str, FocusSelection], InspectorSummary]:
         """Screen all formal & auto candidates via Blender BVH precheck BEFORE any Cycles render."""
         formal = list(formal_cameras or [])
@@ -270,16 +272,53 @@ class DeterministicInspector:
             elif uncertain_picks:
                 chosen_slice = uncertain_picks[:max_select_per_target]
                 chosen_cams = [c for c, _ in chosen_slice]
-                uncertain_used += len(chosen_cams)
-                accepted_auto.extend(chosen_cams)
-                selections[target_id] = FocusSelection(
-                    target_id=target_id,
-                    status='selected_uncertain_preview',
-                    selected_camera=chosen_cams[0],
-                    selected_cameras=chosen_cams,
-                    rejected_candidates=rejected,
-                    selected_precheck=chosen_slice[0][1],
-                )
+                preview_paths: dict[str, str] = {}
+                if screen_uncertain_with_preview and hasattr(self.backend, 'render_geometry_preview'):
+                    prev = self.backend.render_geometry_preview(
+                        workspace,
+                        out_dir / f'uncertain-preview-{target_id}',
+                        ir=ir,
+                        cameras=chosen_cams,
+                        width=min(width, 160),
+                        height=min(height, 120),
+                    )
+                    preview_paths = dict(prev.get('image_paths') or {})
+                    # Filter out uncertain cameras whose cheap preview is entirely blank/black.
+                    kept: list[tuple[CameraSpec, CameraPrecheckResult]] = []
+                    for cam, res in chosen_slice:
+                        p = preview_paths.get(cam.name)
+                        if p and Path(p).is_file():
+                            chk = verify_rendered_frame(Path(p), camera_name=cam.name, formal=False)
+                            if chk.status == 'capture_failure':
+                                intercepted += 1
+                                rejected.append(res)
+                                continue
+                        kept.append((cam, res))
+                    chosen_slice = kept
+                    chosen_cams = [c for c, _ in chosen_slice]
+                if chosen_slice:
+                    uncertain_used += len(chosen_cams)
+                    accepted_auto.extend(chosen_cams)
+                    selections[target_id] = FocusSelection(
+                        target_id=target_id,
+                        status='selected_uncertain_preview',
+                        selected_camera=chosen_cams[0],
+                        selected_cameras=chosen_cams,
+                        rejected_candidates=rejected,
+                        selected_precheck=chosen_slice[0][1],
+                        cheap_preview_paths=preview_paths,
+                    )
+                else:
+                    unverified.append(target_id)
+                    selections[target_id] = FocusSelection(
+                        target_id=target_id,
+                        status='unverified',
+                        selected_camera=None,
+                        selected_cameras=[],
+                        rejected_candidates=rejected,
+                        selected_precheck=None,
+                        cheap_preview_paths=preview_paths,
+                    )
             else:
                 unverified.append(target_id)
                 selections[target_id] = FocusSelection(

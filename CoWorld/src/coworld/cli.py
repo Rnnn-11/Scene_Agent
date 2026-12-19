@@ -56,7 +56,7 @@ def parser():
     gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
     versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 native Blender workflow (token-only accounting).")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
-    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G"), default=None, help="V5 ablation arm (default G: Full V5).")
+    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G", "Q0"), default=None, help="V5 ablation arm (default G: Full V5; Q0: full code-only baseline).")
     gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
     gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
     gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
