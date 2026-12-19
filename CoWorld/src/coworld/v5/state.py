@@ -6,7 +6,7 @@ from pydantic import Field
 
 from ..contracts import Strict
 
-AblationArm = Literal['C', 'D', 'E', 'F', 'G', 'Q0']
+AblationArm = Literal['C', 'D', 'E', 'F', 'G', 'Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3']
 V5Stage = Literal[
     'stage0_intent',
     'stage1_plan',
@@ -22,7 +22,7 @@ V5Stage = Literal[
 
 
 class AblationFlags(Strict):
-    """Capability toggles for legacy arms C-G and V5.3.1 Q0 (full code refinement, zero generative vision)."""
+    """Capability toggles for legacy arms C-G and V5.3.1 Q0-Q3 / E0-E3 arms."""
 
     arm: AblationArm
     use_global_anchor: bool
@@ -32,6 +32,9 @@ class AblationFlags(Strict):
     use_boundary_coordination: bool
     use_hero_refine: bool = False
     use_region_refine: bool = False
+    query_policy: Literal['off', 'scheduled', 'active', 'hybrid'] = 'off'
+    allow_image: bool = False
+    allow_video: bool = False
 
 
 ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
@@ -44,6 +47,7 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=False,
         use_hero_refine=False,
         use_region_refine=False,
+        query_policy='off',
     ),
     'Q0': AblationFlags(
         arm='Q0',
@@ -54,6 +58,100 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=True,
         use_hero_refine=True,
         use_region_refine=True,
+        query_policy='off',
+        allow_image=False,
+        allow_video=False,
+    ),
+    'Q1': AblationFlags(
+        arm='Q1',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=False,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='scheduled',
+        allow_image=True,
+        allow_video=False,
+    ),
+    'Q2': AblationFlags(
+        arm='Q2',
+        use_global_anchor=False,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='active',
+        allow_image=True,
+        allow_video=False,
+    ),
+    'Q3': AblationFlags(
+        arm='Q3',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=True,
+        allow_video=False,
+    ),
+    'E0': AblationFlags(
+        arm='E0',
+        use_global_anchor=False,
+        use_hero_r2e=False,
+        use_region_r2e=False,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='off',
+        allow_image=False,
+        allow_video=False,
+    ),
+    'E1': AblationFlags(
+        arm='E1',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=True,
+        allow_video=False,
+    ),
+    'E2': AblationFlags(
+        arm='E2',
+        use_global_anchor=False,
+        use_hero_r2e=False,
+        use_region_r2e=False,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=False,
+        allow_video=True,
+    ),
+    'E3': AblationFlags(
+        arm='E3',
+        use_global_anchor=True,
+        use_hero_r2e=True,
+        use_region_r2e=True,
+        use_quality_map_loop=True,
+        use_boundary_coordination=True,
+        use_hero_refine=True,
+        use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=True,
+        allow_video=True,
     ),
     'D': AblationFlags(
         arm='D',
@@ -64,6 +162,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=False,
         use_hero_refine=False,
         use_region_refine=False,
+        query_policy='hybrid',
+        allow_image=True,
     ),
     'E': AblationFlags(
         arm='E',
@@ -74,6 +174,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=False,
         use_hero_refine=True,
         use_region_refine=False,
+        query_policy='hybrid',
+        allow_image=True,
     ),
     'F': AblationFlags(
         arm='F',
@@ -84,6 +186,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=False,
         use_hero_refine=True,
         use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=True,
     ),
     'G': AblationFlags(
         arm='G',
@@ -94,6 +198,8 @@ ABLATION_PROFILES: dict[AblationArm, AblationFlags] = {
         use_boundary_coordination=True,
         use_hero_refine=True,
         use_region_refine=True,
+        query_policy='hybrid',
+        allow_image=True,
     ),
 }
 
@@ -120,6 +226,10 @@ class V5Config(Strict):
     qwen_python: str | None = None
     qwen_steps: int = Field(default=28, ge=1, le=100)
     qwen_mock: bool = False
+    shared_s3_baseline: str | None = None
+    paired_q_limits: dict | None = None
+    video_backend: Literal['solar_single_gpu', 'worldrender_single_gpu'] | None = None
+    video_mock: bool = False
     external_final: bool = False
     blender_capture_size: list[int] = Field(
         default_factory=lambda: [256, 192], min_length=2, max_length=2

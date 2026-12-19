@@ -56,7 +56,10 @@ def parser():
     gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
     versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 native Blender workflow (token-only accounting).")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
-    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G", "Q0"), default=None, help="V5 ablation arm (default G: Full V5; Q0: full code-only baseline).")
+    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G", "Q0", "Q1", "Q2", "Q3", "E0", "E1", "E2", "E3"), default=None, help="V5/V5.3.1 experiment arm (Q0-Q3 paired main table, E0-E3 modality, or legacy C-G).")
+    gen.add_argument("--shared-s3-baseline", help="Path to frozen neutral S3 baseline directory shared across Q0-Q3.")
+    gen.add_argument("--video-backend", choices=("solar_single_gpu", "worldrender_single_gpu"), default=None, help="Single-GPU local video world model backend.")
+    gen.add_argument("--video-mock", action="store_true", help="Use explicit offline mock video adapter for unit tests.")
     gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
     gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
     gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
@@ -220,6 +223,9 @@ def execute(a):
                 qwen_weights=a.qwen_weights or frozen.get("qwen_weights"),
                 qwen_python=a.qwen_python or frozen.get("qwen_python"),
                 qwen_mock=a.qwen_mock or frozen.get("qwen_mock",False),
+                shared_s3_baseline=a.shared_s3_baseline or frozen.get("shared_s3_baseline"),
+                video_backend=a.video_backend or frozen.get("video_backend"),
+                video_mock=a.video_mock or frozen.get("video_mock", False),
             )
             prompt_text = a.prompt if a.prompt is not None else (case or {}).get("prompt")
             if not a.prepare_only and not a.live:

@@ -152,6 +152,35 @@ class Ledger:
                  model TEXT,effort TEXT,input_tokens INTEGER,cached_input_tokens INTEGER,
                  output_tokens INTEGER,reasoning_tokens INTEGER,total_tokens INTEGER,
                  elapsed_s REAL,status TEXT NOT NULL,updated_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS reference_traces
+                (trace_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,design_id TEXT NOT NULL,
+                 target_node_id TEXT NOT NULL,tx_id TEXT NOT NULL,status TEXT NOT NULL,
+                 payload TEXT NOT NULL,updated_at REAL NOT NULL)""")
+
+    def record_reference_trace(self, trace_id: str, payload: dict):
+        with self.transaction() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO reference_traces
+                   (trace_id,request_id,design_id,target_node_id,tx_id,status,payload,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    trace_id,
+                    str(payload.get("request_id", "")),
+                    str(payload.get("design_id", "")),
+                    str(payload.get("target_node_id", "")),
+                    str(payload.get("tx_id", "")),
+                    str(payload.get("status", "")),
+                    json.dumps(payload, sort_keys=True),
+                    time.time(),
+                ),
+            )
+
+    def list_reference_traces(self) -> list[dict]:
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT payload FROM reference_traces ORDER BY updated_at, trace_id"
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
 
     @contextmanager
     def transaction(self):

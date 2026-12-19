@@ -1,5 +1,18 @@
-"""Multimodal visual guidance, persistent Qwen daemon, honest ReferenceValidator and WorldModel hooks."""
+"""Multimodal visual guidance, persistent Qwen daemon, ReferenceRouter, G2/G3 grounding and single-GPU media."""
+from .grounding import (
+    ProposedDesignDelta,
+    ReferenceAdoptionTrace,
+    ground_design_proposal,
+    record_adoption_trace,
+)
 from .qwen_daemon import QwenDaemonClient
+from .reference_router import (
+    PhaseReadiness,
+    ReferenceReceipt,
+    ReferenceRequest,
+    ReferenceRouter,
+    ScheduledQuerySpec,
+)
 from .reference_validator import (
     AdmissionDecision,
     AdmissionTier,
@@ -9,6 +22,12 @@ from .reference_validator import (
     archive_reference_bundle,
     decide_admission,
     validate_reference,
+)
+from .single_gpu_media import (
+    SingleGPUVideoAdapter,
+    SingleGPUVideoConfig,
+    VideoGenerationReceipt,
+    shared_gpu_device_lock,
 )
 from .visual_guide import (
     GuidanceResult,
@@ -31,16 +50,29 @@ __all__ = [
     'ExplorationFrame',
     'GuidanceResult',
     'NullWorldModelGuide',
+    'PhaseReadiness',
     'PromptSpec',
+    'ProposedDesignDelta',
     'QwenDaemonClient',
+    'ReferenceAdoptionTrace',
+    'ReferenceReceipt',
+    'ReferenceRequest',
+    'ReferenceRouter',
     'ReferenceValidationReport',
+    'ScheduledQuerySpec',
     'SemanticReviewInput',
+    'SingleGPUVideoAdapter',
+    'SingleGPUVideoConfig',
+    'VideoGenerationReceipt',
     'WorldModelGuide',
     'WorldModelResult',
     'archive_reference_bundle',
     'build_four_slot_prompt',
     'check_cross_view_consistency',
     'decide_admission',
+    'ground_design_proposal',
+    'record_adoption_trace',
     'run_visual_guidance',
+    'shared_gpu_device_lock',
     'validate_reference',
 ]

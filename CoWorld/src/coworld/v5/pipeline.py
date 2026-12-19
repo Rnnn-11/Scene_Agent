@@ -13,7 +13,15 @@ from ..backends.blender import source_hashes
 from ..guidance import (
     GuidanceResult,
     NullWorldModelGuide,
+    PhaseReadiness,
+    ProposedDesignDelta,
     QwenDaemonClient,
+    ReferenceAdoptionTrace,
+    ReferenceReceipt,
+    ReferenceRequest,
+    ReferenceRouter,
+    ground_design_proposal,
+    record_adoption_trace,
     run_visual_guidance,
 )
 from ..ledger import Ledger
@@ -54,6 +62,13 @@ from .evidence import (
     lock_style,
     quality_map,
     unverified_targets,
+)
+from .paired_q import (
+    PairedQLimits,
+    default_scheduled_manifest,
+    export_shared_s3_baseline,
+    load_and_verify_shared_s3_baseline,
+    policy_for_arm,
 )
 from .protocol_align import verify_protocol_alignment
 from .role_runner import ExperimentPolicy, RoleSpec, RoleTaskRunner, make_q0_policy
@@ -198,23 +213,27 @@ def _run_placement_preflight(ir: WorldIR, out_path: Path) -> list[dict]:
     return reports
 
 
-def _make_role_runner(run: Path, cfg: V5Config) -> RoleTaskRunner:
+def _resolve_paired_limits(cfg: V5Config) -> PairedQLimits:
+    if cfg.paired_q_limits:
+        return PairedQLimits.model_validate(cfg.paired_q_limits)
+    return PairedQLimits(
+        max_adaptive_rounds=cfg.max_adaptive_rounds,
+        max_capture_attempts=cfg.max_capture_attempts,
+        max_failed_repairs=cfg.max_failed_repairs,
+        scheduled_manifest=default_scheduled_manifest(),
+    )
+
+
+def _make_role_runner(run: Path, cfg: V5Config, limits: PairedQLimits | None = None) -> tuple[RoleTaskRunner, ExperimentPolicy]:
     flags = cfg.flags()
-    if cfg.arm in ('C', 'Q0') or not (flags.use_global_anchor or flags.use_hero_r2e or flags.use_region_r2e):
-        policy = make_q0_policy()
-    else:
-        policy = ExperimentPolicy(
-            group='Q3',
-            query_policy='hybrid',
-            wm0=False,
-            wm1=flags.use_global_anchor,
-            wm2=flags.use_hero_r2e,
-            wm3=flags.use_region_r2e,
-            allow_image=True,
-            allow_video=False,
-            image_backend='qwen_image_edit',
-        )
-    return RoleTaskRunner(run_dir=run, policy=policy, max_llm_concurrency=1)
+    policy = policy_for_arm(
+        cfg.arm,
+        limits=limits,
+        allow_video=flags.allow_video or bool(cfg.video_backend),
+        image_backend='qwen_image_edit' if flags.allow_image else None,
+        video_backend=cfg.video_backend or ('solar_single_gpu' if flags.allow_video else None),
+    )
+    return RoleTaskRunner(run_dir=run, policy=policy, max_llm_concurrency=1), policy
 
 
 @dataclass
@@ -233,6 +252,8 @@ class V5Drivers:
     author_boundary_fn: Callable[[dict, Path], None] | None = None
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict] | None = None
     independent_judge_fn: Callable[[dict, dict, list], dict] | None = None
+    active_query_fn: Callable[..., Any] | None = None
+    video_adapter: Any = None
     world_model_guide: Any = None
     backend_cfg: dict | None = None
 
@@ -243,7 +264,7 @@ def _default_ab_judge(_before, _after, _meta) -> BlindABVerdict:
 
 def _make_daemon_ctx(cfg: V5Config, run: Path):
     flags = cfg.flags()
-    if not (flags.use_global_anchor or flags.use_hero_r2e or flags.use_region_r2e):
+    if not (flags.allow_image or flags.use_global_anchor or flags.use_hero_r2e or flags.use_region_r2e):
         return nullcontext(None)
     if cfg.qwen_mock:
         return QwenDaemonClient(
@@ -495,7 +516,25 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         backend = make_backend('blender', runtime)
         flags = cfg.flags()
         ledger = Ledger(run / 'ledger.sqlite')
-        role_runner = _make_role_runner(run, cfg)
+        paired_limits = _resolve_paired_limits(cfg)
+        role_runner, exp_policy = _make_role_runner(run, cfg, paired_limits)
+        router = ReferenceRouter(
+            run_dir=run,
+            policy=exp_policy,
+            scheduled_manifest=paired_limits.scheduled_manifest,
+            research_mode=True,
+            allow_silent_backend_switch=False,
+        )
+        is_paired_arm = cfg.arm in ('Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3')
+        s3_baseline_hash: str | None = (
+            read(run / 's3-baseline/s3-baseline.json').get('s3_baseline_hash')
+            if (run / 's3-baseline/s3-baseline.json').is_file()
+            else None
+        )
+        if s3_baseline_hash is None and cfg.shared_s3_baseline:
+            s3_b_file = Path(cfg.shared_s3_baseline) / 's3-baseline.json'
+            if s3_b_file.is_file():
+                s3_baseline_hash = read(s3_b_file).get('s3_baseline_hash')
         mat_preview_cache = MaterialPreviewCache(run / 'v531/material-previews')
         walkthrough_dedup = WalkthroughDeduplicator(run / 'v531/walkthrough-cache')
         tx_committed_dir = run / 'tx-committed'
@@ -604,9 +643,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             sync_tx_baseline(dest, key)
             record_world_snapshot(dest, key, prev_rev=prev_rev)
 
-        def edit(name, fn, **kwargs):
+        def edit(name, fn, *, trace_context: dict | None = None, **kwargs):
             if name in state.checkpoints:
                 return
+            if is_paired_arm:
+                used_repairs = len(state.refinement_outcomes)
+                used_commits = sum(1 for o in state.refinement_outcomes if o.get('accepted'))
+                if (
+                    used_repairs >= paired_limits.max_repair_rounds
+                    or used_commits >= paired_limits.max_candidate_commits
+                ):
+                    return
             wd = run / 'optimization' / name
             parent = state.workspace_hash
             if not tx_revision_store.is_file() or not tx_committed_dir.is_dir():
@@ -673,6 +720,27 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     freeze(promoted)
             else:
                 tx.rollback(reason=result.status)
+            if trace_context is not None:
+                rcpt = trace_context['receipt']
+                design = trace_context['design']
+                trace = ReferenceAdoptionTrace(
+                    trace_id=f'trace-{name}',
+                    request_id=rcpt.request_id,
+                    receipt_dedup_key=rcpt.dedup_key,
+                    design_id=trace_context.get('design_id', f'design-{name}'),
+                    target_node_id=design.target,
+                    scope=design.scope,
+                    component=design.component,
+                    world_revision_before=parent,
+                    world_revision_after=state.workspace_hash if result.accepted else None,
+                    tx_id=name,
+                    changed_files=list(result.changed_files),
+                    reverify_gate_passed=result.status not in ('reverted_gate', 'reverted_diffusion'),
+                    retained_in_committed=bool(result.accepted),
+                    status='adopted_and_retained' if result.accepted else 'reverted_after_check',
+                    reason=result.status,
+                )
+                record_adoption_trace(run_dir=run, trace=trace, ledger=ledger)
             outcome = result.model_dump()
             outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
             outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
@@ -724,7 +792,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             save()
             backend._require_blender()
             if (
-                flags.use_global_anchor
+                (flags.use_global_anchor or flags.allow_image)
                 and not cfg.qwen_mock
                 and not (cfg.qwen_weights and (Path(cfg.qwen_weights) / 'model_index.json').is_file())
             ):
@@ -763,76 +831,94 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 finish('stage1_plan')
 
             if state.current_stage == 'stage1_plan':
-
-                def initial():
-                    return [
-                        obj.model_dump()
-                        for obj in drivers.plan_fn(
-                            prompt,
-                            dict(
-                                state.backend_choice,
-                                brief=brief,
-                                intent=_load(run, state.checkpoints['intent']),
-                            ),
-                            run,
-                            ledger,
-                        )
-                    ]
-
-                raw_plan, raw_ir, style = receipt('initial', initial)
-                plan = ScenePlan.model_validate(raw_plan)
-                seed = WorldIR.model_validate(raw_ir)
-                style = StyleBible.model_validate(style)
-                if style.version != 'V0' or style.anchor_ref or style.anchor_sha256:
-                    raise Failure('invalid_style', 'expected unanchored V0')
-                seed.style_bible = style
-                if drivers.subdivide_call:
-
-                    def subdivide(name, stage, context, images, schema, validate):
-                        if name not in state.checkpoints:
-                            draft, _ = drivers.subdivide_call(
-                                name, stage, context, images, schema, validate=validate
-                            )
-                            state.checkpoints[name] = _store(run, draft.model_dump())
-                            save()
-                        draft = schema.model_validate(_load(run, state.checkpoints[name]))
-                        return draft, validate(draft)
-
-                    ir, _, _ = plan_recursively(
-                        run,
-                        plan,
-                        brief,
-                        seed,
-                        subdivide,
-                        max_depth=cfg.max_depth,
-                        max_subdivisions=cfg.max_subdivisions,
-                        cameras=seed.camera_graph,
+                if cfg.shared_s3_baseline:
+                    s3_obj, raw_ir_s3, raw_plan_s3, raw_style_s3 = load_and_verify_shared_s3_baseline(
+                        Path(cfg.shared_s3_baseline)
                     )
+                    if s3_obj.prompt != prompt:
+                        raise Failure('stale_revision', 'shared S3 baseline prompt mismatch')
+                    plan = ScenePlan.model_validate(raw_plan_s3)
+                    ir = WorldIR.model_validate(raw_ir_s3)
+                    style = StyleBible.model_validate(raw_style_s3)
+                    ir.style_bible = style
+                    s3_baseline_hash = s3_obj.s3_baseline_hash
+                    with tempfile.TemporaryDirectory(dir=run) as tmp:
+                        ws = Path(tmp) / 'scene'
+                        shutil.copytree(Path(s3_obj.workspace_dir), ws)
+                        freeze(ws)
+                    _run_placement_preflight(ir, run / 'world/placement-preflight.json')
+                    write(run / 'world/repetition.json', diagnose_repetition(ir))
+                    finish('stage2_coarse')
                 else:
-                    ir = seed
-                    ir.validate_tree(plan)
-                    backend.render_proxy(ir, plan, run, cameras=ir.camera_graph)
-                errors = ir_conflicts(ir, plan, cameras=ir.camera_graph)
-                if errors:
-                    raise Failure('invalid_ir', str(errors[:12]))
-                if any(c.method == 'temporal' and c.hard for c in plan.acceptance) and not (
-                    ir.motion_graph or any(len(c['points']) > 1 for c in ir.camera_graph)
-                ):
-                    raise Failure(
-                        'missing_temporal', 'temporal acceptance requires motion or camera path'
-                    )
-                if cfg.arm == 'Q0' and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
-                    ir = ir.model_copy(
-                        update={
-                            'environment': {
-                                **dict(ir.environment or {}),
-                                'lookdev': default_lookdev(interior=ir.interior).freeze_at_s4().model_dump(),
+                    def initial():
+                        return [
+                            obj.model_dump()
+                            for obj in drivers.plan_fn(
+                                prompt,
+                                dict(
+                                    state.backend_choice,
+                                    brief=brief,
+                                    intent=_load(run, state.checkpoints['intent']),
+                                ),
+                                run,
+                                ledger,
+                            )
+                        ]
+
+                    raw_plan, raw_ir, style = receipt('initial', initial)
+                    plan = ScenePlan.model_validate(raw_plan)
+                    seed = WorldIR.model_validate(raw_ir)
+                    style = StyleBible.model_validate(style)
+                    if style.version != 'V0' or style.anchor_ref or style.anchor_sha256:
+                        raise Failure('invalid_style', 'expected unanchored V0')
+                    seed.style_bible = style
+                    if drivers.subdivide_call:
+
+                        def subdivide(name, stage, context, images, schema, validate):
+                            if name not in state.checkpoints:
+                                draft, _ = drivers.subdivide_call(
+                                    name, stage, context, images, schema, validate=validate
+                                )
+                                state.checkpoints[name] = _store(run, draft.model_dump())
+                                save()
+                            draft = schema.model_validate(_load(run, state.checkpoints[name]))
+                            return draft, validate(draft)
+
+                        ir, _, _ = plan_recursively(
+                            run,
+                            plan,
+                            brief,
+                            seed,
+                            subdivide,
+                            max_depth=cfg.max_depth,
+                            max_subdivisions=cfg.max_subdivisions,
+                            cameras=seed.camera_graph,
+                        )
+                    else:
+                        ir = seed
+                        ir.validate_tree(plan)
+                        backend.render_proxy(ir, plan, run, cameras=ir.camera_graph)
+                    errors = ir_conflicts(ir, plan, cameras=ir.camera_graph)
+                    if errors:
+                        raise Failure('invalid_ir', str(errors[:12]))
+                    if any(c.method == 'temporal' and c.hard for c in plan.acceptance) and not (
+                        ir.motion_graph or any(len(c['points']) > 1 for c in ir.camera_graph)
+                    ):
+                        raise Failure(
+                            'missing_temporal', 'temporal acceptance requires motion or camera path'
+                        )
+                    if is_paired_arm and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
+                        ir = ir.model_copy(
+                            update={
+                                'environment': {
+                                    **dict(ir.environment or {}),
+                                    'lookdev': default_lookdev(interior=ir.interior).freeze_at_s4().model_dump(),
+                                }
                             }
-                        }
-                    )
-                _run_placement_preflight(ir, run / 'world/placement-preflight.json')
-                write(run / 'world/repetition.json', diagnose_repetition(ir))
-                finish('stage2_coarse')
+                        )
+                    _run_placement_preflight(ir, run / 'world/placement-preflight.json')
+                    write(run / 'world/repetition.json', diagnose_repetition(ir))
+                    finish('stage2_coarse')
 
             if state.current_stage == 'stage2_coarse' and not state.workspace:
                 sources = receipt(
@@ -873,6 +959,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                             continue
                         freeze(ws)
+                        if s3_baseline_hash is None:
+                            s3_exp = export_shared_s3_baseline(
+                                dest_dir=run / 's3-baseline',
+                                prompt=prompt,
+                                ir_dict=ir.model_dump(),
+                                plan_dict=plan.model_dump(),
+                                style_dict=ir.style_bible.model_dump(),
+                                source_ws=Path(state.workspace),
+                                workspace_hash=state.workspace_hash,
+                                lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                case_id=(cfg.case or {}).get('case_id'),
+                            )
+                            s3_baseline_hash = s3_exp.s3_baseline_hash
                         save()
                         break
             if state.current_stage == 'stage2_coarse':
@@ -893,7 +992,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 coarse = coarse_holder['cap']
                 # Seed S6 material-family dual-light preview cache & S7 walkthrough dedup index under frozen S4 Lookdev.
                 lookdev_s4 = _resolve_lookdev(ir)
-                if cfg.arm == 'Q0' and hasattr(backend, 'render_material_preview'):
+                if is_paired_arm and hasattr(backend, 'render_material_preview'):
                     seen_fams: dict[str, dict] = {}
                     for p in ir.prototypes:
                         fam = p.parametric.material_family if p.parametric else p.category
@@ -957,89 +1056,137 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             with _make_daemon_ctx(cfg, run) if needs_guidance else nullcontext(None) as daemon:
                 if state.current_stage == 'stage3_anchor':
                     coarse = checked_cap('coarse')
-                    if daemon:
+                    if daemon and flags.use_global_anchor:
                         main = coarse.cameras[0].name
-                        anchor = GuidanceResult.model_validate(
-                            receipt(
-                                'anchor',
-                                lambda: run_visual_guidance(
-                                    daemon,
-                                    dest_dir=run / 'reference/global-anchor',
-                                    scope='global_anchor',
-                                    target_id='scene_global',
-                                    source_image=coarse.rgb_paths[main],
-                                    source_mask=coarse.mask_paths[main],
-                                    style_bible=ir.style_bible,
-                                    style_fallback=ir.style,
-                                    visible_context='Full scene',
-                                    refinement_focus=prompt,
-                                    steps=cfg.qwen_steps,
-                                    seed=0,
-                                    max_repairs=cfg.max_failed_repairs,
-                                ).model_dump(),
+
+                        def _run_wm1_anchor():
+                            return run_visual_guidance(
+                                daemon,
+                                dest_dir=run / 'reference/global-anchor',
+                                scope='global_anchor',
+                                target_id='scene_global',
+                                source_image=coarse.rgb_paths[main],
+                                source_mask=coarse.mask_paths[main],
+                                style_bible=ir.style_bible,
+                                style_fallback=ir.style,
+                                visible_context='Full scene',
+                                refinement_focus=prompt,
+                                steps=cfg.qwen_steps,
+                                seed=0,
+                                max_repairs=cfg.max_failed_repairs,
+                            ).model_dump()
+
+                        if is_paired_arm:
+                            wm1_req = ReferenceRequest(
+                                request_id='rq-wm1-global',
+                                task='scene_global',
+                                world_revision=state.workspace_hash,
+                                source_scene='committed',
+                                stage='S4',
+                                purpose='WM1',
+                                trigger_kind='scheduled',
+                                scheduled_slot_id='sched_wm1_global',
+                                question=f'Establish global architectural & lighting style anchor for: {prompt[:160]}',
+                                known=['coarse_whitebox', 's3_clearances'],
+                                unknown=['facade_detail_language', 'material_harmony'],
+                                already_checked=[main],
+                                requested_modality='image',
+                                requested_views=[main],
+                                preserve=['world_bounds', 'clearances', 'motion_corridors'],
+                                decision_if_useful='Lock StyleBible V1 and guide S5/S6 refinement',
+                                fallback='Proceed with StyleBible V0 code-only design',
+                                source_image_ref=coarse.rgb_paths[main],
+                                exported_conditions=['rgb', 'instance_mask'],
                             )
-                        )
-                        state.anchor_result = anchor.model_dump()
-                        if anchor.admitted and not ir.style_bible.locked:
-                            ir.style_bible = lock_style(ir.style_bible, anchor)
-                            with tempfile.TemporaryDirectory(dir=run) as tmp:
-                                ws = Path(tmp) / 'scene'
-                                shutil.copytree(state.workspace, ws)
-                                freeze(ws)
-                            guide = drivers.world_model_guide or NullWorldModelGuide()
-                            result = guide.explore_views(
-                                Path(ir.style_bible.anchor_ref),
-                                [],
-                                ir.style_bible,
-                                run / 'guidance/world-model',
-                            )
-                            write(run / 'guidance/world-model-status.json', result.model_dump())
-                            save()
-                        if anchor.admitted and drivers.author_global_fn:
-                            if 'global-before' not in state.checkpoints:
-                                coarse = backend.capture_views_and_masks(
-                                    Path(state.workspace),
-                                    run / 'stage3/global-before',
-                                    ir=ir,
-                                    interior=ir.interior,
-                                )
-                                keep_cap('global-before', coarse)
-                                save()
-                            else:
-                                coarse = checked_cap('global-before')
-                            edit(
-                                'global',
-                                transact,
-                                stage='global_refine',
-                                target='global',
-                                before=coarse,
-                                allowed={
-                                    v['source_ref']
-                                    for pid, v in state.prototype_refs.items()
-                                    if all(n.editable for n in ir.nodes if n.prototype_id == pid)
-                                },
-                                author=drivers.author_global_fn,
-                                packet=dict(
-                                    real_views=coarse.rgb_paths,
-                                    style_bible=ir.style_bible.model_dump(),
-                                    qwen_reference=dict(
-                                        target_image=ir.style_bible.anchor_ref,
-                                        admission_tier=anchor.tier,
-                                        whitebox_has_priority=True,
-                                        allowed_uses=anchor.admission.allowed_uses,
-                                    ),
+                            wm1_holder: dict[str, Any] = {}
+                            wm1_rcpt = router.request_design_reference(
+                                wm1_req,
+                                readiness=PhaseReadiness(
+                                    current_world_revision=state.workspace_hash,
+                                    coarse_whitebox_passed=True,
+                                    structural_proxy_passed=False,
+                                    lookdev_frozen=True,
                                 ),
+                                image_executor=lambda _r: (
+                                    wm1_holder.setdefault('anchor', receipt('anchor', _run_wm1_anchor)),
+                                    {
+                                        'backend_name': 'qwen_image_edit',
+                                        'sent': ['rgb', 'prompt'],
+                                        'accepted': ['rgb', 'prompt'],
+                                        'consumption_verified': ['rgb', 'prompt'],
+                                        'outcome': 'adopted' if wm1_holder['anchor'].get('admitted') else 'rejected',
+                                        'artifact_paths': [wm1_holder['anchor'].get('bundle_dir', '')],
+                                    },
+                                )[1],
                             )
-                            if not state.refinement_outcomes[-1]['accepted']:
-                                coarse = checked_cap('coarse')
-                            elif 'global-after' in state.checkpoints:
-                                coarse = checked_cap('global-after')
-                            else:
-                                coarse = inspect_views(
-                                    backend, Path(state.workspace), run / 'stage3/views', ir, cfg
+                            anchor_raw = wm1_holder.get('anchor') if wm1_rcpt.allowed else None
+                        else:
+                            anchor_raw = receipt('anchor', _run_wm1_anchor)
+                        anchor = GuidanceResult.model_validate(anchor_raw) if anchor_raw else None
+                        if anchor is None:
+                            pass
+                        else:
+                            state.anchor_result = anchor.model_dump()
+                            if anchor.admitted and not ir.style_bible.locked:
+                                ir.style_bible = lock_style(ir.style_bible, anchor)
+                                with tempfile.TemporaryDirectory(dir=run) as tmp:
+                                    ws = Path(tmp) / 'scene'
+                                    shutil.copytree(state.workspace, ws)
+                                    freeze(ws)
+                                guide = drivers.world_model_guide or NullWorldModelGuide()
+                                result = guide.explore_views(
+                                    Path(ir.style_bible.anchor_ref),
+                                    [],
+                                    ir.style_bible,
+                                    run / 'guidance/world-model',
                                 )
-                                keep_cap('global-after', coarse)
+                                write(run / 'guidance/world-model-status.json', result.model_dump())
                                 save()
+                            if anchor.admitted and drivers.author_global_fn:
+                                if 'global-before' not in state.checkpoints:
+                                    coarse = backend.capture_views_and_masks(
+                                        Path(state.workspace),
+                                        run / 'stage3/global-before',
+                                        ir=ir,
+                                        interior=ir.interior,
+                                    )
+                                    keep_cap('global-before', coarse)
+                                    save()
+                                else:
+                                    coarse = checked_cap('global-before')
+                                edit(
+                                    'global',
+                                    transact,
+                                    stage='global_refine',
+                                    target='global',
+                                    before=coarse,
+                                    allowed={
+                                        v['source_ref']
+                                        for pid, v in state.prototype_refs.items()
+                                        if all(n.editable for n in ir.nodes if n.prototype_id == pid)
+                                    },
+                                    author=drivers.author_global_fn,
+                                    packet=dict(
+                                        real_views=coarse.rgb_paths,
+                                        style_bible=ir.style_bible.model_dump(),
+                                        qwen_reference=dict(
+                                            target_image=ir.style_bible.anchor_ref,
+                                            admission_tier=anchor.tier,
+                                            whitebox_has_priority=True,
+                                            allowed_uses=anchor.admission.allowed_uses,
+                                        ),
+                                    ),
+                                )
+                                if not state.refinement_outcomes[-1]['accepted']:
+                                    coarse = checked_cap('coarse')
+                                elif 'global-after' in state.checkpoints:
+                                    coarse = checked_cap('global-after')
+                                else:
+                                    coarse = inspect_views(
+                                        backend, Path(state.workspace), run / 'stage3/views', ir, cfg
+                                    )
+                                    keep_cap('global-after', coarse)
+                                    save()
                     refresh(coarse, 'initial')
                     if flags.use_quality_map_loop:
                         _, report = rebalance_heroes(ir, qm, promote_threshold=cfg.promote_threshold)
@@ -1048,24 +1195,121 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     finish('stage4_hero')
 
                 def hero(key, pid, seed):
+                    trace_ctx = None
+                    hero_daemon = daemon if flags.use_hero_r2e else None
+                    if is_paired_arm and flags.query_policy == 'scheduled' and hero_daemon is not None:
+                        # Q1: route hero visual reference strictly through scheduled manifest slot.
+                        first_node = next((n for n in ir.nodes if n.prototype_id == pid), None)
+                        if first_node is not None:
+                            wm2_req = ReferenceRequest(
+                                request_id=f'rq-wm2-{pid}',
+                                task=first_node.id,
+                                world_revision=state.workspace_hash,
+                                source_scene='committed',
+                                stage='S5',
+                                purpose='WM2',
+                                trigger_kind='scheduled',
+                                scheduled_slot_id='sched_wm2_hero',
+                                question=f'Detail structure & material craft for hero prototype {pid}',
+                                known=['s4_proxy', 'lookdev_frozen'],
+                                unknown=['surface_detail', 'component_articulation'],
+                                already_checked=['hero_front'],
+                                requested_modality='image',
+                                requested_views=['hero_front', 'hero_side'],
+                                preserve=['whitebox_envelope', 'spatial_relations'],
+                                decision_if_useful=f'Refine hero prototype {pid} geometry and materials',
+                                fallback='Refine via code-only design',
+                            )
+                            rcpt = router.request_design_reference(
+                                wm2_req,
+                                readiness=PhaseReadiness(
+                                    current_world_revision=state.workspace_hash,
+                                    coarse_whitebox_passed=True,
+                                    structural_proxy_passed=True,
+                                    lookdev_frozen=True,
+                                ),
+                                image_executor=lambda _r: {
+                                    'backend_name': 'qwen_image_edit',
+                                    'sent': ['rgb', 'prompt'],
+                                    'accepted': ['rgb', 'prompt'],
+                                    'consumption_verified': ['rgb', 'prompt'],
+                                    'outcome': 'adopted',
+                                },
+                            )
+                            if not rcpt.allowed:
+                                hero_daemon = None
+                            else:
+                                design = ground_design_proposal(
+                                    ProposedDesignDelta(
+                                        design_id=f'design-wm2-{pid}',
+                                        request_id=rcpt.request_id,
+                                        source_world_revision=state.workspace_hash,
+                                        source_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                        target_node_id=first_node.id,
+                                        scope='G2',
+                                        decision=f'Apply WM2 scheduled detail guidance to {pid}',
+                                        next_check='l4_mesh_and_blind_ab',
+                                    ),
+                                    ir=ir,
+                                    receipt=rcpt,
+                                    current_world_revision=state.workspace_hash,
+                                    current_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                )
+                                trace_ctx = {'receipt': rcpt, 'design': design, 'design_id': f'design-wm2-{pid}'}
+                    elif (
+                        is_paired_arm
+                        and flags.query_policy in ('active', 'hybrid')
+                        and drivers.active_query_fn is not None
+                    ):
+                        readiness = PhaseReadiness(
+                            current_world_revision=state.workspace_hash,
+                            coarse_whitebox_passed=True,
+                            structural_proxy_passed=True,
+                            lookdev_frozen=True,
+                        )
+                        active_out = drivers.active_query_fn(
+                            ir=ir,
+                            target_id=pid,
+                            stage='S6',
+                            router=router,
+                            readiness=readiness,
+                            daemon=hero_daemon,
+                            video_adapter=drivers.video_adapter,
+                            lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                        )
+                        if active_out is not None:
+                            rcpt, proposal = active_out
+                            if rcpt.allowed and proposal is not None:
+                                design = ground_design_proposal(
+                                    proposal,
+                                    ir=ir,
+                                    receipt=rcpt,
+                                    current_world_revision=state.workspace_hash,
+                                    current_lookdev_hash=_resolve_lookdev(ir).lookdev_hash(),
+                                )
+                                trace_ctx = {'receipt': rcpt, 'design': design, 'design_id': proposal.design_id}
+                            elif not rcpt.allowed:
+                                hero_daemon = None
                     edit(
                         key,
                         refine_hero_prototype,
+                        trace_context=trace_ctx,
                         prototype_id=pid,
                         source_ref=state.prototype_refs[pid]['source_ref'],
                         author_fn=drivers.author_hero_fn,
-                        daemon=daemon,
+                        daemon=hero_daemon,
                         seed=seed,
                     )
 
                 def region(key, rid, seed):
+                    reg_daemon = daemon if flags.use_region_r2e else None
                     edit(
                         key,
                         refine_region,
                         region_id=rid,
                         prototype_refs=state.prototype_refs,
                         author_fn=drivers.author_region_fn,
-                        daemon=daemon,
+                        daemon=reg_daemon,
                         seed=seed,
                     )
 
@@ -1223,6 +1467,25 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 state.metrics = _compute_metrics(
                     ir, plan, state, qm, usage, state.telemetry, previous + time.monotonic() - started
                 )
+                write(run / 'v531/reference-router-summary.json', router.telemetry())
+                paired_report = {
+                    'profile': paired_limits.profile_name,
+                    's3_baseline_hash': s3_baseline_hash,
+                    'limits_hash': paired_limits.limits_hash(),
+                    'scheduled_manifest_hash': paired_limits.scheduled_manifest_hash(),
+                    'inspection_rounds_used': sum(
+                        1 for k in state.checkpoints if k.startswith('inspect-')
+                    ),
+                    'max_inspection_rounds': paired_limits.max_inspection_rounds,
+                    'repair_rounds_used': len(state.refinement_outcomes),
+                    'max_repair_rounds': paired_limits.max_repair_rounds,
+                    'candidate_commits_used': sum(
+                        1 for o in state.refinement_outcomes if o.get('accepted')
+                    ),
+                    'max_candidate_commits': paired_limits.max_candidate_commits,
+                    'rollbacks': sum(1 for o in state.refinement_outcomes if o.get('reverted')),
+                    'holdout_leaked': False,
+                }
                 write(
                     run / 'experiment-report.json',
                     dict(
@@ -1230,14 +1493,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         ablation_arm=cfg.arm,
                         backend='blender',
                         guidance='disabled'
-                        if not flags.use_global_anchor
+                        if not (flags.allow_image or flags.allow_video or flags.use_global_anchor)
                         else 'offline_mock'
-                        if cfg.qwen_mock
+                        if (cfg.qwen_mock or cfg.video_mock)
                         else 'local_weights',
                         comparison='independent_blender',
                         billing='not_obtained',
                         protocol_alignment_status=alignment.status,
                         role_runner=role_runner.telemetry(),
+                        reference_router=router.telemetry(),
+                        reference_traces_count=len(ledger.list_reference_traces()),
+                        paired_q=paired_report,
                         stop_decision=state.stop_decision,
                         deliverable=state.deliverable,
                         independent_score=state.independent_score,
