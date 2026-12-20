@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 GIB = 1024**3
@@ -104,8 +105,15 @@ def encode(args, device):
         encoder = render.load_encoder(folder, str(device))
         render.encode_sample(encoder, item, str(tmp))
     with safe_open(str(tmp), framework="pt", device="cpu") as f:
-        if not f.keys() or not json.loads(f.metadata()["omni"]):
+        required = ["prompt_embeds", "target_latents", "observation_0_latents"]
+        if first:
+            required.append("observation_1_latents")
+        if not json.loads(f.metadata()["omni"]):
             raise ValueError("Empty encoded member")
+        for name in required:
+            if name not in f.keys() or not all(f.get_slice(name).get_shape()):
+                raise ValueError(f"Missing or empty encoder output: {name}")
+        print("Verified encoded tensors", required, flush=True)
     tmp.replace(args.member)
 
 
@@ -262,20 +270,51 @@ def decode(args, device):
     tmp.replace(args.out/"render.mp4")
 
 
-def memory():
-    base = Path("/sys/fs/cgroup/memory")
+class Memory(NamedTuple):
+    total: float
+    working: float
+    rss: float
+    pressure: float
+
+    def limit(self, starting=False):
+        limits = (170, 120, 48) if starting else (175, 125, 55)
+        for name, limit in zip(("total", "pressure", "rss"), limits):
+            if getattr(self, name) >= limit:
+                return name
+        return None
+
+
+def memory(base=Path("/sys/fs/cgroup/memory")):
     stats = dict(line.split() for line in (base/"memory.stat").read_text().splitlines())
-    total = int((base/"memory.usage_in_bytes").read_text())/GIB
-    return total, total-int(stats["total_inactive_file"])/GIB, int(stats["total_rss"])/GIB
+    total = int((base/"memory.usage_in_bytes").read_text()) / GIB
+    rss = int(stats["total_rss"]) / GIB
+    inactive = int(stats["total_inactive_file"]) / GIB
+    active = int(stats.get("total_active_file", 0)) / GIB
+    # The traditional working set includes hot checkpoint mappings. Estimate
+    # pressure separately, never discounting tmpfs, dirty or writeback pages.
+    cache = int(stats.get("total_cache", 0)) / GIB
+    shmem = int(stats.get("total_shmem", 0)) / GIB
+    pending = sum(int(stats.get(k, 0)) for k in ("total_dirty", "total_writeback")) / GIB
+    file_estimate = max(0.0, min(active + inactive, cache - shmem) - pending)
+    return Memory(total, max(0.0, total-inactive), rss, max(rss, total-file_estimate))
 
 
 def supervise(args, stage):
     free = int(sp.check_output(["nvidia-smi", "-i", "0", "--query-gpu=memory.free",
                                 "--format=csv,noheader,nounits"], text=True).strip())
-    total, working, rss = memory()
-    print(stage, "free MiB", free, "total/working/rss GiB", total, working, rss, flush=True)
-    if free < 80000 or total >= 170 or working >= 120 or rss >= 48:
-        raise SystemExit("Start refused, check GPU and cgroup memory")
+    if free < 80000:
+        raise SystemExit(f"Start refused: GPU free {free} MiB < 80000")
+    mem = memory()
+    if stage == "encode" and mem.total >= 95 and mem.pressure < 120 and mem.rss < 48:
+        # A cold text encoder can read another 62 GiB. The sampler's mapped
+        # weights are not needed in this process. Keep the raw ceiling intact.
+        print("Before encode: advising release of idle transformer_ref pages", mem, flush=True)
+        advise_cache(args.h3 / "transformer_ref")
+        mem = memory()
+    print(stage, "free MiB", free, "GiB", mem, flush=True)
+    reason = mem.limit(starting=True)
+    if reason:
+        raise SystemExit(f"Start refused: {reason} limit, {mem}")
     cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *sys.argv[1:]]
     env = dict(os.environ, SOLAR_SPLIT_PHASE=stage, SOLAR_SPLIT_OUT=str(args.out),
                CUDA_VISIBLE_DEVICES="0", H3_REF_ROOT=str(args.h3),
@@ -287,12 +326,14 @@ def supervise(args, stage):
     try:
         while p.poll() is None:
             t = time.monotonic()-start
-            total, working, rss = memory()
+            mem = memory()
             if t >= report:
-                print(f"{stage} {t:.0f}s RAM={total:.2f} Working={working:.2f} RSS={rss:.2f}", flush=True)
+                print(f"{stage} {t:.0f}s RAM={mem.total:.2f} Working={mem.working:.2f} "
+                      f"RSS={mem.rss:.2f} Pressure={mem.pressure:.2f}", flush=True)
                 report = t+15
-            if total >= 175 or working >= 125 or rss >= 55 or t >= 7200:
-                raise SystemExit(f"Guard stopped {stage}: {total=}, {working=}, {rss=}, {t=}")
+            reason = mem.limit() or ("timeout" if t >= 7200 else None)
+            if reason:
+                raise SystemExit(f"Guard stopped {stage}: {reason}, {mem}, {t=}")
             time.sleep(0.25)
     finally:
         if p.poll() is None:

@@ -132,9 +132,9 @@ def test_solar_fresh_encode_contract(tmp_path, monkeypatch, use_first):
     if use_first:
         a.first = tmp_path/'anchor.png'
         a.first.write_bytes(b'fixture')
-    observations = []
 
     def sample_of(name, prompt, video, first):
+        observations = []
         assert prompt == a.prompt.read_text() and video == str(a.structure)
         assert first == (str(a.first) if use_first else None)
         observations.append(video)
@@ -151,8 +151,37 @@ def test_solar_fresh_encode_contract(tmp_path, monkeypatch, use_first):
     from contextlib import nullcontext
     monkeypatch.setitem(sys.modules, 'render', SimpleNamespace(
         sample_of=sample_of, load_encoder=lambda *args: args, encode_sample=encode_sample))
-    member = SimpleNamespace(keys=lambda: ['latent'], metadata=lambda: {'omni': '{"frames":158}'})
+    member = SimpleNamespace(
+        keys=lambda: ['prompt_embeds', 'target_latents', 'observation_0_latents', 'observation_1_latents'],
+        get_slice=lambda name: SimpleNamespace(get_shape=lambda: [1, 24]),
+        metadata=lambda: {'omni': '{"frames":158}'},
+    )
     monkeypatch.setitem(sys.modules, 'safetensors', SimpleNamespace(
         safe_open=lambda *args, **kwargs: nullcontext(member)))
     split.encode(a, 'cuda:0')
     assert a.member.read_bytes() == b'encoded'
+    a.member.unlink()
+    member.keys = lambda: ['target_latents', 'observation_0_latents']
+    with pytest.raises(ValueError, match='prompt_embeds'):
+        split.encode(a, 'cuda:0')
+    assert not a.member.exists()
+
+
+def test_solar_hot_weights_and_memory_limits(tmp_path):
+    def read(total, rss, active, inactive, cache, shmem=0, dirty=0, writeback=0):
+        stats = dict(rss=rss, active_file=active, inactive_file=inactive, cache=cache,
+                     shmem=shmem, dirty=dirty, writeback=writeback)
+        (tmp_path/'memory.usage_in_bytes').write_text(str(int(total*split.GIB)))
+        (tmp_path/'memory.stat').write_text(''.join(
+            f'total_{k} {int(v*split.GIB)}\n' for k, v in stats.items()
+        ))
+        return split.memory(tmp_path)
+
+    mem = read(127.882, 16.096, 89.27, 2.844, 92.114)
+    assert mem.working > 125 and mem.pressure < 40
+    assert mem.limit() is None and mem.limit(starting=True) is None
+    assert read(175, 16, 130, 5, 135).limit() == 'total'
+    assert read(130, 55, 65, 0, 65).limit() == 'rss'
+    assert read(150, 20, 85, 5, 90, shmem=70).limit() == 'pressure'
+    assert read(150, 20, 85, 5, 90, dirty=45, writeback=22).limit() == 'pressure'
+    assert read(170, 20, 85, 5, 90).limit(starting=True) == 'total'
