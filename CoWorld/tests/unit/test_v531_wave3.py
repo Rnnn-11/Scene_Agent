@@ -558,7 +558,10 @@ def test_cross_genre_mountain_observatory_real_blender_with_wave3_extensions(tmp
                 'dome': lambda c: (c / 'assets/observatory_dome.py').write_text(
                     OBSERVATORY_DOME_SRC.replace('0.35', '0.28'), encoding='utf-8'
                 ),
-                'cairn': lambda _c: None,
+                'cairn': lambda c: (c / 'assets/trail_cairn.py').write_text(
+                    (c / 'assets/trail_cairn.py').read_text(encoding='utf-8').replace('#76787a', '#637983'),
+                    encoding='utf-8',
+                ),
             },
             joint_verifier=lambda _c: (True, {'local': True, 'regional': True, 'global': True, 'motion': True}, 'ok'),
         )

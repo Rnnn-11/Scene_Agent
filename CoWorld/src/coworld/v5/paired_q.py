@@ -18,7 +18,7 @@ from typing import Any
 from pydantic import Field
 
 from ..contracts import Strict
-from ..guidance.reference_router import ScheduledQuerySpec
+from ..guidance.reference_router import ReferenceReceipt, ScheduledQuerySpec
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from .role_runner import ExperimentPolicy, make_q0_policy
 
@@ -403,7 +403,7 @@ def audit_holdout_isolation(run_dir: Path) -> dict[str, Any]:
     }
 
 
-def _recompute_receipts_telemetry(run_dir: Path) -> tuple[dict[str, int], int]:
+def _recompute_receipts_telemetry(run_dir: Path) -> tuple[dict[str, int], int, list[dict[str, Any]]]:
     """Recompute router telemetry directly from persisted immutable receipt JSON files on disk."""
     rdir = Path(run_dir).resolve() / 'v531/reference-receipts'
     if not rdir.is_dir():
@@ -418,14 +418,15 @@ def _recompute_receipts_telemetry(run_dir: Path) -> tuple[dict[str, int], int]:
                 'backend_retries': 0,
             },
             0,
+            [],
         )
-    recs = []
+    recs: list[dict[str, Any]] = []
     for fp in sorted(rdir.glob('*.json')):
         if fp.is_file():
             try:
-                recs.append(read(fp))
-            except Exception:
-                continue
+                recs.append(ReferenceReceipt.model_validate(read(fp)).model_dump())
+            except (OSError, TypeError, ValueError):
+                recs.append({'invalid': fp.name})
     return (
         {
             'total_requests': len(recs),
@@ -437,6 +438,7 @@ def _recompute_receipts_telemetry(run_dir: Path) -> tuple[dict[str, int], int]:
             'backend_retries': sum(int(r.get('backend_retries', 0)) for r in recs),
         },
         len(recs),
+        recs,
     )
 
 
@@ -461,7 +463,8 @@ def audit_paired_q_runs(
     require_aligned: bool = True,
 ) -> PairedQAuditReport:
     """Fail-closed audit of Q0-Q3 paired runs: recomputes state, deliverables, scores, receipts & holdout isolation from disk."""
-    from .protocol_align import score_with_native_scene_v2, verify_scene_v2_scores
+    from .evidence import verify_final_evidence
+    from .protocol_align import verify_protocol_alignment
 
     coworld_root = Path(__file__).resolve().parents[3]
     violations: list[str] = []
@@ -471,6 +474,8 @@ def audit_paired_q_runs(
     manifest_hashes: dict[str, str] = {}
     scheduled_counts: dict[str, int] = {}
     resolved_dirs: dict[Path, list[str]] = {}
+    case_identities = set()
+    state_fingerprints: dict[str, list[str]] = {}
     hidden_ok = True
 
     if not arm_run_dirs:
@@ -502,7 +507,16 @@ def audit_paired_q_runs(
         if require_aligned and proto_status != 'aligned':
             violations.append(f'protocol_not_aligned:{arm}:{proto_status}')
 
-        # Ground-truth artifact checks (never approve report-only directories!).
+        # Ground-truth artifact checks (never approve report-only or cloned directories!).
+        cfg_path = rpath / 'v5-config.json'
+        v5_cfg: dict[str, Any] = {}
+        if not cfg_path.is_file():
+            violations.append(f'missing_v5_config:{arm}')
+        else:
+            v5_cfg = read(cfg_path)
+            if v5_cfg.get('arm') != arm:
+                violations.append(f'config_arm_mismatch:{arm}!={v5_cfg.get("arm")}')
+
         state_path = rpath / 'v5-state.json'
         if not state_path.is_file():
             violations.append(f'missing_v5_state:{arm}')
@@ -511,6 +525,11 @@ def audit_paired_q_runs(
             state_data = read(state_path)
             if state_data.get('status') != 'scored' or state_data.get('current_stage') != 'done':
                 violations.append(f'run_not_completed_scored:{arm}:{state_data.get("status")}')
+            if state_data.get('ablation_arm') != arm:
+                violations.append(f'state_arm_mismatch:{arm}!={state_data.get("ablation_arm")}')
+            fp_val = state_data.get('fingerprint')
+            if isinstance(fp_val, str) and fp_val:
+                state_fingerprints.setdefault(fp_val, []).append(arm)
 
         blend_path = rpath / 'deliverable/scene.blend'
         deliv_manifest_path = rpath / 'deliverable/manifest.json'
@@ -523,6 +542,18 @@ def audit_paired_q_runs(
             if (deliv_manifest.get('hashes') or {}).get('scene.blend') != actual_blend_sha:
                 violations.append(f'deliverable_blend_hash_mismatch:{arm}')
 
+        case_path = rpath / 'case.json'
+        case_data = read(case_path) if case_path.is_file() else {}
+        if require_aligned:
+            identity = (case_data.get('case_id'), case_data.get('content_sha256'))
+            case_identities.add(identity)
+            if not all(identity) or v5_cfg.get('case') != case_data:
+                violations.append(f'config_case_mismatch:{arm}')
+            if not state_data.get('fingerprint'):
+                violations.append(f'missing_state_fingerprint:{arm}')
+            manifest = read(deliv_manifest_path) if deliv_manifest_path.is_file() else {}
+            if state_data.get('deliverable') != manifest or rep.get('deliverable') != manifest:
+                violations.append(f'deliverable_state_mismatch:{arm}')
         verdict_path = rpath / 'independent/verdict.json'
         if not verdict_path.is_file():
             violations.append(f'missing_independent_verdict:{arm}')
@@ -530,41 +561,58 @@ def audit_paired_q_runs(
         else:
             verdict_data = read(verdict_path)
             if require_aligned:
-                scores_dict = verdict_data.get('scores')
-                findings = verdict_data.get('findings')
-                if not isinstance(scores_dict, dict):
-                    violations.append(f'missing_verified_scene_v2_score:{arm}')
-                elif not isinstance(findings, list) or not findings:
-                    violations.append(f'missing_mandatory_acceptance_findings:{arm}')
-                else:
-                    ok_s, _, _ = verify_scene_v2_scores(scores_dict)
-                    if not ok_s:
-                        violations.append(f'invalid_scene_v2_scores:{arm}')
-                    else:
-                        recomp = score_with_native_scene_v2(
-                            coworld_root=coworld_root,
-                            scores=scores_dict,
-                            defects_present=verdict_data.get('defects_present'),
-                            acceptance_results={
-                                f'item_{r["index"]}': bool(r.get('passed'))
-                                for r in findings
-                                if isinstance(r, dict) and 'index' in r
-                            },
-                        )
-                        if (
-                            abs(float(verdict_data.get('overall', -1.0)) - recomp.overall) > 1e-4
-                            or bool(verdict_data.get('passed')) != bool(recomp.passed)
-                        ):
-                            violations.append(f'verdict_recompute_mismatch:{arm}')
-                        if actual_blend_sha and verdict_data.get('deliverable_blend_sha256') != actual_blend_sha:
-                            violations.append(f'verdict_deliverable_unbound:{arm}')
+                if verdict_data != state_data.get('independent_score') or verdict_data != rep.get('independent_score'):
+                    violations.append(f'verdict_state_mismatch:{arm}')
+                brief = {key: case_data.get(key, default) for key, default in (
+                    ('prompt', ''), ('must_have', []), ('dimensions_m', {}), ('constraints', {})
+                )}
+                view_ids, temporal_ok, isolated = verify_final_evidence(
+                    rpath, state_data.get('checkpoints') or {}, brief, verdict_data
+                )
+                align = verify_protocol_alignment(
+                    coworld_root=coworld_root,
+                    case_id=case_data.get('case_id') if isinstance(case_data, dict) else None,
+                    case_entry=case_data if isinstance(case_data, dict) else None,
+                    deliverable_dir=rpath / 'deliverable',
+                    run_dir=rpath,
+                    score_record=verdict_data,
+                    verified_view_ids=view_ids,
+                    has_camera_evidence=bool(view_ids),
+                    has_temporal_evidence=temporal_ok,
+                    independent_judge_isolated=isolated,
+                )
+                if align.status != 'aligned':
+                    violations.append(f'protocol_alignment_failed:{arm}:{align.gaps}')
 
         # Recompute router telemetry directly from persisted receipt files on disk!
-        disk_wm, receipt_file_count = _recompute_receipts_telemetry(rpath)
+        disk_wm, receipt_file_count, receipt_rows = _recompute_receipts_telemetry(rpath)
         rep_wm = rep.get('reference_router') or {}
-        for k in ('total_requests', 'scheduled_requests', 'active_requests', 'backend_calls'):
+        for k in disk_wm:
             if int(rep_wm.get(k, 0)) != int(disk_wm[k]):
                 violations.append(f'router_receipt_mismatch:{arm}:{k}:{rep_wm.get(k, 0)}!={disk_wm[k]}')
+        if not allow_offline_mock and any(v5_cfg.get(k) for k in ('qwen_mock', 'video_mock', 'flux_mock')):
+            violations.append(f'offline_mock_config:{arm}')
+        for rrow in receipt_rows:
+            if 'invalid' in rrow:
+                violations.append(f'invalid_receipt:{arm}:{rrow["invalid"]}')
+                continue
+            if not allow_offline_mock and 'mock' in (rrow.get('backend_name') or '').lower():
+                violations.append(f'offline_mock_receipt:{arm}')
+            if require_aligned and rrow['backend_succeeded']:
+                hashes = rrow['artifact_hashes']
+                if (not rrow['backend_called'] or not hashes or not rrow['backend_name']
+                        or any(not Path(path).resolve().is_relative_to(rpath) or not Path(path).is_file()
+                               or filehash(path) != sha for path, sha in hashes.items())):
+                    violations.append(f'unverified_reference_artifacts:{arm}:{rrow["request_id"]}')
+            if rrow.get('group') != arm:
+                violations.append(f'receipt_group_mismatch:{arm}:{rrow.get("group")}')
+        if arm in ('Q1', 'Q3') and not any(
+            row.get('trigger_kind') == 'scheduled' and row.get('allowed')
+            and row.get('backend_called') and row.get('backend_succeeded')
+            and row.get('outcome') in ('adopted', 'partially_adopted', 'rejected')
+            for row in receipt_rows
+        ):
+            violations.append(f'no_completed_scheduled_query:{arm}')
         wm = disk_wm
 
         pq = rep.get('paired_q') or {}
@@ -580,6 +628,49 @@ def audit_paired_q_runs(
             s3_hashes.add(s3_h)
         else:
             violations.append(f'missing_s3_baseline_hash:{arm}')
+
+        # Verify actual on-disk shared S3 baseline integrity & hash match.
+        bdir_str = v5_cfg.get('shared_s3_baseline') if isinstance(v5_cfg, dict) else None
+        bdir = Path(bdir_str) if bdir_str else (rpath / 's3-baseline')
+        if not (bdir / 's3-baseline.json').is_file():
+            violations.append(f'missing_or_invalid_s3_baseline:{arm}')
+        else:
+            try:
+                loaded_s3, _, _, _ = load_and_verify_shared_s3_baseline(bdir)
+                if require_aligned and (loaded_s3.case_id != case_data.get('case_id')
+                                        or loaded_s3.prompt != case_data.get('prompt')):
+                    violations.append(f's3_case_mismatch:{arm}')
+                if s3_h and loaded_s3.s3_baseline_hash != s3_h:
+                    violations.append(f's3_baseline_hash_tampered:{arm}')
+            except Failure as exc:
+                violations.append(f'missing_or_invalid_s3_baseline:{arm}:{exc.code}')
+
+        # Recompute limits_hash & scheduled_manifest_hash from actual v5-config.json on disk.
+        if v5_cfg:
+            try:
+                if v5_cfg.get('paired_q_limits'):
+                    cfg_lim = PairedQLimits.model_validate(v5_cfg['paired_q_limits'])
+                else:
+                    cfg_lim = PairedQLimits(
+                        max_adaptive_rounds=int(v5_cfg.get('max_adaptive_rounds', 12)),
+                        max_capture_attempts=int(v5_cfg.get('max_capture_attempts', 2)),
+                        max_failed_repairs=int(v5_cfg.get('max_failed_repairs', 2)),
+                        scheduled_manifest=default_scheduled_manifest(
+                            modality='video' if v5_cfg.get('arm') == 'E2' else 'image',
+                            include_joint_video=(v5_cfg.get('arm') == 'E3'),
+                        ),
+                    )
+                if require_aligned and any(pq.get(k) != getattr(cfg_lim, k) for k in (
+                    'max_inspection_rounds', 'max_repair_rounds', 'max_candidate_commits'
+                )):
+                    violations.append(f'reported_limits_mismatch:{arm}')
+                if lim_h and cfg_lim.limits_hash() != lim_h:
+                    violations.append(f'paired_q_limits_config_mismatch:{arm}')
+                if man_h and cfg_lim.scheduled_manifest_hash() != man_h:
+                    violations.append(f'scheduled_manifest_config_mismatch:{arm}')
+            except Exception as exc:
+                violations.append(f'invalid_v5_config_limits:{arm}:{exc}')
+
         if lim_h:
             limit_hashes.add(lim_h)
         else:
@@ -588,16 +679,25 @@ def audit_paired_q_runs(
             manifest_hashes[arm] = man_h
         scheduled_counts[arm] = int(wm['scheduled_requests'])
 
-        # Check arm-specific isolation invariants using ground-truth disk receipts.
+        # Check arm-specific isolation & presence invariants using ground-truth disk receipts.
         if arm == 'Q0':
             if wm['backend_calls'] > 0 or wm['total_requests'] > 0 or receipt_file_count > 0:
                 violations.append('q0_has_generative_wm_activity')
             if (rep.get('metrics') or {}).get('qwen_admission_rate') is not None:
                 violations.append('q0_has_qwen_admission_activity')
-        if arm == 'Q1' and wm['active_requests'] > 0:
-            violations.append('q1_has_unauthorized_active_requests')
-        if arm == 'Q2' and wm['scheduled_requests'] > 0:
-            violations.append('q2_has_unauthorized_scheduled_requests')
+        if arm == 'Q1':
+            if wm['active_requests'] > 0:
+                violations.append('q1_has_unauthorized_active_requests')
+            if wm['scheduled_requests'] < 1 or receipt_file_count < 1:
+                violations.append('q1_missing_scheduled_receipts')
+        if arm == 'Q2':
+            if wm['scheduled_requests'] > 0:
+                violations.append('q2_has_unauthorized_scheduled_requests')
+            if guidance_label not in ('disabled', 'not_triggered') and receipt_file_count < 1:
+                violations.append('q2_missing_active_receipts')
+        if arm == 'Q3':
+            if wm['scheduled_requests'] < 1 or receipt_file_count < 1:
+                violations.append('q3_missing_scheduled_receipts')
 
         # Recompute inspection, repair, and commit counts from v5-state.json (falling back to report only if larger!).
         used_insp = max(
@@ -656,7 +756,12 @@ def audit_paired_q_runs(
     for dup_path, dup_arms in sorted(resolved_dirs.items()):
         if len(dup_arms) > 1:
             violations.append(f'duplicate_run_dir_for_arms:{sorted(dup_arms)}')
+    for fp_val, fp_arms in sorted(state_fingerprints.items()):
+        if len(fp_arms) > 1:
+            violations.append(f'duplicate_state_fingerprint:{sorted(fp_arms)}')
 
+    if len(case_identities) > 1:
+        violations.append('paired_case_mismatch')
     if len(s3_hashes) != 1:
         violations.append(f's3_baseline_hash_mismatch:{sorted(s3_hashes)}')
     if len(limit_hashes) != 1:

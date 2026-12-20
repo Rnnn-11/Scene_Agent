@@ -30,6 +30,35 @@ from .visual_calls import (
 )
 
 
+def _changed_members(before, after, node_to_proto, pair):
+    """Require a visible pixel change on each member in matched before/after Blender masks."""
+    import numpy as np
+
+    def pixels(path):
+        with Image.open(path) as image:
+            return np.asarray(image.convert('RGB'), dtype=np.int32)
+
+    def palette(cap):
+        report = read(Path(cap.out_dir) / 'blender-capture.json')
+        return {
+            (r << 16) | (g << 8) | b: node_to_proto.get(report['owners'][component])
+            for component, (r, g, b) in report['id_palette'].items()
+        }
+
+    if before.rgb_paths.keys() != after.rgb_paths.keys():
+        return set()
+    palettes = [palette(before), palette(after)]
+    changed = set()
+    for name, path in before.rgb_paths.items():
+        diff = np.abs(pixels(path) - pixels(after.rgb_paths[name])).max(axis=-1) > 2
+        for cap, owners in zip((before, after), palettes):
+            codes = pixels(cap.mask_paths[name])[diff] @ np.array([65536, 256, 1])
+            for code in np.unique(codes):
+                if owners.get(code) in pair:
+                    changed.add(owners[code])
+    return changed
+
+
 def _record_visual_consumption(run: Path, *, stage: str, attachments: list[dict]) -> None:
     """Append verifiable visual-attachment consumption receipt for Codex calls."""
     if not attachments:
@@ -128,13 +157,61 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 if stage in ('v5_build', 'v5_inspect', 'v5_final') and len(labels) > (
                     8 if stage == 'v5_inspect' else 32
                 ):
-                    tiled, layout = sheets(attachments[: len(labels)], labels, root)
-                    attachments = tiled + attachments[len(labels) :]
+                    n_views = len(labels)
+                    tiled, layout = sheets(attachments[:n_views], labels, root)
+                    n_sheets = len(tiled)
+                    attachments = tiled + attachments[n_views:]
                     payload['view_sheets'] = layout
                     payload['image_instruction'] = (
                         'Each sheet contains original renders in row-major order. '
                         'Use individual view IDs. Ignore empty cells. Any reference stays separate.'
                     )
+                    # P1-7 (R4): Rebuild visual attachment indices AFTER montage tiling so refs point to exact sent indices!
+                    shift = n_views - n_sheets
+                    if isinstance(payload.get('input'), dict):
+                        ctx_copy = json.loads(json.dumps(payload['input']))
+
+                        def _remap_ref(val: Any) -> Any:
+                            if isinstance(val, str) and val.startswith('attachment_'):
+                                tail = val.split('_', 1)[1]
+                                if tail.isdigit():
+                                    idx = int(tail)
+                                    if idx >= n_views:
+                                        return f'attachment_{idx - shift}'
+                            return val
+
+                        if isinstance(ctx_copy.get('visual_attachments'), list):
+                            rebuilt = [
+                                {'role': f'real_view_sheet:{si}', 'index': si}
+                                for si in range(n_sheets)
+                            ]
+                            for entry in ctx_copy['visual_attachments']:
+                                if isinstance(entry, dict) and isinstance(entry.get('index'), int):
+                                    old_i = entry['index']
+                                    if old_i >= n_views:
+                                        rebuilt.append({**entry, 'index': old_i - shift})
+                            ctx_copy['visual_attachments'] = rebuilt
+                        if isinstance(ctx_copy.get('qwen_reference'), dict):
+                            qref = ctx_copy['qwen_reference']
+                            if 'target_image' in qref:
+                                qref['target_image'] = _remap_ref(qref['target_image'])
+                        if isinstance(ctx_copy.get('video_reference'), dict):
+                            vref = ctx_copy['video_reference']
+                            if isinstance(vref.get('attached_frames'), list):
+                                vref['attached_frames'] = [_remap_ref(x) for x in vref['attached_frames']]
+                        if isinstance(ctx_copy.get('material_previews'), dict):
+                            for _fam, m_entry in ctx_copy['material_previews'].items():
+                                if isinstance(m_entry, dict):
+                                    for slot in ('primary_rgb', 'secondary_rgb'):
+                                        if slot in m_entry:
+                                            m_entry[slot] = _remap_ref(m_entry[slot])
+                        payload['input'] = ctx_copy
+                        if isinstance(ctx_copy.get('visual_attachments'), list):
+                            _record_visual_consumption(
+                                run,
+                                stage=f'{stage}_post_tiling',
+                                attachments=ctx_copy['visual_attachments'],
+                            )
                     key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
             for retry in range(1 if once else cfg.max_failed_repairs + 1):
                 log = run / 'calls' / stage / key / str(retry)
@@ -616,63 +693,189 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         )
         return rcpt, proposal
 
-    def diagnose(*, ir, world_revision, committed_ws, diagnoser, backend=None):
-        """Real live counterfactual diagnosis hook (gated strictly by diagnoser.enabled and Blender worker renders)."""
+    def diagnose(*, ir, world_revision, committed_ws, diagnoser, backend=None, quality=None, target_score=0.85):
+        """Real live counterfactual diagnosis hook: negative control + single-variable material edit verified by pixel diff."""
         if not diagnoser.enabled or backend is None:
             return None
+        import re as _re
+
         from ..optimization.counterfactual import (
             DiagnosisTrigger,
             InterventionSpec,
             measure_blender_intervention,
         )
 
+        editable_protos = [
+            p.id
+            for p in ir.prototypes
+            if all(n.editable for n in ir.nodes if n.prototype_id == p.id)
+            and (Path(committed_ws) / f'assets/{p.id}.py').is_file()
+        ]
+        if not editable_protos:
+            return None
+        if quality is not None:
+            eligible = [
+                e for pid, e in quality.entries.items()
+                if pid in editable_protos and e.material.score is not None
+                and e.material.score < target_score and e.evidence_coverage > 0
+                and (e.view_count > 1 or e.failed_repairs)
+            ]
+            if not eligible:
+                return None
+            target = min(eligible, key=lambda e: (e.material.score, -e.requirement_importance, e.target_id))
+            target_pid = target.target_id
+        else:
+            # Explicit standalone diagnostic, without a pipeline inspection.
+            target_pid = max(editable_protos, key=lambda pid: ir.prototype_map()[pid].priority)
+
+        def _mutate_single_material_scalar(diag_copy: Path) -> None:
+            src_path = diag_copy / f'assets/{target_pid}.py'
+            text = src_path.read_text(encoding='utf-8')
+            # Single-variable intervention: shift the first Principled BSDF Base Color or Roughness value.
+            m_color = _re.search(
+                r"(inputs\['Base Color'\]\.default_value\s*=\s*\(\s*)([0-9.]+)(\s*,\s*[0-9.]+\s*,\s*[0-9.]+\s*,\s*[0-9.]+\s*\))",
+                text,
+            )
+            if m_color:
+                old_r = float(m_color.group(2))
+                new_r = 0.92 if old_r < 0.65 else 0.12
+                updated = text[: m_color.start(2)] + f'{new_r:.2f}' + text[m_color.end(2) :]
+                src_path.write_text(updated, encoding='utf-8')
+                return
+            m_rough = _re.search(r"(inputs\['Roughness'\]\.default_value\s*=\s*)([0-9.]+)", text)
+            if m_rough:
+                old_v = float(m_rough.group(2))
+                new_v = 0.15 if old_v > 0.5 else 0.90
+                updated = text[: m_rough.start(2)] + f'{new_v:.2f}' + text[m_rough.end(2) :]
+                src_path.write_text(updated, encoding='utf-8')
+                return
+            # Fallback: append a minimal Principled BSDF Base Color shift wrapper on returned anchor meshes.
+            src_path.write_text(
+                text
+                + "\n\n_cw_orig_build = build\ndef build(instance_spec, collection, root_origin):\n"
+                "    import bpy\n"
+                "    res = _cw_orig_build(instance_spec, collection, root_origin)\n"
+                "    for obj in collection.objects:\n"
+                "        if getattr(obj, 'type', None) == 'MESH' and obj.data.materials:\n"
+                "            mat = obj.data.materials[0]\n"
+                "            if mat and mat.use_nodes and 'Principled BSDF' in mat.node_tree.nodes:\n"
+                "                mat.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.92, 0.18, 0.12, 1.0)\n"
+                "    return res\n",
+                encoding='utf-8',
+            )
+
         trigger = DiagnosisTrigger(
             diagnosis_id=f'diag-{world_revision[:10]}',
-            observation_gap='cross_view_material_or_lighting_bottleneck',
+            observation_gap=f'material_response:{target_pid}',
             affected_views=['overview_main'],
-            is_global_or_cross_view=True,
+            prior_local_repair_failures=target.failed_repairs if quality is not None else 0,
+            is_global_or_cross_view=quality is None or target.view_count > 1,
         )
-        spec = InterventionSpec(
-            intervention_id='int-surface-response',
-            hypothesis='Primary hero material or geometry response limits cross-view realism',
-            variables=['surface_roughness_and_albedo'],
-            frozen_controls=['lookdev', 'world_bounds'],
-            expected_observation='Measurable frame difference under identical frozen Lookdev',
-        )
+        specs = [
+            InterventionSpec(
+                intervention_id='int-negative-control',
+                hypothesis='Verify zero-edit control produces zero pixel change despite PNG metadata jitter',
+                variables=['none_control'],
+                frozen_controls=['lookdev', 'world_bounds', 'assets'],
+                expected_observation='mean_abs_pixel_diff == 0 and visual_changed == False',
+            ),
+            InterventionSpec(
+                intervention_id='int-surface-response',
+                hypothesis=f'Single-variable Base Color / Roughness intervention on {target_pid} changes rendered pixels',
+                variables=[f'{target_pid}.base_color_or_roughness'],
+                frozen_controls=['lookdev', 'world_bounds'],
+                expected_observation='mean_abs_pixel_diff > 0.002 and visual_changed == True',
+            ),
+        ]
 
-        def _eval_diag(diag_copy: Path, _sp: InterventionSpec):
+        control = None
+
+        def _eval_diag(diag_copy: Path, sp: InterventionSpec):
+            nonlocal control
+            is_control = sp.intervention_id == 'int-negative-control'
             before_m, after_m = measure_blender_intervention(
                 backend,
                 diag_copy,
                 ir,
-                run / 'v531/diag-renders' / world_revision[:10],
-                apply_edit_fn=lambda _p: None,
+                run / 'v531/diag-renders' / world_revision[:10] / sp.intervention_id,
+                apply_edit_fn=(lambda _p: None) if is_control else _mutate_single_material_scalar,
             )
-            same = before_m['render_sha256'] == after_m['render_sha256']
-            return before_m, after_m, ('ruled_out' if same else 'supported'), 'blender_worker_measured'
+            changed = bool(after_m.get('visual_changed', False))
+            if is_control:
+                control = (before_m['pixel_sha256'], after_m['mean_abs_pixel_diff'], changed)
+                return (
+                    before_m,
+                    after_m,
+                    'ambiguous' if changed else 'ruled_out',
+                    f'negative_control_pixel_diff={after_m.get("mean_abs_pixel_diff", 0.0)}',
+                )
+            if control is None or control[2] or before_m['pixel_sha256'] != control[0]:
+                return before_m, after_m, 'ambiguous', 'unstable negative control or baseline'
+            excess = after_m['mean_abs_pixel_diff'] - control[1]
+            return (
+                before_m,
+                after_m,
+                ('supported' if excess > 0.002 else 'ambiguous') if changed else 'ruled_out',
+                f'pixel_diff={after_m.get("mean_abs_pixel_diff", 0.0)},frac={after_m.get("changed_pixel_fraction", 0.0)}',
+            )
 
         return diagnoser.run_diagnosis(
             trigger=trigger,
             world_revision=world_revision,
             committed_ws=committed_ws,
-            interventions=[spec],
+            interventions=specs,
             evaluate_intervention_fn=_eval_diag,
         )
 
     def joint_edit(*, ir, world_revision, committed_ws, revision_store, coordinator, backend=None):
-        """Real live multi-object joint transaction hook (gated strictly by coordinator.enabled)."""
-        if not coordinator.enabled:
+        """Real live multi-object joint transaction hook: coupled selection, real views, non-empty check & 4 distinct verifiers."""
+        if not coordinator.enabled or backend is None:
             return None
         from ..optimization.joint_transaction import JointMemberTask, JointTransactionSpec
+        from .inspector import verify_rendered_frame
 
-        editable_protos = [
+        editable_set = {
             p.id
             for p in ir.prototypes
             if all(n.editable for n in ir.nodes if n.prototype_id == p.id)
-        ]
-        if len(editable_protos) < 2:
+        }
+        node_to_proto = {n.id: n.prototype_id for n in ir.nodes if n.prototype_id in editable_set}
+
+        # Select genuinely coupled editable prototypes (spatial_relations first, then same-region neighbors).
+        pair: list[str] = []
+        for rel in ir.spatial_relations:
+            p_sub = node_to_proto.get(rel.subject)
+            p_tgt = node_to_proto.get(rel.target)
+            if p_sub and p_tgt and p_sub != p_tgt:
+                pair = [p_sub, p_tgt]
+                break
+        if len(pair) < 2:
+            by_region: dict[str, list[str]] = {}
+            for n in ir.nodes:
+                if n.prototype_id in editable_set:
+                    lst = by_region.setdefault(n.region, [])
+                    if n.prototype_id not in lst:
+                        lst.append(n.prototype_id)
+            for _rid, pids in sorted(by_region.items()):
+                if len(pids) >= 2:
+                    pair = pids[:2]
+                    break
+        if len(pair) < 2:
             return None
-        pair = editable_protos[:2]
+
+        # Capture real before-edit views so joint authors receive genuine visual attachments.
+        baseline_gate = backend.validate_gates(committed_ws, run / 'v531/joint-before-gates', ir=ir)
+        if not baseline_gate.passed:
+            return None
+        bcap = backend.capture_views_and_masks(committed_ws, run / 'v531/joint-before-views', ir=ir)
+        before_views = dict(bcap.rgb_paths)
+
+        before_bytes = {
+            pid: (Path(committed_ws) / f'assets/{pid}.py').read_bytes()
+            for pid in pair
+            if (Path(committed_ws) / f'assets/{pid}.py').is_file()
+        }
+
         spec = JointTransactionSpec(
             tx_id=f'joint-{world_revision[:10]}',
             parent_owner='scene_root',
@@ -684,8 +887,69 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 )
                 for pid in pair
             ],
-            regression_views=['overview_main'],
+            regression_views=list(before_views.keys()) or ['overview_main'],
         )
+
+        def _verify_four_distinct(cand_ws: Path) -> tuple[bool, dict[str, bool], str]:
+            # 1. local: every participating module genuinely edited and compiles cleanly.
+            local_ok = True
+            for pid in pair:
+                fp = cand_ws / f'assets/{pid}.py'
+                if not fp.is_file():
+                    local_ok = False
+                    break
+                data = fp.read_bytes()
+                if pid in before_bytes and data == before_bytes[pid]:
+                    local_ok = False
+                    break
+                try:
+                    compile(data.decode('utf-8'), str(fp), 'exec')
+                except SyntaxError:
+                    local_ok = False
+                    break
+
+            # 2. regional: Blender reopen + spatial/clearance gates pass.
+            gate = backend.validate_gates(cand_ws, run / 'v531/joint-gates', ir=ir)
+            regional_ok = bool(gate.passed)
+
+            # 3. global: real post-edit views are readable and coupled nodes stay visible.
+            global_ok = False
+            if regional_ok:
+                acap = backend.capture_views_and_masks(
+                    cand_ws, run / 'v531/joint-after-views', ir=ir, cameras=bcap.cameras
+                )
+                frame_ok = bool(acap.rgb_paths) and all(
+                    verify_rendered_frame(Path(vp), camera_name=vn, formal=True).status
+                    not in ('scene_defect', 'capture_failure')
+                    for vn, vp in acap.rgb_paths.items()
+                )
+                coupled_nodes = [n.id for n in ir.nodes if n.prototype_id in pair]
+                vis_ok = all(
+                    (acap.coverage.get(nid) or {}).get('pixels', 0) > 0 for nid in coupled_nodes
+                ) if coupled_nodes else True
+                global_ok = frame_ok and vis_ok and _changed_members(bcap, acap, node_to_proto, pair) == set(pair)
+
+            # 4. motion: temporal samples exist and cameras/motions remain valid.
+            def tracks(report):
+                data = report.checks['blender_reopen_and_bvh']
+                return [
+                    (sample['frame'], sample['cameras'], sample['motion'])
+                    for sample in data['samples']
+                ]
+
+            samples = tracks(gate)
+            motion_ok = bool(samples) and samples == tracks(baseline_gate)
+
+            checks = {
+                'local': local_ok,
+                'regional': regional_ok,
+                'global': global_ok,
+                'motion': motion_ok,
+            }
+            all_ok = all(checks.values())
+            msg = 'four_distinct_joint_checks_passed' if all_ok else f'joint_check_failed:{checks}:{gate.errors}'
+            return all_ok, checks, msg
+
         return coordinator.execute_joint(
             spec=spec,
             committed_ws=committed_ws,
@@ -695,7 +959,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     lambda cand_ws, p_id=pid: author(
                         {
                             'allowed_paths': [f'assets/{p_id}.py'],
-                            'real_views': {},
+                            'real_views': before_views,
                             'mode': 'code_only',
                             'joint_partner': [x for x in pair if x != p_id],
                         },
@@ -704,22 +968,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 )
                 for pid in pair
             },
-            joint_verifier=lambda cand_ws: (
-                (True, {'local': True, 'regional': True, 'global': True, 'motion': True}, 'verified')
-                if backend is None
-                else (
-                    lambda g: (
-                        g.passed,
-                        {
-                            'local': g.passed,
-                            'regional': g.passed,
-                            'global': g.passed,
-                            'motion': g.passed,
-                        },
-                        str(g.errors) if not g.passed else 'blender_gates_passed',
-                    )
-                )(backend.validate_gates(cand_ws, run / 'v531/joint-gates', ir=ir))
-            ),
+            joint_verifier=_verify_four_distinct,
         )
 
     return V5Drivers(

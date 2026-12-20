@@ -1,17 +1,18 @@
 """Reopened scene evidence. Model responses never supply mask measurements."""
 
+import json
 import math
 import tempfile
 from pathlib import Path
 
 from PIL import Image
-from pydantic import Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ..backends import build_inspection_cameras
 from ..contracts import Strict
 from ..optimization import QualityEntry, QualityMap
 from ..optimization.hero_refine import anonymous_views
-from ..workspace import Failure, filehash, write
+from ..workspace import Failure, canonical, digest, filehash, read, write
 from .inspector import DeterministicInspector, generate_focus_candidates, verify_rendered_frame
 
 
@@ -251,7 +252,12 @@ class Finding(Strict):
     views: list[str] = Field(min_length=1)
 
 
-class SceneV2DimensionScores(Strict):
+class _RubricFields(BaseModel):
+    # Keys go straight to the native scorer. Version metadata belongs only on the outer verdict.
+    model_config = Strict.model_config
+
+
+class SceneV2DimensionScores(_RubricFields):
     """Official 3DCodeVerse Scene v2 eight-dimension rubric scores (all required, 0..1)."""
 
     brief_fidelity: float = Field(ge=0.0, le=1.0)
@@ -264,6 +270,31 @@ class SceneV2DimensionScores(Strict):
     technical_cleanliness: float = Field(ge=0.0, le=1.0)
 
 
+class SceneV2DefectsPresent(_RubricFields):
+    """All 20 official 3DCodeVerse Scene v2 binary defect flags from pinned scene.yaml (extra keys forbidden)."""
+
+    wrong_place: bool
+    camera_unusable: bool
+    unlit_or_blown: bool
+    floating_asset: bool
+    sunken_asset: bool
+    interpenetration: bool
+    wrong_scale: bool
+    hard_edged_particles: bool
+    missing_planned_element: bool
+    hero_misplaced: bool
+    empty_zone: bool
+    placeholder_material: bool
+    nothing_moves: bool
+    world_edge_visible: bool
+    flat_ground: bool
+    monotonous_vegetation: bool
+    empty_midground: bool
+    diorama_look: bool
+    undressed_scene: bool
+    thin_atmosphere: bool
+
+
 class Verdict(Strict):
     overall: float = Field(ge=0.0, le=1.0)
     passed: bool
@@ -274,12 +305,12 @@ class Verdict(Strict):
 
 
 class SceneV2Verdict(Strict):
-    """Strict V5.3.1 final judge schema requiring all eight 3DCodeVerse Scene v2 dimensions & binary defects."""
+    """Strict V5.3.1 final judge schema requiring all 8 Scene v2 dimensions & all 20 official scene.yaml defects."""
 
     overall: float = Field(ge=0.0, le=1.0)
     passed: bool
     scores: SceneV2DimensionScores
-    defects_present: dict[str, bool]
+    defects_present: SceneV2DefectsPresent
     findings: list[Finding] = Field(min_length=1)
     motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
 
@@ -343,7 +374,7 @@ def judge_final(
                 s2 = score_with_native_scene_v2(
                     coworld_root=root,
                     scores=scores_dict,
-                    defects_present=verdict.defects_present,
+                    defects_present=dumped.get('defects_present'),
                     acceptance_results={f'item_{r.index}': r.passed for r in rows},
                 )
             except (ValueError, FileNotFoundError) as exc:
@@ -364,3 +395,75 @@ def validate_verdict(verdict, brief, views):
     if verdict.passed and not all(r.passed for r in rows):
         raise Failure('invalid_score', 'failed mandatory item')
     return verdict
+
+def verify_final_evidence(run, checkpoints, brief, score):
+    """Replay the anonymous judge inputs from immutable Blender evidence, without invoking a model."""
+    from ..backends import CaptureBundle
+    from .visual_calls import sheets
+
+    def checkpoint(name):
+        key = checkpoints[name]
+        data = read(run / 'receipts' / f'{key}.json')
+        if digest(canonical(data)) != key:
+            raise ValueError(f'changed {name} checkpoint')
+        return data
+
+    def replay(original, views, temporal):
+        # Reconstruct the exact attachments sent to the isolated judge, including large tiled atlases.
+        images = [Path(v) for v in views.values()]
+        layout = None
+        if len(images) > 32:
+            images, layout = sheets(images, list(views), images[0].parent)
+        hashes = [filehash(image) for image in images]
+        expected = dict(brief=original, views=list(views), temporal=temporal)
+        for path in sorted((run / 'calls/v5_final').rglob('receipt.json')):
+            log = path.parent
+            invocation = read(log / 'invocation.json')
+            receipt = read(path)
+            prompt = (log / 'prompt.txt').read_text()
+            payload = json.loads(prompt.rsplit('\n', 1)[-1])
+            if (invocation.get('stage') == 'v5_final' and invocation.get('status') == 'succeeded'
+                    and invocation.get('shell_tool') is False and invocation.get('key') == receipt['key']
+                    and invocation.get('image_sha256') == hashes
+                    and invocation.get('prompt_sha256') == digest(prompt.encode())
+                    and payload.get('input') == expected and payload.get('view_sheets') == layout
+                    and receipt['result_sha256'] == filehash(log / 'result.json')):
+                raw = read(log / 'result.json')
+                raw = json.loads(raw) if isinstance(raw, str) else raw
+                try:
+                    verdict = SceneV2Verdict.model_validate(raw)
+                    validate_verdict(verdict, brief, views)
+                except (ValueError, Failure):
+                    continue
+                if all(verdict.model_dump()[key] == score.get(key) for key in ('findings', 'scores', 'defects_present')):
+                    return raw
+        raise ValueError('missing matching independent invocation')
+
+    labels, temporal_ok = set(), False
+    try:
+        atlas = checkpoint('atlas')
+        cap = CaptureBundle.model_validate(atlas['capture'])
+        if not cap.cameras or not cap.rgb_paths or cap.backend != 'blender':
+            return labels, False, False
+        if not set(cap.rgb_paths).issubset({c.name for c in cap.cameras}):
+            return labels, False, False
+        for path in (*cap.rgb_paths.values(), *cap.mask_paths.values()):
+            if not Path(path).resolve().is_relative_to(run / 'atlas') or filehash(path) != atlas['hashes'][path]:
+                return labels, False, False
+        labels = {f'view_{i:03d}' for i in range(len(cap.rgb_paths))}
+        samples = checkpoint('samples')
+        gate = read(run / 'stage6/final-gates/v5-gates.json')
+        temporal_ok = bool(samples and gate['passed'] and samples == read(run / 'atlas/temporal.json')
+                           and samples == gate['checks']['blender_reopen_and_bvh']['samples']
+                           and all(type(x['frame']) is int and isinstance(x['motion'], dict)
+                                   and isinstance(x['cameras'], dict) for x in samples))
+        if not temporal_ok or not score or checkpoint('verdict') != score:
+            return labels, temporal_ok, False
+        expected_score = judge_final(
+            replay, brief, cap, samples, require_scene_v2=True,
+            deliverable_blend_sha256=filehash(run / 'deliverable/scene.blend'),
+            case_sha256=read(run / 'case.json')['content_sha256'],
+        )
+        return labels, temporal_ok, expected_score == score
+    except (Failure, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return labels, temporal_ok, False

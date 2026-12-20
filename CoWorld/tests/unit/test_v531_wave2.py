@@ -536,7 +536,7 @@ def test_end_to_end_paired_q0_q1_q2_q3_shared_s3_baseline_and_trace(tmp_path):
     def author_hero(packet, cand_ws):
         (cand_ws / 'assets/hero_beacon.py').write_text(HERO_V2, encoding='utf-8')
 
-    def active_query(*, ir, target_id, stage, router, readiness, daemon, video_adapter, lookdev_hash):
+    def active_query(*, ir, target_id, stage, router, readiness, daemon, video_adapter, lookdev_hash, image_executor):
         node = next(n for n in ir.nodes if n.prototype_id == target_id)
         req = ReferenceRequest(
             request_id=f'rq-active-{target_id}',
@@ -558,13 +558,7 @@ def test_end_to_end_paired_q0_q1_q2_q3_shared_s3_baseline_and_trace(tmp_path):
         rcpt = router.request_design_reference(
             req,
             readiness=readiness,
-            image_executor=lambda _r: {
-                'backend_name': 'qwen_image_edit',
-                'sent': ['rgb', 'prompt'],
-                'accepted': ['rgb', 'prompt'],
-                'consumption_verified': ['rgb', 'prompt'],
-                'outcome': 'adopted',
-            },
+            image_executor=image_executor,
         )
         prop = ProposedDesignDelta(
             design_id=f'design-active-{target_id}',

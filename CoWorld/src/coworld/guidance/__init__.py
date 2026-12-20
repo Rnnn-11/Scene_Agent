@@ -28,6 +28,7 @@ from .single_gpu_media import (
     SingleGPUVideoAdapter,
     SingleGPUVideoConfig,
     VideoGenerationReceipt,
+    decode_video_keyframes,
     shared_gpu_device_lock,
 )
 from .visual_guide import (
@@ -76,6 +77,7 @@ __all__ = [
     'check_cross_view_consistency',
     'load_guidance_result',
     'decide_admission',
+    'decode_video_keyframes',
     'ground_design_proposal',
     'record_adoption_trace',
     'run_visual_guidance',

@@ -27,8 +27,68 @@ SCENE_V2_WEIGHTS: dict[str, float] = {
     'technical_cleanliness': 0.08,
 }
 
+SCENE_V2_DEFECT_IDS: tuple[str, ...] = (
+    'wrong_place',
+    'camera_unusable',
+    'unlit_or_blown',
+    'floating_asset',
+    'sunken_asset',
+    'interpenetration',
+    'wrong_scale',
+    'hard_edged_particles',
+    'missing_planned_element',
+    'hero_misplaced',
+    'empty_zone',
+    'placeholder_material',
+    'nothing_moves',
+    'world_edge_visible',
+    'flat_ground',
+    'monotonous_vegetation',
+    'empty_midground',
+    'diorama_look',
+    'undressed_scene',
+    'thin_atmosphere',
+)
+
 PINNED_VERSE_COMMIT = '55d00d059d6d57a71eae9b73eccb910e773d6166'
 PINNED_HISTORY_COMMIT = '5f66671f562e351cdb17b04ecc332708873bdf86'
+
+
+def load_scene_v2_defect_ids(coworld_root: Path | None = None) -> tuple[str, ...]:
+    """Load the official defect ID list directly from pinned vendor/3dcodeverse scene.yaml."""
+    root = Path(coworld_root).resolve() if coworld_root is not None else Path(__file__).resolve().parents[3]
+    rubric_yaml = root / 'vendor/3dcodeverse/harness/codeverse3d/judges/rubrics/scene.yaml'
+    if rubric_yaml.is_file():
+        data = yaml.safe_load(rubric_yaml.read_text(encoding='utf-8')) or {}
+        ids = tuple(str(d['id']) for d in (data.get('defects') or []) if isinstance(d, dict) and 'id' in d)
+        if ids:
+            return ids
+    return SCENE_V2_DEFECT_IDS
+
+
+def verify_scene_v2_defects(
+    defects_present: dict[str, bool] | None,
+    *,
+    coworld_root: Path | None = None,
+    require_complete: bool = False,
+) -> tuple[bool, list[str]]:
+    """Validate defect keys strictly against official pinned scene.yaml defect IDs (forbids unknown keys)."""
+    official = set(load_scene_v2_defect_ids(coworld_root))
+    if defects_present is not None and not isinstance(defects_present, dict):
+        return False, ['invalid_defect_map']
+    raw = dict(defects_present or {})
+    errors: list[str] = []
+    unknown = sorted(set(raw) - official)
+    if unknown:
+        errors.append(f'unknown_defects:{unknown}')
+    if require_complete:
+        missing = sorted(official - set(raw))
+        if missing:
+            errors.append(f'missing_defects:{missing}')
+    for k, v in raw.items():
+        if not isinstance(v, bool):
+            errors.append(f'non_bool_defect:{k}={v!r}')
+    return not errors, errors
 
 
 class SceneV2ScoreResult(Strict):
@@ -90,7 +150,7 @@ def verify_scene_v2_scores(scores: dict[str, float]) -> tuple[bool, float, list[
     if extra:
         errors.append(f'unexpected_dimensions:{extra}')
     for dim, val in scores.items():
-        if not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+        if type(val) not in (int, float) or not (0.0 <= float(val) <= 1.0):
             errors.append(f'out_of_range:{dim}={val}')
     if errors:
         return False, 0.0, errors
@@ -110,6 +170,9 @@ def score_with_native_scene_v2(
     ok, weighted, errs = verify_scene_v2_scores(scores)
     if not ok:
         raise ValueError(f'invalid Scene v2 scores: {errs}')
+    ok_d, d_errs = verify_scene_v2_defects(defects_present, coworld_root=coworld_root, require_complete=False)
+    if not ok_d:
+        raise ValueError(f'invalid Scene v2 defects: {d_errs}')
 
     rubric, apply_caps_fn, yaml_sha = _load_native_rubric(coworld_root)
     if rubric is None:
@@ -217,6 +280,7 @@ def verify_protocol_alignment(
     deliverable_dir: Path | None = None,
     run_dir: Path | None = None,
     score_record: dict | None = None,
+    verified_view_ids: set[str] | None = None,
     has_camera_evidence: bool = False,
     has_temporal_evidence: bool = False,
     independent_judge_isolated: bool = False,
@@ -322,7 +386,8 @@ def verify_protocol_alignment(
             bound = read(case_file)
             bound_sha = _canonical_case_hash(bound) if isinstance(bound, dict) else ''
             deliverable_case_bound = (
-                bound.get('case_id') == case_id
+                manifest_case_ok
+                and bound.get('case_id') == case_id
                 and bound.get('content_sha256') == expected_case_sha
                 and bound_sha == expected_case_sha
             )
@@ -331,26 +396,56 @@ def verify_protocol_alignment(
     checks['reopened_scene_present'] = reopened_ok
     checks['deliverable_case_bound'] = deliverable_case_bound
 
-    # 4. Native Scene v2 score record recomputation, mandatory findings, & deliverable/case binding.
+    # 4. Native Scene v2 score record recomputation, full mandatory findings, official defect check & binding.
     native_score_bound = False
     if score_record is not None and isinstance(score_record, dict):
         scores_dict = score_record.get('scores')
-        if isinstance(scores_dict, dict) and 'overall' in score_record and 'passed' in score_record:
+        if (isinstance(scores_dict, dict) and type(score_record.get('overall')) in (float, int)
+                and isinstance(score_record.get('passed'), bool)):
             ok_s, _, _ = verify_scene_v2_scores(scores_dict)
-            if ok_s and native_rubric_verified:
+            raw_defects = score_record.get('defects_present')
+            ok_d, d_errs = verify_scene_v2_defects(raw_defects, coworld_root=root, require_complete=False)
+            complete, missing = verify_scene_v2_defects(raw_defects, coworld_root=root, require_complete=True)
+            if not complete:
+                gaps.append(f'incomplete_scene_v2_defects:{missing}')
+            if not ok_d:
+                gaps.append(f'invalid_scene_v2_defects:{d_errs}')
+            if ok_s and ok_d and native_rubric_verified:
                 findings = score_record.get('findings')
-                raw_acc = score_record.get('acceptance_results')
-                acc_res = (
-                    {f'item_{r["index"]}': bool(r.get('passed')) for r in findings if isinstance(r, dict) and 'index' in r}
-                    if isinstance(findings, list) and findings
-                    else (raw_acc if isinstance(raw_acc, dict) and raw_acc else None)
-                )
-                if not acc_res:
+                expected_must = len((case_entry or {}).get('must_have') or []) or 1
+                findings_complete = False
+                acc_res = None
+                if isinstance(findings, list) and findings:
+                    indices = [r.get('index') for r in findings if isinstance(r, dict) and type(r.get('index')) is int]
+                    valid_rows = all(
+                        isinstance(r, dict)
+                        and type(r.get('index')) is int
+                        and isinstance(r.get('passed'), bool)
+                        and isinstance(r.get('evidence'), str)
+                        and bool(r.get('evidence', '').strip())
+                        and isinstance(r.get('views'), list)
+                        and bool(r['views'])
+                        and all(isinstance(view, str) and view in (verified_view_ids or set()) for view in r['views'])
+                        for r in findings
+                    )
+                    acc_res = {
+                        f'item_{r["index"]}': bool(r.get('passed'))
+                        for r in findings
+                        if isinstance(r, dict) and 'index' in r
+                    }
+                    if sorted(indices) != list(range(expected_must)):
+                        gaps.append(f'incomplete_mandatory_acceptance_findings:{len(set(indices))}/{expected_must}')
+                    elif not valid_rows:
+                        gaps.append('invalid_mandatory_acceptance_findings_evidence')
+                    else:
+                        findings_complete = True
+                else:
                     gaps.append('missing_mandatory_acceptance_findings')
+
                 recomputed = score_with_native_scene_v2(
                     coworld_root=root,
                     scores=scores_dict,
-                    defects_present=score_record.get('defects_present'),
+                    defects_present=raw_defects,
                     acceptance_results=acc_res,
                 )
                 overall_ok = abs(float(score_record['overall']) - recomputed.overall) <= 1e-4
@@ -370,11 +465,18 @@ def verify_protocol_alignment(
                     )
                     if not (blend_bound and case_bound):
                         gaps.append('score_deliverable_unbound')
-                    elif acc_res:
+                    elif findings_complete and complete:
                         native_score_bound = True
     if not native_score_bound and not any(
         g.startswith('native_score_recompute_mismatch')
-        or g in ('score_deliverable_unbound', 'missing_mandatory_acceptance_findings')
+        or g.startswith('incomplete_mandatory_acceptance_findings')
+        or g.startswith('invalid_scene_v2_defects')
+        or g
+        in (
+            'score_deliverable_unbound',
+            'missing_mandatory_acceptance_findings',
+            'invalid_mandatory_acceptance_findings_evidence',
+        )
         for g in gaps
     ):
         gaps.append('missing_native_scene_v2_score_record')

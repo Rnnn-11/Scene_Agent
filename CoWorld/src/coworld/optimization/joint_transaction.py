@@ -10,6 +10,7 @@ Wave 3 extension (disabled by default in Tier-1 Q0-Q3 main table):
   joint transaction rolls back cleanly with ZERO partial publication.
 """
 
+import ast
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -147,6 +148,14 @@ class JointTransactionCoordinator:
                     bad = sorted(set(touched) - set(m.allowed_paths))
                     if bad:
                         return False, f'member_{m.member_id}_wrote_outside_scope:{bad}'
+                    # Comments and formatting cannot satisfy a member's edit obligation.
+                    def substantive(path):
+                        if not path.endswith('.py') or path not in before or path not in after:
+                            return True
+                        return ast.dump(ast.parse(before[path])) != ast.dump(ast.parse(after[path]))
+
+                    if not any(substantive(path) for path in touched):
+                        return False, f'empty_member_edit:{m.member_id}'
                     return True, 'ok'
 
                 tx.apply_step(

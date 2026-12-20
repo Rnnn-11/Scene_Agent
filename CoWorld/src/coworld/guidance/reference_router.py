@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 from pydantic import Field, model_validator
 
 from ..contracts import Strict
-from ..workspace import canonical, digest, filehash, read, write
+from ..workspace import Failure, canonical, digest, filehash, read, write
 
 if TYPE_CHECKING:
     from ..v5.role_runner import ExperimentPolicy
@@ -131,6 +131,7 @@ class ReferenceReceipt(Strict):
     consumption_verified: list[str] = Field(default_factory=list)
     input_hashes: dict[str, str] = Field(default_factory=dict)
     artifact_paths: list[str] = Field(default_factory=list)
+    artifact_hashes: dict[str, str] = Field(default_factory=dict)
     reason: str = ''
     legal_alternative: str = ''
     used_first_frame: bool = False
@@ -209,6 +210,8 @@ class ReferenceRouter:
                 self._within_run_cache[rec.dedup_key] = rec
 
     def _input_hashes(self, req: ReferenceRequest) -> dict[str, str]:
+        from PIL import Image
+
         hashes: dict[str, str] = {}
         for key, ref in (
             ('source_image', req.source_image_ref),
@@ -217,7 +220,16 @@ class ReferenceRouter:
         ):
             if ref:
                 p = Path(ref)
-                hashes[key] = filehash(p) if p.is_file() else f'ref:{ref}'
+                if p.is_file():
+                    if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp'):
+                        # Hash decoded RGB pixel content + size (immune to Blender PNG header/timestamp jitter on resume).
+                        with Image.open(p) as im:
+                            rgb = im.convert('RGB')
+                            hashes[key] = digest(canonical([list(rgb.size), digest(rgb.tobytes())]))
+                    else:
+                        hashes[key] = filehash(p)
+                else:
+                    hashes[key] = f'ref:{ref}'
         return hashes
 
     def _dedup_key(self, req: ReferenceRequest, input_hashes: dict[str, str]) -> str:
@@ -542,6 +554,7 @@ class ReferenceRouter:
                     consumption_verified=verified,
                     input_hashes=input_hashes,
                     artifact_paths=artifacts,
+                    artifact_hashes=res.get('artifact_hashes', {}),
                     reason=str(res.get('reason', 'ok')),
                     used_first_frame=bool(res.get('used_first_frame', req.first_frame_ref is not None)),
                     external_api_used=bool(res.get('external_api_used', False)),
@@ -555,7 +568,7 @@ class ReferenceRouter:
                     retries += 1
                     continue
 
-        return self._record(
+        failed = self._record(
             ReferenceReceipt(
                 request_id=req.request_id,
                 dedup_key=dkey,
@@ -580,6 +593,10 @@ class ReferenceRouter:
                 used_first_frame=bool(req.first_frame_ref),
             )
         )
+
+        if req.requested_modality == 'video':
+            raise Failure('video_backend_failed', f'{req.request_id}: {last_err}')
+        return failed
 
     def telemetry(self) -> dict[str, Any]:
         """Exact Wave 2 process metrics (Section 10.1 & 10.4): scheduled vs active, reuse, retries, outcomes."""

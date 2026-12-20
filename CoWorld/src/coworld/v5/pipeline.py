@@ -28,6 +28,8 @@ from ..guidance import (
     ReferenceRouter,
     SingleGPUVideoAdapter,
     SingleGPUVideoConfig,
+    VideoGenerationReceipt,
+    decode_video_keyframes,
     ground_design_proposal,
     load_guidance_result,
     record_adoption_trace,
@@ -92,12 +94,15 @@ from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, Walkthro
 CURRENT_RUNTIME_VERSIONS = {
     'v5_runner.py': '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc',
     'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
-    'v5_final.md': '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5',
+    'v5_final.md': '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663',
 }
 
 _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4dc2698e4'
+_R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Prior commit 3e7d2c2 (Round-3 v5_final.md before exact 20 official scene.yaml defects)
+    {'v5_final.md': _R3_V5_FINAL_SHA},
     # Prior commit 8b42654 (pre-Scene-v2 v5_final.md prompt update)
     {'v5_final.md': _PRIOR_V5_FINAL_SHA},
     # Legacy runner-only diffs (both with current v5_final.md and prior v5_final.md)
@@ -729,6 +734,37 @@ def _brief(cfg, prompt):
         dimensions_m=case.get('dimensions_m', {}),
         constraints=case.get('constraints', {}),
     )
+
+
+def _selected_reference(receipt: ReferenceReceipt | None) -> tuple[GuidanceResult | None, dict | None]:
+    """Resolve only the selected immutable receipt, both on first use and after a restart."""
+    if not receipt or not receipt.allowed or receipt.outcome not in ('adopted', 'partially_adopted', 'reused'):
+        return None, None
+    try:
+        path = Path(receipt.artifact_paths[0])
+        if receipt.requested_modality == 'image':
+            result = load_guidance_result(path)
+            target = path / 'target.png'
+            if (result is None or not result.admitted or Path(result.bundle_dir).resolve() != path.resolve()
+                    or read(path / 'generation.json')['target'] != filehash(target)):
+                raise ValueError('image bundle missing, changed or rejected')
+            files = [target, path / 'guidance-result.json']
+            video = None
+        else:
+            meta = path.parent / 'video-receipt.json'
+            video = VideoGenerationReceipt.model_validate(read(meta))
+            if (Path(video.output_video).resolve() != path.resolve() or not video.keyframe_paths
+                    or video.preview_frame_png != video.keyframe_paths[0] or not receipt.artifact_hashes):
+                raise ValueError('unbound video or missing generated frames')
+            files = [path, meta, *map(Path, video.keyframe_paths)]
+            result = None
+        if receipt.artifact_hashes and any(
+            receipt.artifact_hashes.get(str(f)) != filehash(f) for f in files
+        ):
+            raise ValueError('artifact checksum mismatch')
+        return result, video.model_dump() if video else None
+    except (IndexError, KeyError, OSError, TypeError, ValueError, Failure) as exc:
+        raise Failure('stale_revision', f'invalid reference {receipt.request_id}: {exc}') from exc
 
 
 def _store(run, payload):
@@ -1568,7 +1604,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     visible_context: str,
                     refinement_focus: str,
                     seed: int,
-                    holder: dict[str, Any],
                 ):
                     def _exec(req: ReferenceRequest) -> dict[str, Any]:
                         if daemon is None:
@@ -1601,7 +1636,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             seed=req_seed,
                             max_repairs=cfg.max_failed_repairs,
                         )
-                        holder['guidance'] = g
                         cache_hit = bool(g.generation_metrics.get('cache_hit', False))
                         bname = 'qwen_image_edit_mock' if daemon.mock else 'qwen_image_edit'
                         return {
@@ -1611,7 +1645,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             'sent': ['rgb', 'prompt'],
                             'accepted': ['rgb', 'prompt'],
                             'consumption_verified': ['rgb', 'prompt'],
-                            'outcome': 'reused' if cache_hit else ('adopted' if g.admitted else 'rejected'),
+                            'outcome': ('reused' if cache_hit else 'adopted') if g.admitted else 'rejected',
+                            'artifact_hashes': {
+                                str(f): filehash(f) for f in (Path(g.bundle_dir) / 'target.png',
+                                                             Path(g.bundle_dir) / 'guidance-result.json')
+                            },
                             'artifact_paths': [g.bundle_dir],
                             'external_api_used': False,
                         }
@@ -1624,7 +1662,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     source_image: str,
                     prompt_text: str,
                     first_frame: Path | None,
-                    holder: dict[str, Any],
                     target_node_id: str | None = None,
                 ):
                     def _exec(req: ReferenceRequest) -> dict[str, Any]:
@@ -1635,7 +1672,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             daemon.close()
                         req_dest = dest_dir / req.request_id if req.trigger_kind == 'active' else dest_dir
                         # P0-2: Render sequential Blender trajectory frames and encode a real ffprobe-verified H.264 MP4!
-                        mp4_path, keyframe_paths, vid_meta = _render_and_encode_structure_video(
+                        mp4_path, structure_frames, vid_meta = _render_and_encode_structure_video(
                             backend=backend,
                             ws=Path(state.workspace),
                             ir=ir,
@@ -1657,16 +1694,26 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             first_frame=use_ff,
                             exported_conditions=list(req.exported_conditions or ['structure_video', 'prompt']),
                         )
+                        # Custom adapters also have to demonstrate decoded output, independently of their preview.
+                        gen_keyframes = decode_video_keyframes(
+                            vrcpt.output_video, req_dest / 'video/verified-frames', max_frames=4,
+                        )
+                        if not gen_keyframes:
+                            raise Failure('video_decode_failed', f'no decoded output for {req.request_id}')
+                        gen_preview = gen_keyframes[0]
                         vrcpt_enriched = vrcpt.model_copy(
                             update={
-                                'keyframe_paths': keyframe_paths,
+                                'keyframe_paths': gen_keyframes,
+                                'preview_frame_png': gen_preview,
+                                'structure_frame_paths': structure_frames,
                                 'structure_video_meta': vid_meta,
                             }
                         )
                         write(req_dest / 'video/video-receipt.json', vrcpt_enriched.model_dump())
-                        holder['video_reference'] = vrcpt_enriched.model_dump()
+                        artifact_files = [vrcpt.output_video, str(req_dest / 'video/video-receipt.json'), *gen_keyframes]
                         return {
                             'backend_name': vrcpt_enriched.backend_name,
+                            'artifact_hashes': {f: filehash(f) for f in artifact_files},
                             'backend_called': True,
                             'backend_succeeded': True,
                             'sent': list(vrcpt_enriched.sent),
@@ -1727,6 +1774,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if run_wm1:
                         wm1_modality = 'image' if control.allow_image else ('video' if control.allow_video else None)
                         anchor: GuidanceResult | None = None
+                        wm1_vid_ref: dict | None = None
                         if is_paired_arm and wm1_modality is not None:
                             wm1_req = ReferenceRequest(
                                 request_id='rq-wm1-global',
@@ -1753,7 +1801,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 if wm1_modality == 'image'
                                 else ['structure_video', 'prompt'],
                             )
-                            wm1_holder: dict[str, Any] = {}
                             wm1_rcpt = router.request_design_reference(
                                 wm1_req,
                                 readiness=PhaseReadiness(
@@ -1771,7 +1818,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     visible_context='Full scene',
                                     refinement_focus=prompt,
                                     seed=0,
-                                    holder=wm1_holder,
                                 )
                                 if control.allow_image
                                 else None,
@@ -1780,25 +1826,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     source_image=coarse.rgb_paths[main],
                                     prompt_text=prompt,
                                     first_frame=None,
-                                    holder=wm1_holder,
                                 )
                                 if control.allow_video
                                 else None,
                             )
-                            if wm1_rcpt.allowed:
-                                if wm1_holder.get('guidance') is not None:
-                                    anchor = wm1_holder['guidance']
-                                elif wm1_modality == 'image':
-                                    # P1-1: Crash-resume reload of persisted WM1 reference bundle!
-                                    for ap in wm1_rcpt.artifact_paths:
-                                        reloaded = load_guidance_result(ap)
-                                        if reloaded is not None:
-                                            anchor = reloaded
-                                            break
-                                    if anchor is None:
-                                        anchor = load_guidance_result(run / 'reference/global-anchor')
-                                if anchor is not None:
-                                    state.checkpoints['anchor'] = _store(run, anchor.model_dump())
+                            anchor, wm1_vid_ref = _selected_reference(wm1_rcpt)
+                            if anchor is not None:
+                                state.checkpoints['anchor'] = _store(run, anchor.model_dump())
 
                             # P0-2: E3 explicit Image + Video joint conditioning at WM1 (anchor.png -> first_frame_ref!).
                             if control.allow_image and control.allow_video and exp_policy.group == 'E3':
@@ -1830,8 +1864,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     exported_conditions=['structure_video', 'prompt']
                                     + (['first_frame'] if anchor_png else []),
                                 )
-                                wm1_vid_holder: dict[str, Any] = {}
-                                router.request_design_reference(
+                                wm1_vid_rcpt = router.request_design_reference(
                                     wm1_vid_req,
                                     readiness=PhaseReadiness(
                                         current_world_revision=state.workspace_hash,
@@ -1844,9 +1877,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         source_image=coarse.rgb_paths[main],
                                         prompt_text=prompt,
                                         first_frame=Path(anchor_png) if anchor_png else None,
-                                        holder=wm1_vid_holder,
                                     ),
                                 )
+                                _, wm1_vid_ref = _selected_reference(wm1_vid_rcpt)
                         elif not is_paired_arm and daemon is not None:
                             def _run_legacy_wm1():
                                 return run_visual_guidance(
@@ -1884,51 +1917,61 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 )
                                 write(run / 'guidance/world-model-status.json', result.model_dump())
                                 save()
-                            if anchor.admitted and drivers.author_global_fn and ext_cfg.switches.art_director:
-                                if 'global-before' not in state.checkpoints:
-                                    coarse = backend.capture_views_and_masks(
-                                        Path(state.workspace),
-                                        run / 'stage3/global-before',
-                                        ir=ir,
-                                        interior=ir.interior,
-                                    )
-                                    keep_cap('global-before', coarse)
-                                    save()
-                                else:
-                                    coarse = checked_cap('global-before')
-                                edit(
-                                    'global',
-                                    transact,
-                                    stage='global_refine',
-                                    target='global',
-                                    before=coarse,
-                                    allowed={
-                                        v['source_ref']
-                                        for pid, v in state.prototype_refs.items()
-                                        if all(n.editable for n in ir.nodes if n.prototype_id == pid)
-                                    },
-                                    author=drivers.author_global_fn,
-                                    packet=dict(
-                                        real_views=coarse.rgb_paths,
-                                        style_bible=ir.style_bible.model_dump(),
-                                        qwen_reference=dict(
-                                            target_image=ir.style_bible.anchor_ref,
-                                            admission_tier=anchor.tier,
-                                            whitebox_has_priority=True,
-                                            allowed_uses=anchor.admission.allowed_uses,
-                                        ),
-                                    ),
+                        if (
+                            ((anchor is not None and anchor.admitted) or wm1_vid_ref is not None)
+                            and drivers.author_global_fn
+                            and ext_cfg.switches.art_director
+                        ):
+                            if 'global-before' not in state.checkpoints:
+                                coarse = backend.capture_views_and_masks(
+                                    Path(state.workspace),
+                                    run / 'stage3/global-before',
+                                    ir=ir,
+                                    interior=ir.interior,
                                 )
-                                if not state.refinement_outcomes[-1]['accepted']:
-                                    coarse = checked_cap('coarse')
-                                elif 'global-after' in state.checkpoints:
-                                    coarse = checked_cap('global-after')
-                                else:
-                                    coarse = inspect_views(
-                                        backend, Path(state.workspace), run / 'stage3/views', ir, cfg
+                                keep_cap('global-before', coarse)
+                                save()
+                            else:
+                                coarse = checked_cap('global-before')
+                            global_packet: dict[str, Any] = dict(
+                                real_views=coarse.rgb_paths,
+                                style_bible=ir.style_bible.model_dump(),
+                                qwen_reference=(
+                                    dict(
+                                        target_image=ir.style_bible.anchor_ref,
+                                        admission_tier=anchor.tier,
+                                        whitebox_has_priority=True,
+                                        allowed_uses=anchor.admission.allowed_uses,
                                     )
-                                    keep_cap('global-after', coarse)
-                                    save()
+                                    if (anchor is not None and anchor.admitted)
+                                    else None
+                                ),
+                                video_reference=wm1_vid_ref,
+                            )
+                            edit(
+                                'global',
+                                transact,
+                                stage='global_refine',
+                                target='global',
+                                before=coarse,
+                                allowed={
+                                    v['source_ref']
+                                    for pid, v in state.prototype_refs.items()
+                                    if all(n.editable for n in ir.nodes if n.prototype_id == pid)
+                                },
+                                author=drivers.author_global_fn,
+                                packet=global_packet,
+                            )
+                            if not state.refinement_outcomes[-1]['accepted']:
+                                coarse = checked_cap('coarse')
+                            elif 'global-after' in state.checkpoints:
+                                coarse = checked_cap('global-after')
+                            else:
+                                coarse = inspect_views(
+                                    backend, Path(state.workspace), run / 'stage3/views', ir, cfg
+                                )
+                                keep_cap('global-after', coarse)
+                                save()
                     refresh(coarse, 'initial')
                     if control.use_quality_map_loop and ext_cfg.switches.art_director:
                         _, report = rebalance_heroes(ir, qm, promote_threshold=cfg.promote_threshold)
@@ -1978,7 +2021,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
                             else None
                         )
-                        holder: dict[str, Any] = {}
                         img_exec = (
                             _make_routed_image_executor(
                                 dest_dir=ref_dir,
@@ -1989,7 +2031,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 visible_context=f'Hero prototype {pid} ({proto.category}) rendered in scene context with neighbors.',
                                 refinement_focus=f'{proto.brief}. Checks: {", ".join(proto.checks)}.',
                                 seed=seed,
-                                holder=holder,
                             )
                             if control.allow_image
                             else None
@@ -2000,7 +2041,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 source_image=front_img,
                                 prompt_text=f'{proto.brief}. Style: {ir.style_bible.lighting if ir.style_bible else prompt}',
                                 first_frame=anchor_first_frame,
-                                holder=holder,
                                 target_node_id=first_node.id,
                             )
                             if control.allow_video
@@ -2009,6 +2049,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
                         chosen_rcpt: ReferenceReceipt | None = None
                         chosen_proposal: ProposedDesignDelta | None = None
+                        joint_video_receipt = None
 
                         # 1. Scheduled manifest slot `sched_wm2_hero` runs IDENTICALLY in BOTH Q1 and Q3 (and E1/E2/E3)!
                         if is_primary and exp_policy.query_policy in ('scheduled', 'hybrid'):
@@ -2049,12 +2090,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                             if sched_rcpt.allowed and sched_rcpt.outcome in ('adopted', 'partially_adopted', 'reused'):
                                 chosen_rcpt = sched_rcpt
-                                if modality == 'image' and holder.get('guidance') is None:
-                                    for ap in sched_rcpt.artifact_paths:
-                                        reloaded = load_guidance_result(ap)
-                                        if reloaded is not None:
-                                            holder['guidance'] = reloaded
-                                            break
                                 if ext_cfg.switches.design_synthesis:
                                     chosen_proposal = ProposedDesignDelta(
                                         design_id=f'design-wm2-sched-{pid}',
@@ -2091,12 +2126,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     exported_conditions=['structure_video', 'prompt']
                                     + (['first_frame'] if anchor_first_frame else []),
                                 )
-                                router.request_design_reference(
+                                joint_video_receipt = router.request_design_reference(
                                     wm2_vid_req,
                                     readiness=readiness,
                                     video_executor=vid_exec,
                                 )
-
                         # 2. Active queries run ONLY in active (Q2) or hybrid (Q3/E1/E2/E3) policies.
                         if exp_policy.query_policy in ('active', 'hybrid'):
                             entry = qm.entries.get(pid) if qm else None
@@ -2119,29 +2153,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         chosen_rcpt = a_rcpt
                                         if ext_cfg.switches.design_synthesis and a_prop is not None:
                                             chosen_proposal = a_prop
-                                        # If custom test active_query_fn supplied its own stub image_executor,
-                                        # materialize guidance ONLY because router explicitly authorized a_rcpt.
-                                        if (
-                                            modality == 'image'
-                                            and holder.get('guidance') is None
-                                            and daemon is not None
-                                            and a_rcpt.backend_called
-                                        ):
-                                            img_exec(
-                                                ReferenceRequest(
-                                                    request_id=a_rcpt.request_id,
-                                                    task=first_node.id,
-                                                    world_revision=state.workspace_hash,
-                                                    stage='S6',
-                                                    purpose='WM2',
-                                                    trigger_kind='active',
-                                                    question=f'Materialize authorized reference for {pid}',
-                                                    unknown=['surface_craft'],
-                                                    requested_views=['hero_front'],
-                                                    decision_if_useful=f'Refine {pid}',
-                                                    fallback='Retain code-only',
-                                                )
-                                            )
                             elif chosen_rcpt is None and (issues or (cur_score is not None and cur_score < cfg.target_score)):
                                 # Default uncertainty-triggered active request (never fires when target has zero defects & meets target_score).
                                 act_req = ReferenceRequest(
@@ -2192,6 +2203,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                             next_check='l4_mesh_and_blind_ab',
                                         )
 
+                        final_guidance, video_reference = _selected_reference(chosen_rcpt)
+                        if joint_video_receipt is not None:
+                            _, video_reference = _selected_reference(joint_video_receipt)
+
                         grounded_delta_dict: dict | None = None
                         if chosen_rcpt is not None and chosen_proposal is not None and ext_cfg.switches.edit_grounding:
                             design = ground_design_proposal(
@@ -2208,11 +2223,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 'design_id': chosen_proposal.design_id,
                             }
 
-                        if holder.get('guidance') is None and holder.get('video_reference') is None:
+                        if final_guidance is None and video_reference is None:
                             return None
                         return {
-                            'guidance': holder.get('guidance'),
-                            'video_reference': holder.get('video_reference'),
+                            'guidance': final_guidance,
+                            'video_reference': video_reference,
                             'grounded_design_delta': grounded_delta_dict,
                         }
 
@@ -2281,7 +2296,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
                             else None
                         )
-                        holder: dict[str, Any] = {}
                         img_exec = (
                             _make_routed_image_executor(
                                 dest_dir=ref_dir,
@@ -2292,7 +2306,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 visible_context=f'Region {rid} rendered in full scene lighting.',
                                 refinement_focus=f'Resolve concrete defects ({concrete_defect}) inside region {rid}.',
                                 seed=seed,
-                                holder=holder,
                             )
                             if control.allow_image
                             else None
@@ -2303,7 +2316,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 source_image=main_img,
                                 prompt_text=f'Region {rid} polish: {concrete_defect}',
                                 first_frame=anchor_first_frame,
-                                holder=holder,
                             )
                             if control.allow_video
                             else None
@@ -2369,11 +2381,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     'design': design,
                                     'design_id': prop.design_id,
                                 }
-                        if holder.get('guidance') is None and holder.get('video_reference') is None:
+                        final_guidance, video_reference = _selected_reference(rcpt)
+                        if final_guidance is None and video_reference is None:
                             return None
                         return {
-                            'guidance': holder.get('guidance'),
-                            'video_reference': holder.get('video_reference'),
+                            'guidance': final_guidance,
+                            'video_reference': video_reference,
                             'grounded_design_delta': grounded_delta_dict,
                         }
 
@@ -2472,6 +2485,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             world_revision=state.workspace_hash,
                             committed_ws=Path(state.workspace),
                             diagnoser=diagnoser,
+                            quality=qm,
+                            target_score=cfg.target_score,
                             backend=backend,
                         )
                         d_sig = py_inspect.signature(drivers.diagnose_fn)
@@ -2590,9 +2605,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             coworld_root=source_root.parents[1],
                             deliverable_blend_sha256=blend_sha,
                             case_sha256=case_sha,
+                            require_scene_v2=bool(cfg.case and is_paired_arm),
                         ),
                     )
                     write(run / 'independent/verdict.json', state.independent_score)
+                from .evidence import verify_final_evidence
+                view_ids, temporal_ok, isolated = verify_final_evidence(
+                    run, state.checkpoints, brief, state.independent_score
+                )
                 alignment = verify_protocol_alignment(
                     coworld_root=source_root.parents[1],
                     case_id=(cfg.case or {}).get('case_id'),
@@ -2600,9 +2620,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     deliverable_dir=deliverable_dir,
                     run_dir=run,
                     score_record=state.independent_score,
-                    has_camera_evidence=bool(atlas_cap.cameras),
-                    has_temporal_evidence=bool(samples_data),
-                    independent_judge_isolated=bool(state.independent_score),
+                    verified_view_ids=view_ids,
+                    has_camera_evidence=bool(view_ids),
+                    has_temporal_evidence=temporal_ok,
+                    independent_judge_isolated=isolated,
                 )
                 write(run / 'v531/protocol-alignment.json', alignment.model_dump())
                 usage = read(ledger.export_usage(run)[1])

@@ -96,7 +96,12 @@ def measure_blender_intervention(
     apply_edit_fn: Callable[[Path], None],
     cameras=None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run a real before/after Blender capture on a disposable diagnostic copy and return verified measurements."""
+    """Run a real before/after Blender capture on a disposable diagnostic copy and compute pixel-level visual diff."""
+    import numpy as np
+    from PIL import Image
+
+    from ..workspace import digest
+
     out = Path(out_dir).resolve()
     before_cap = backend.capture_views_and_masks(diag_copy, out / 'before', ir=ir, cameras=cameras)
     apply_edit_fn(diag_copy)
@@ -104,12 +109,30 @@ def measure_blender_intervention(
     view_name = next(iter(before_cap.rgb_paths))
     before_png = Path(before_cap.rgb_paths[view_name])
     after_png = Path(after_cap.rgb_paths[view_name])
+
+    with Image.open(before_png) as bim:
+        b_rgb = bim.convert('RGB')
+        b_bytes = b_rgb.tobytes()
+        b_arr = np.asarray(b_rgb, dtype=np.float32) / 255.0
+    with Image.open(after_png) as aim:
+        a_rgb = aim.convert('RGB')
+        a_bytes = a_rgb.tobytes()
+        a_arr = np.asarray(a_rgb, dtype=np.float32) / 255.0
+
+    diff = np.abs(a_arr - b_arr)
+    mean_abs_diff = round(float(diff.mean()), 6)
+    max_diff = round(float(diff.max()), 6)
+    changed_frac = round(float((diff.max(axis=-1) > 0.01).mean()), 6)
+    # Immune to PNG timestamp/header jitter: visual change requires real pixel delta.
+    visual_changed = bool(mean_abs_diff > 0.002 and changed_frac > 0.001)
+
     before_m = {
         'measured_by_worker': True,
         'worker_id': 'blender_v5_runner',
         'view': view_name,
         'render_path': str(before_png),
         'render_sha256': filehash(before_png),
+        'pixel_sha256': digest(b_bytes),
         'coverage': before_cap.coverage,
     }
     after_m = {
@@ -118,6 +141,11 @@ def measure_blender_intervention(
         'view': view_name,
         'render_path': str(after_png),
         'render_sha256': filehash(after_png),
+        'pixel_sha256': digest(a_bytes),
+        'mean_abs_pixel_diff': mean_abs_diff,
+        'max_pixel_diff': max_diff,
+        'changed_pixel_fraction': changed_frac,
+        'visual_changed': visual_changed,
         'coverage': after_cap.coverage,
     }
     return before_m, after_m

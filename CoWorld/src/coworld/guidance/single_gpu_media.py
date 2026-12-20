@@ -13,7 +13,9 @@ Implements CoWorld V5.3.1 Section 11.5:
   masquerades as real GPU inference.
 """
 
+import json
 import os
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
@@ -55,6 +57,7 @@ class VideoGenerationReceipt(Strict):
     output_video: str
     preview_frame_png: str | None = None
     keyframe_paths: list[str] = Field(default_factory=list)
+    structure_frame_paths: list[str] = Field(default_factory=list)
     structure_video_meta: dict[str, Any] = Field(default_factory=dict)
     exported: list[str] = Field(default_factory=list)
     sent: list[str] = Field(default_factory=list)
@@ -76,20 +79,131 @@ def shared_gpu_device_lock(lock_path: Path | str):
         yield lp
 
 
-def _write_mock_video_artifacts(out_dir: Path, *, prompt: str, first_frame: Path | None) -> tuple[Path, Path]:
+def decode_video_keyframes(
+    video_path: Path | str,
+    out_dir: Path | str,
+    *,
+    max_frames: int = 4,
+) -> list[str]:
+    """Decode up to max_frames evenly spaced PNG keyframes directly from a generated MP4 via ffprobe/ffmpeg."""
+    vp = Path(video_path).resolve()
+    if not vp.is_file() or vp.stat().st_size == 0:
+        return []
+    ffmpeg_bin = shutil.which('ffmpeg')
+    ffprobe_bin = shutil.which('ffprobe')
+    if not ffmpeg_bin or not ffprobe_bin:
+        return []
+    probe = subprocess.run(
+        [
+            ffprobe_bin,
+            '-v', 'error',
+            '-select_streams', 'v:0',
+            '-count_frames',
+            '-show_entries', 'stream=nb_read_frames,codec_name:format=format_name',
+            '-of', 'json',
+            str(vp),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return []
+    try:
+        pdata = json.loads(probe.stdout)
+        streams = pdata.get('streams') or []
+        if not streams:
+            return []
+        total = int(streams[0].get('nb_read_frames') or 0)
+    except Exception:
+        return []
+    if total <= 0:
+        return []
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    # Remove stale decoded frames before extracting fresh ones from this video.
+    for old in out.glob('gen_kf_*.png'):
+        old.unlink(missing_ok=True)
+
+    count = min(max(1, max_frames), total)
+    if count == 1:
+        indices = [0]
+    else:
+        indices = sorted({round(i * (total - 1) / (count - 1)) for i in range(count)})
+
+    expr = '+'.join(f'eq(n\\,{idx})' for idx in indices)
+    pattern = str(out / 'gen_kf_%03d.png')
+    dec = subprocess.run(
+        [
+            ffmpeg_bin,
+            '-y',
+            '-v', 'error',
+            '-i', str(vp),
+            '-vf', f'select={expr}',
+            '-vsync', 'vfr',
+            pattern,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if dec.returncode != 0:
+        return []
+    paths: list[str] = []
+    for fp in sorted(out.glob('gen_kf_*.png')):
+        try:
+            with Image.open(fp) as im:
+                im.verify()
+            paths.append(str(fp))
+        except Exception:
+            continue
+    return paths if len(paths) == len(indices) else []
+
+
+def _write_mock_video_artifacts(
+    out_dir: Path, *, prompt: str, first_frame: Path | None
+) -> tuple[Path, Path, list[str]]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    frame_png = out_dir / 'mock_frame_000.png'
+    seq_dir = out_dir / 'mock-seq'
+    seq_dir.mkdir(parents=True, exist_ok=True)
+    frame_paths: list[str] = []
     if first_frame and first_frame.is_file():
         with Image.open(first_frame) as im:
-            arr = np.asarray(im.convert('RGB'), dtype=np.uint8).copy()
-        # Subtle deterministic tint so mock output differs visibly from raw input.
-        arr[..., 0] = np.clip(arr[..., 0].astype(np.int16) + 12, 0, 255).astype(np.uint8)
-        Image.fromarray(arr).save(frame_png)
+            base_arr = np.asarray(im.convert('RGB'), dtype=np.uint8).copy()
     else:
-        Image.fromarray(np.full((96, 128, 3), [130, 145, 165], dtype=np.uint8)).save(frame_png)
+        base_arr = np.full((96, 128, 3), [130, 145, 165], dtype=np.uint8)
+    for idx in range(4):
+        arr = base_arr.copy()
+        # Subtle deterministic tint progression so mock output differs visibly from raw input.
+        arr[..., 0] = np.clip(arr[..., 0].astype(np.int16) + 12 + idx * 4, 0, 255).astype(np.uint8)
+        fp = seq_dir / f'mock_frame_{idx:03d}.png'
+        Image.fromarray(arr).save(fp)
+        frame_paths.append(str(fp))
+
     mp4 = out_dir / 'render.mp4'
-    mp4.write_bytes(b'MOCK_MP4_OFFLINE_ONLY:' + prompt[:64].encode('utf-8'))
-    return mp4, frame_png
+    ffmpeg_bin = shutil.which('ffmpeg')
+    if ffmpeg_bin:
+        enc = subprocess.run(
+            [
+                ffmpeg_bin,
+                '-y', '-v', 'error',
+                '-framerate', '8',
+                '-i', str(seq_dir / 'mock_frame_%03d.png'),
+                '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart',
+                str(mp4),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if enc.returncode == 0 and mp4.is_file() and mp4.stat().st_size > 0:
+            decoded = decode_video_keyframes(mp4, out_dir / 'decoded-keyframes', max_frames=4)
+            if decoded:
+                return mp4, Path(decoded[0]), decoded
+    raise Failure('video_decode_failed', 'mock video encoding or decoding failed')
 
 
 class SingleGPUVideoAdapter:
@@ -194,7 +308,7 @@ class SingleGPUVideoAdapter:
         with shared_gpu_device_lock(self.cfg.gpu_lock_path):
             t0 = time.monotonic()
             if self.cfg.mock:
-                mp4, frame_png = _write_mock_video_artifacts(out, prompt=prompt, first_frame=first_frame)
+                mp4, frame_png, decoded_kfs = _write_mock_video_artifacts(out, prompt=prompt, first_frame=first_frame)
                 sent = ['structure_video', 'prompt'] + (['first_frame'] if first_frame else [])
                 if self.cfg.backend == 'worldrender_single_gpu':
                     if depth_path is not None:
@@ -209,6 +323,7 @@ class SingleGPUVideoAdapter:
                     structure_video_sha256=struct_sha,
                     output_video=str(mp4),
                     preview_frame_png=str(frame_png),
+                    keyframe_paths=decoded_kfs,
                     exported=exported,
                     sent=sent,
                     accepted=list(sent),
@@ -235,6 +350,8 @@ class SingleGPUVideoAdapter:
                 depth_path=depth_path,
                 cameras_path=cameras_path,
             )
+            # A successful process must supply a fresh, decodable video on every attempt.
+            (out / 'render.mp4').unlink(missing_ok=True)
             log_path = out / 'video-backend.log'
             with log_path.open('w', encoding='utf-8') as fh:
                 proc = subprocess.run(
@@ -251,6 +368,9 @@ class SingleGPUVideoAdapter:
             mp4 = out / 'render.mp4'
             if not mp4.is_file() or mp4.stat().st_size == 0:
                 raise Failure('video_backend_failed', f'missing output video: {mp4}')
+            decoded_kfs = decode_video_keyframes(mp4, out / 'decoded-keyframes', max_frames=4)
+            if not decoded_kfs:
+                raise Failure('video_decode_failed', f'no usable keyframes in {mp4}')
             receipt = VideoGenerationReceipt(
                 backend_name=self.cfg.backend,
                 mode='local_single_gpu',
@@ -258,6 +378,8 @@ class SingleGPUVideoAdapter:
                 first_frame_sha256=first_sha,
                 structure_video_sha256=struct_sha,
                 output_video=str(mp4),
+                preview_frame_png=decoded_kfs[0] if decoded_kfs else None,
+                keyframe_paths=decoded_kfs,
                 exported=exported,
                 sent=sent,
                 accepted=list(sent),

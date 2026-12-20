@@ -554,11 +554,16 @@ def test_r2_p0_6_scene_v2_judge_wiring_and_protocol_align_rejects_tampered_score
     )
     assert 'score_deliverable_unbound' in rep_unbound.gaps
 
+    from coworld.v5.protocol_align import load_scene_v2_defect_ids
     bound_score = {
+        'defects_present': dict.fromkeys(load_scene_v2_defect_ids(), False),
         'scores': good_dims,
         'overall': s2.overall,
         'passed': s2.passed,
-        'findings': [{'index': 0, 'passed': True, 'evidence': 'verified', 'views': ['view_0']}],
+        'findings': [
+            {'index': i, 'passed': True, 'evidence': 'verified', 'views': ['view_0']}
+            for i in range(len(case.get('must_have') or []) or 1)
+        ],
         'deliverable_blend_sha256': blend_sha,
         'case_sha256': case['content_sha256'],
     }
@@ -569,6 +574,7 @@ def test_r2_p0_6_scene_v2_judge_wiring_and_protocol_align_rejects_tampered_score
         deliverable_dir=deliv_a,
         run_dir=run_a,
         score_record=bound_score,
+        verified_view_ids={'view_0'},
         has_camera_evidence=True,
         has_temporal_evidence=True,
         independent_judge_isolated=True,

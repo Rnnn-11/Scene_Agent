@@ -570,7 +570,15 @@ def test_r3_p1_5_live_drivers_wire_real_diagnose_and_joint_edit_hooks(tmp_path):
         backend=backend,
     )
     assert rec is not None and rec.gate_passed is True
+    assert len(rec.trials) == 2
+    assert rec.trials[0].intervention_id == 'int-negative-control'
+    assert rec.trials[0].conclusion == 'ruled_out'
+    assert rec.trials[0].after_metric['visual_changed'] is False
+    assert rec.trials[1].intervention_id == 'int-surface-response'
+    assert rec.trials[1].conclusion == 'supported'
+    assert rec.trials[1].after_metric['visual_changed'] is True
     assert rec.diagnostic_evidence[0].source == 'blender_measured'
+    assert rec.diagnostic_evidence[1].source == 'blender_measured'
     assert dr.joint_edit_fn(
         ir=ir,
         world_revision='r1',
