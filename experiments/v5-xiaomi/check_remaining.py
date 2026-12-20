@@ -117,7 +117,8 @@ def worker(name, out):
         for var, default in (
             ('WORLDRENDER_CONTROL', '/tmp/worldrender_loras/worldrender/worldrender-h3-ref2va-proxy-control-lora.safetensors'),
             ('WORLDRENDER_SAMPLER', '/tmp/worldrender_loras/dmad/minimax_h3/dmad_minimax_h3_4step_lora_critic.safetensors')):
-            path = Path(os.getenv(var, default))
+            persistent = CKPT / 'WorldRender' / Path(default).relative_to('/tmp/worldrender_loras')
+            path = Path(os.getenv(var, persistent if persistent.is_file() else default))
             if not path.is_file() or path.stat().st_size < 1024:
                 raise FileNotFoundError(f'{var}: {path}')
     elif name == 'ltx_env':

@@ -95,3 +95,38 @@ def test_guard_blocks_busy_gpu(suite, tmp_path, monkeypatch):
     monkeypatch.setattr('coworld.guidance.solar_split.memory', lambda: 'test')
     with pytest.raises(suite.GuardStop):
         suite.guarded([], tmp_path/'log')
+
+
+def test_worldrender_verified_install_and_resume(suite, monkeypatch, tmp_path):
+    import hashlib
+    import types
+    import download_worldrender as wr
+
+    calls = []
+    data = b'abc' * 512
+
+    def download(repo, name, *, revision, local_dir, token):
+        calls.append(token)
+        path = local_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', types.SimpleNamespace(hf_hub_download=download))
+    for var in ('HF_HUB_OFFLINE', 'HF_HUB_DISABLE_XET'):
+        monkeypatch.setenv(var, '1')
+    monkeypatch.setattr(wr, 'FILES', [
+        (*entry[:4], len(data), hashlib.sha256(data).hexdigest()) for entry in wr.FILES
+    ])
+    root = tmp_path / 'WorldRender'
+    wr.main(root)
+    wr.main(root)
+    assert calls == [False, True]
+    monkeypatch.setattr(suite, 'CKPT', tmp_path)
+    monkeypatch.setattr(suite.sp, 'run', lambda *a, **kw: None)
+    for var in ('WORLDRENDER_CONTROL', 'WORLDRENDER_SAMPLER'):
+        monkeypatch.delenv(var, raising=False)
+    suite.worker('worldrender_env', tmp_path)
+    (root / wr.FILES[0][0] / wr.FILES[0][3]).write_bytes(b'x' * len(data))
+    with pytest.raises(SystemExit, match='SHA256'):
+        wr.main(root)
