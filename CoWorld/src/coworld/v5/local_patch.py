@@ -148,3 +148,45 @@ def apply_patch(proposal, errors, patch):
     if not signatures(remaining) < signatures(errors):
         raise Failure('invalid_patch', f'no strict improvement, rolled back: {remaining[:6]}')
     return trial, remaining
+
+
+class ReferencePatch(Strict):
+    """Keys are the exact invalid slots reported by the host, never arbitrary paths."""
+
+    replacements: dict[str, str]
+
+
+def invalid_references(proposal):
+    from ..world.spatial import MEDIA_TARGETS
+
+    nodes = {node.id for node in proposal.ir.nodes}
+    regions = {region.id for region in proposal.plan.regions}
+    missing = {}
+    for i, rel in enumerate(proposal.ir.spatial_relations):
+        if rel.subject not in nodes:
+            missing[f'{i}.subject'] = rel.subject
+        if rel.target not in nodes | regions | MEDIA_TARGETS:
+            missing[f'{i}.target'] = rel.target
+        for j, region in enumerate(rel.allowed_regions):
+            if region not in regions:
+                missing[f'{i}.allowed_regions.{j}'] = region
+    return missing
+
+
+def repair_references(proposal, patch):
+    missing = invalid_references(proposal)
+    if not missing or patch.replacements.keys() != missing.keys():
+        raise Failure('invalid_patch', 'Replace exactly the reported missing references')
+    trial = proposal.model_copy(deep=True)
+    for key, value in patch.replacements.items():
+        index, field, *slot = key.split('.')
+        rel = trial.ir.spatial_relations[int(index)]
+        if slot:
+            rel.allowed_regions[int(slot[0])] = value
+        else:
+            setattr(rel, field, value)
+    # Preserve stable relation IDs and recheck constraints including self references.
+    trial.ir.spatial_relations = [
+        SpatialRelation.model_validate(rel.model_dump()) for rel in trial.ir.spatial_relations
+    ]
+    return trial

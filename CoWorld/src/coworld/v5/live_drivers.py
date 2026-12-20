@@ -294,7 +294,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         return call('v5_intent', brief, SceneIntent, check=anchored)
 
     def plan(prompt, context, folder, ledger):
+        from .local_patch import ReferencePatch, invalid_references, repair_references
+
         candidates = []
+        reference_candidates = []
 
         def validate(proposal):
             scene = proposal.ir
@@ -303,7 +306,14 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 from .plan_repair import diagnose_tree
 
                 diagnose_tree(scene)
-            scene.validate_tree(proposal.plan, allow_pending_groups=pending)
+            try:
+                scene.validate_tree(proposal.plan, allow_pending_groups=pending)
+            except Failure as exc:
+                if exc.code == 'invalid_ir' and str(exc).startswith('spatial relation '):
+                    missing = invalid_references(proposal)
+                    if missing:
+                        reference_candidates.append((proposal, missing))
+                raise
             if (
                 proposal.style.version != 'V0'
                 or proposal.style.anchor_ref
@@ -359,8 +369,57 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         try:
             return call('v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates)
         except Failure as exc:
-            if exc.code != 'invalid_response' or not candidates:
+            if exc.code != 'invalid_response' or not (candidates or reference_candidates):
                 raise
+        if not candidates:
+            # Replay old proposals unchanged before requesting a new, bounded repair.
+            original, missing = min(reversed(reference_candidates), key=lambda pair: len(pair[1]))
+            request = {
+                'task': (
+                    'Repair only the invalid relation slots. Return replacements keyed exactly '
+                    'as missing. Subject must be a node ID, never a region or prototype. '
+                    'Target must be an existing node, region or valid medium. allowed_regions '
+                    'must be region IDs. Preserve the intended relationship. If no faithful '
+                    'mapping exists return empty replacements.'
+                ),
+                'brief': context.get('brief', context),
+                'missing': missing,
+                'relations': {str(i): rel.model_dump() for i, rel in enumerate(original.ir.spatial_relations)
+                              if any(k.startswith(f'{i}.') for k in missing)},
+                'nodes': [n.model_dump(include={'id','region','parent','prototype_id','brief','base','size'})
+                          for n in original.ir.nodes],
+                'regions': [r.model_dump() for r in original.plan.regions],
+            }
+
+            for attempt in range(1, cfg.max_failed_repairs + 1):
+                record = {
+                    'kind': 'reference', 'attempt': attempt, 'limit': cfg.max_failed_repairs,
+                    'status': 'requested', 'nodes': len(original.ir.nodes), 'conflicts': len(missing),
+                }
+                path = run / 'optimization' / 'plan-repair.json'
+                if not cached_only:
+                    write(path, record)
+                request['attempt'] = attempt
+                patch = None
+                try:
+                    patch = call('v5_plan', dict(request), ReferencePatch, once=True)
+                    result = validate(repair_references(original, patch))
+                except (ValueError, Failure) as exc:
+                    if isinstance(exc, Failure) and exc.code not in (
+                        'invalid_response', 'invalid_ir', 'invalid_patch', 'invalid_style',
+                    ):
+                        raise
+                    if not cached_only:
+                        write(path, dict(record, status='rolled_back', error=str(exc)[:1000]))
+                    if candidates:
+                        break
+                    request['feedback'] = {'error': str(exc)[:1000], 'patch': patch.model_dump() if patch else None}
+                    if attempt == cfg.max_failed_repairs:
+                        raise Failure('invalid_response', f'v5_plan: {str(exc)[:1000]}') from exc
+                else:
+                    if not cached_only:
+                        write(path, dict(record, status='accepted', conflicts=0, patch=patch.model_dump()))
+                    return result
         best, errors = min(candidates, key=lambda pair: len(pair[1]))
         feedback = None
 

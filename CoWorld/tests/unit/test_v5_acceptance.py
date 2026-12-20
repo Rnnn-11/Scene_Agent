@@ -1072,3 +1072,48 @@ def test_shared_floor_bracing_and_passage_roles(tmp_path):
         e['kind'] == 'mesh_void_intrusion' and e['role'] == 'protected passage'
         for e in gate.l4_mesh_check['conflicts']
     )
+
+
+@pytest.mark.parametrize('unknown', ['room', 'missing_part'])
+def test_reference_patch_after_rejected_proposals(tmp_path, monkeypatch, unknown):
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene(2)
+    ir.spatial_relations = [SpatialRelation(subject=unknown, target='unit_1',
+        relation='clearance_from', min_clearance_m=0.02)]
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        title = payload['response_schema']['title']
+        calls.append(title)
+        if title == 'Proposal':
+            return {'ir': ir.model_dump(), 'plan': plan.model_dump(), 'style': style.model_dump()}
+        assert title == 'ReferencePatch'
+        assert payload['input']['missing'] == {'0.subject': unknown}
+        if calls.count(title) == 1:
+            return {'replacements': {'0.subject': 'unit_1'}}
+        return {'replacements': {'0.subject': 'unit_0'}}
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    _, result, _ = drivers.plan_fn('', {}, tmp_path, None)
+    assert calls.count('ReferencePatch') == 2
+    assert result.spatial_relations[0].subject == 'unit_0'
+    assert result.spatial_relations[0].min_clearance_m == 0.02
+    assert result.nodes == ir.nodes
+
+
+def test_reference_patch_preserves_valid_slots(tmp_path, monkeypatch):
+    from coworld.world.spatial import SpatialRelation
+    from coworld.v5.local_patch import ReferencePatch, repair_references
+    from coworld.v5.live_drivers import Proposal
+
+    ir, plan, style = scene(2)
+    ir.spatial_relations = [SpatialRelation(subject='unit_0', target='bad',
+        relation='contained_in', allowed_regions=['bad'])]
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    fixes = {'0.target': 'room', '0.allowed_regions.0': 'room'}
+    with pytest.raises(Failure, match='exactly'):
+        repair_references(proposal, ReferencePatch(replacements={**fixes, '0.subject':'unit_1'}))
+    trial = repair_references(proposal, ReferencePatch(replacements=fixes))
+    trial.ir.validate_tree(plan)
+    assert ir.spatial_relations[0].allowed_regions == ['bad']
