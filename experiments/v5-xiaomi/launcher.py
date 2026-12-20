@@ -20,7 +20,7 @@ LEGACY = ROOT.parent.parent / 'Agent_tryout'
 CLI = [sys.executable, '-u', '-m', 'coworld.cli', '--config', str(CONFIG)]
 
 
-def smoke(sandbox, tmp):
+def smoke(sandbox, tmp, *, return_scene=False):
     """Exercise the actual build, reopen, BVH, motion, RGB and mask paths without a model."""
     from coworld.backends import BlenderNativeBackend
     from coworld.scene_records import ScenePlan
@@ -90,6 +90,8 @@ def smoke(sandbox, tmp):
     if cap.coverage['obj']['status'] != 'verified':
         raise RuntimeError('Blender mask verification failed')
     print('Blender ' + sandbox + ' build / reopen / motion / RGB / mask OK')
+    if return_scene:
+        return backend, ws, ir
     return next(iter(cap.rgb_paths.values()))
 
 

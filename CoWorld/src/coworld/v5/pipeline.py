@@ -357,12 +357,19 @@ def _render_and_encode_structure_video(
             )
         )
 
-    cap = backend.capture_views_and_masks(ws, out / 'structure-frames', ir=ir, cameras=traj_cams)
+    # Bound Blender worker time and per-process RGB/mask memory for full H3 clips.
+    rgb_paths = {}
+    for start in range(0, num_frames, 16):
+        folder = out / 'structure-frames'
+        if num_frames > 16:
+            folder /= f'batch-{start:03d}'
+        cap = backend.capture_views_and_masks(ws, folder, ir=ir, cameras=traj_cams[start:start+16])
+        rgb_paths.update(cap.rgb_paths)
     seq_dir = out / 'seq-frames'
     seq_dir.mkdir(parents=True, exist_ok=True)
     frame_paths: list[str] = []
     for idx, cam in enumerate(traj_cams):
-        src_png = Path(cap.rgb_paths[cam.name])
+        src_png = Path(rgb_paths[cam.name])
         dst_png = seq_dir / f'frame_{idx:03d}.png'
         shutil.copyfile(src_png, dst_png)
         frame_paths.append(str(src_png))
@@ -376,6 +383,7 @@ def _render_and_encode_structure_video(
             str(fps),
             '-i',
             str(seq_dir / 'frame_%03d.png'),
+            '-frames:v', str(num_frames),
             '-c:v',
             'libx264',
             '-pix_fmt',
@@ -612,6 +620,7 @@ def _make_daemon_ctx(cfg: V5Config, run: Path, *, allow_image: bool, gpu_lock_pa
         return QwenDaemonClient(
             weights=cfg.qwen_weights,
             python_bin=cfg.qwen_python,
+            ready_timeout_s=1800,
             steps=cfg.qwen_steps,
             log_path=run / 'guidance/qwen-daemon.log',
             gpu_lock_path=gpu_lock_path,
@@ -930,7 +939,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         video_adapter = drivers.video_adapter
         if control.allow_video and video_adapter is None:
             v_backend = exp_policy.video_backend or 'solar_single_gpu'
+            solar_paths = SingleGPUVideoConfig.solar_paths() if v_backend == 'solar_single_gpu' else {}
             v_cfg = SingleGPUVideoConfig(
+                **solar_paths,
+                qwen_weights=cfg.qwen_weights,
                 backend=v_backend,
                 mock=cfg.video_mock,
                 gpu_lock_path=str(control.gpu_lock_path),
@@ -1672,14 +1684,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             daemon.close()
                         req_dest = dest_dir / req.request_id if req.trigger_kind == 'active' else dest_dir
                         # P0-2: Render sequential Blender trajectory frames and encode a real ffprobe-verified H.264 MP4!
+                        real_solar = (isinstance(video_adapter, SingleGPUVideoAdapter)
+                                      and video_adapter.cfg.backend == 'solar_single_gpu'
+                                      and not video_adapter.cfg.mock)
+                        if real_solar and exp_policy.group == 'E3' and first_frame is None:
+                            raise Failure('missing_guidance', 'E3 requires an admitted first-frame anchor')
                         mp4_path, structure_frames, vid_meta = _render_and_encode_structure_video(
                             backend=backend,
                             ws=Path(state.workspace),
                             ir=ir,
                             out_dir=req_dest,
                             target_node_id=target_node_id,
-                            num_frames=4,
-                            fps=8,
+                            num_frames=158 if real_solar else 4,
+                            fps=24 if real_solar else 8,
                         )
                         use_ff = None if exp_policy.group == 'E2' else first_frame
                         effective_prompt = (

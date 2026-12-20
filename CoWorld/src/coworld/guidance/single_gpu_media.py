@@ -4,9 +4,8 @@ Implements CoWorld V5.3.1 Section 11.5:
 - Single shared GPU device lock (`max_local_gpu_jobs=1`) across Qwen-Image-Edit, SolarRenderer,
   WorldRender, and auxiliary GPU verifiers so only one heavyweight model occupies the 80GB GPU.
 - Zero external media API calls and zero automatic weight downloads (`HF_HUB_OFFLINE=1`).
-- SolarRenderer single-GPU mode incorporates the verified tail-block CPU offload strategy
-  (`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `OMNI_CPU_OFFLOAD=1`, `--offload-blocks`),
-  cleanly supporting E2 (`first_frame=None`) vs E3 (`first_frame=anchor.png`).
+- SolarRenderer encodes local inputs, samples with layer offload and chunked FFNs, then
+  decodes in a fresh process. E2 omits the first frame, E3 supplies the admitted anchor.
 - WorldRender single-GPU adapter supports proxy + optional depth/cameras/first-frame sharing
   the same MiniMax-H3 base directory.
 - Explicit offline mock mode (`mock=True`) is strictly labeled `offline_mock` and never
@@ -16,6 +15,7 @@ Implements CoWorld V5.3.1 Section 11.5:
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from contextlib import contextmanager
@@ -35,15 +35,23 @@ class SingleGPUVideoConfig(Strict):
 
     backend: Literal['solar_single_gpu', 'worldrender_single_gpu'] = 'solar_single_gpu'
     python_bin: str = '/tmp/h3-env/bin/python'
-    h3_dir: str = '/dev/shm/Minimax-H3'
+    h3_dir: str = '/mnt/vlm-ks3/chenkaijin/ckpt/Minimax-H3/Minimax-H3'
     repo_dir: str = '/mnt/vlm-ks3/chenkaijin/solarrenderer'
     control_lora: str | None = None
     sampler_lora: str | None = None
-    offload_blocks: int = Field(default=16, ge=0, le=50)
+    offload_blocks: int = Field(default=6, ge=0, le=24)
+    ff_chunk: int = Field(default=1024, ge=0)
+    qwen_weights: str | None = None
     device: str = 'cuda:0'
-    timeout_s: int = Field(default=1200, ge=30, le=7200)
+    timeout_s: int = Field(default=7200, ge=30, le=7200)
     gpu_lock_path: str = 'runs/.v531-gpu0.lock'
     mock: bool = False
+
+    @staticmethod
+    def solar_paths() -> dict[str, str]:
+        return {field: os.environ[var] for field, var in (
+            ('python_bin', 'H3_PYTHON'), ('h3_dir', 'H3_WEIGHTS'), ('repo_dir', 'SOLAR_DIR')
+        ) if os.environ.get(var)}
 
 
 class VideoGenerationReceipt(Strict):
@@ -64,6 +72,8 @@ class VideoGenerationReceipt(Strict):
     accepted: list[str] = Field(default_factory=list)
     consumption_verified: list[str] = Field(default_factory=list)
     offload_blocks: int = 0
+    ff_chunk: int = 0
+    solar_stages: dict[str, Any] = Field(default_factory=dict)
     elapsed_s: float = 0.0
     vram_peak_mib: float | None = None
     external_api_used: bool = False
@@ -233,25 +243,20 @@ class SingleGPUVideoAdapter:
         }
         sent = ['structure_video', 'prompt']
         if self.cfg.backend == 'solar_single_gpu':
-            # Uses upstream single-process scripts/render.py (its --first defaults to '' when omitted, so E2 omits --first).
+            env.pop('SOLAR_SPLIT_PHASE', None)
+            env.pop('SOLAR_SPLIT_OUT', None)
+            env.update(H3_WEIGHTS=str(Path(self.cfg.h3_dir).resolve()),
+                       SOLAR_DIR=str(Path(self.cfg.repo_dir).resolve()))
             argv = [
-                self.cfg.python_bin,
-                str(Path(self.cfg.repo_dir) / 'scripts/render.py'),
-                '--h3',
-                self.cfg.h3_dir,
-                '--structure',
-                str(structure_video.resolve()),
-                '--prompt',
-                str(prompt_file.resolve()),
-                '--out',
-                str((out_dir / 'render.mp4').resolve()),
-                '--forwards',
-                '4',
+                self.cfg.python_bin, '-u', str(Path(__file__).with_name('solar_split.py').resolve()),
+                '--structure', str(structure_video.resolve()), '--prompt', str(prompt_file.resolve()),
+                '--output-dir', str(out_dir.resolve()), '--blocks', str(self.cfg.offload_blocks),
+                '--ff-chunk', str(self.cfg.ff_chunk),
             ]
             if self.cfg.control_lora:
-                argv += ['--control', self.cfg.control_lora]
+                argv += ['--control', str(Path(self.cfg.control_lora).resolve())]
             if self.cfg.sampler_lora:
-                argv += ['--fewstep', self.cfg.sampler_lora]
+                argv += ['--fewstep', str(Path(self.cfg.sampler_lora).resolve())]
             if first_frame is not None:
                 argv += ['--first', str(first_frame.resolve())]
                 sent.append('first_frame')
@@ -300,13 +305,23 @@ class SingleGPUVideoAdapter:
         out = Path(out_dir).resolve()
         out.mkdir(parents=True, exist_ok=True)
         prompt_file = out / 'prompt.txt'
-        prompt_file.write_text(prompt, encoding='utf-8')
+        solar = self.cfg.backend == 'solar_single_gpu' and not self.cfg.mock
+        if solar:
+            anchor = ' <Video 2> is the appearance anchor at frame zero.' if first_frame else ''
+            prompt = (
+                f'subject_definitions:\n<Video 1> is a Blender camera trajectory through the scene.{anchor}\n\n'
+                'summary:\n[Shot 1] Follow the structure and camera motion of <Video 1>.\n\n'
+                'retention_analysis:\nPreserve geometry, object counts, occlusion and motion.\n\n'
+                f'detailed_description:\n{prompt}\n\noverall_soundscape:\nSilent.\n\nnon_diegetic_music:\nNone.'
+            )
         struct_sha = filehash(structure_video) if structure_video.is_file() else None
         first_sha = filehash(first_frame) if (first_frame and first_frame.is_file()) else None
         exported = list(exported_conditions or ['structure_video', 'prompt'])
 
         with shared_gpu_device_lock(self.cfg.gpu_lock_path):
             t0 = time.monotonic()
+            prompt_file.write_text(prompt, encoding='utf-8')
+            (out / 'video-receipt.json').unlink(missing_ok=True)
             if self.cfg.mock:
                 mp4, frame_png, decoded_kfs = _write_mock_video_artifacts(out, prompt=prompt, first_frame=first_frame)
                 sent = ['structure_video', 'prompt'] + (['first_frame'] if first_frame else [])
@@ -352,17 +367,27 @@ class SingleGPUVideoAdapter:
             )
             # A successful process must supply a fresh, decodable video on every attempt.
             (out / 'render.mp4').unlink(missing_ok=True)
+            if solar and self.cfg.qwen_weights:
+                from .solar_split import advise_cache
+                for part in ('transformer', 'text_encoder', 'vae'):
+                    advise_cache(Path(self.cfg.qwen_weights) / part)
             log_path = out / 'video-backend.log'
-            with log_path.open('w', encoding='utf-8') as fh:
-                proc = subprocess.run(
-                    argv,
-                    cwd=self.cfg.repo_dir,
-                    env=env,
-                    stdout=fh,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                    timeout=self.cfg.timeout_s,
+            with log_path.open('a', encoding='utf-8') as fh:
+                proc = subprocess.Popen(
+                    argv, cwd=self.cfg.repo_dir, env=env, stdout=fh,
+                    stderr=subprocess.STDOUT, start_new_session=True,
                 )
+                try:
+                    proc.wait(timeout=self.cfg.timeout_s)
+                except subprocess.TimeoutExpired as exc:
+                    raise Failure('video_backend_failed', f'timeout, see {log_path}') from exc
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
             if proc.returncode != 0:
                 raise Failure('video_backend_failed', f'exit={proc.returncode}, see {log_path}')
             mp4 = out / 'render.mp4'
@@ -371,6 +396,20 @@ class SingleGPUVideoAdapter:
             decoded_kfs = decode_video_keyframes(mp4, out / 'decoded-keyframes', max_frames=4)
             if not decoded_kfs:
                 raise Failure('video_decode_failed', f'no usable keyframes in {mp4}')
+            stages = {}
+            if solar:
+                try:
+                    manifest = json.loads((out / 'solar-stages.json').read_text())
+                    stages = manifest['stages']
+                    binding = manifest['binding']
+                    if set(stages) != {'encode', 'sample', 'decode'}:
+                        raise ValueError('incomplete Solar run')
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise Failure('video_backend_failed', 'Invalid Solar stage report') from exc
+                if (binding.get('structure') != struct_sha or binding.get('first') != first_sha
+                        or binding.get('prompt') != filehash(prompt_file)
+                        or stages['decode'].get('sha256') != filehash(mp4)):
+                    raise Failure('video_backend_failed', 'Solar inputs or output changed')
             receipt = VideoGenerationReceipt(
                 backend_name=self.cfg.backend,
                 mode='local_single_gpu',
@@ -385,6 +424,9 @@ class SingleGPUVideoAdapter:
                 accepted=list(sent),
                 consumption_verified=list(sent),
                 offload_blocks=self.cfg.offload_blocks,
+                ff_chunk=self.cfg.ff_chunk if solar else 0,
+                solar_stages=stages,
+                vram_peak_mib=max((v['peak_mib'] for v in stages.values()), default=None),
                 elapsed_s=round(time.monotonic() - t0, 3),
                 external_api_used=False,
                 external_media_api_cost=0.0,
