@@ -1,5 +1,6 @@
 """Offline single-GPU SolarRenderer encoder, sampler and decoder for trusted local inputs."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 from fractions import Fraction
 import json
@@ -88,8 +89,34 @@ def local_index(h3, folder):
             (folder / child.name).symlink_to(child)
 
 
+@contextmanager
+def one_shot_text_encoder(encoders):
+    """The isolated encode worker consumes exactly one Ref2VA presentation."""
+    original = encoders.get_qwen3vl_prompt_embeds
+    finished = False
+
+    def once(text_encoder, *args, **kwargs):
+        nonlocal finished
+        if finished:
+            raise RuntimeError("Unexpected second text encoding in one Solar worker")
+        print("Solar text forward started", flush=True)
+        result = original(text_encoder, *args, **kwargs)
+        # Only the result is needed by later blocks. Discard storage before
+        # ComponentsManager can move the whole model back to CPU for VAE.
+        text_encoder.to_empty(device="meta")
+        finished = True
+        print("Solar text embeddings ready; released encoder weights", flush=True)
+        return result
+
+    with patch.object(encoders, "get_qwen3vl_prompt_embeds", once):
+        yield
+    if not finished:
+        raise RuntimeError("Solar did not run the expected Ref2VA text encoder")
+
+
 def encode(args, device):
     import render
+    from diffusers.modular_pipelines.minimax_h3 import encoders
     from safetensors import safe_open
 
     text = args.prompt.read_text().strip()
@@ -103,7 +130,9 @@ def encode(args, device):
     with tempfile.TemporaryDirectory(prefix="solar-index-") as folder:
         local_index(args.h3, Path(folder))
         encoder = render.load_encoder(folder, str(device))
-        render.encode_sample(encoder, item, str(tmp))
+        print("Solar encoder pipelines loaded; encoding structure", flush=True)
+        with one_shot_text_encoder(encoders):
+            render.encode_sample(encoder, item, str(tmp))
     with safe_open(str(tmp), framework="pt", device="cpu") as f:
         required = ["prompt_embeds", "target_latents", "observation_0_latents"]
         if first:
@@ -115,6 +144,7 @@ def encode(args, device):
                 raise ValueError(f"Missing or empty encoder output: {name}")
         print("Verified encoded tensors", required, flush=True)
     tmp.replace(args.member)
+    print("Solar encoded member saved", flush=True)
 
 
 def advise_cache(folder):

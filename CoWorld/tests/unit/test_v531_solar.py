@@ -142,7 +142,13 @@ def test_solar_fresh_encode_contract(tmp_path, monkeypatch, use_first):
             observations.append(first)
         return {'observations': observations}
 
+    encoders = SimpleNamespace(get_qwen3vl_prompt_embeds=lambda model: 'embeddings')
+    monkeypatch.setitem(sys.modules, 'diffusers.modular_pipelines.minimax_h3',
+                        SimpleNamespace(encoders=encoders))
+
     def encode_sample(encoder, item, dest):
+        model = SimpleNamespace(to_empty=lambda device: None)
+        assert encoders.get_qwen3vl_prompt_embeds(model) == 'embeddings'
         assert encoder[1] == 'cuda:0'
         assert (Path(encoder[0])/'modular_model_index.json').exists()
         assert len(item['observations']) == 1 + use_first
@@ -185,3 +191,30 @@ def test_solar_hot_weights_and_memory_limits(tmp_path):
     assert read(150, 20, 85, 5, 90, shmem=70).limit() == 'pressure'
     assert read(150, 20, 85, 5, 90, dirty=45, writeback=22).limit() == 'pressure'
     assert read(170, 20, 85, 5, 90).limit(starting=True) == 'total'
+
+
+def test_one_shot_releases_only_after_success_and_restores_hook():
+    events = []
+    model = SimpleNamespace(to_empty=lambda device: events.append(device))
+    result = object()
+
+    def forward(text_encoder, *, token_ids):
+        assert text_encoder is model
+        events.append(token_ids)
+        return result
+
+    encoders = SimpleNamespace(get_qwen3vl_prompt_embeds=forward)
+    with split.one_shot_text_encoder(encoders):
+        assert encoders.get_qwen3vl_prompt_embeds(model, token_ids=[1]) is result
+        assert events == [[1], 'meta']
+        with pytest.raises(RuntimeError, match='second'):
+            encoders.get_qwen3vl_prompt_embeds(model, token_ids=[2])
+    assert encoders.get_qwen3vl_prompt_embeds is forward
+    with pytest.raises(RuntimeError, match='did not run'):
+        with split.one_shot_text_encoder(encoders):
+            pass
+    with pytest.raises(TypeError):
+        with split.one_shot_text_encoder(encoders):
+            encoders.get_qwen3vl_prompt_embeds(model)
+    assert events == [[1], 'meta']
+    assert encoders.get_qwen3vl_prompt_embeds is forward
