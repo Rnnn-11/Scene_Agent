@@ -14,6 +14,36 @@ from unittest.mock import patch
 GIB = 1024**3
 
 
+def chunk_feed_forward(model, rows):
+    """Bound temporary SwiGLU/LoRA projections without splitting attention."""
+    import torch
+
+    def wrap(forward):
+        def chunked(hidden_states, *args, **kwargs):
+            if torch.is_grad_enabled() or hidden_states.shape[-2] <= rows:
+                return forward(hidden_states, *args, **kwargs)
+            # H3 uses packed token rows. Write into a single output allocation.
+            output = None
+            for start in range(0, hidden_states.shape[-2], rows):
+                part = forward(hidden_states[..., start:start + rows, :], *args, **kwargs)
+                if output is None:
+                    output = part.new_empty((*hidden_states.shape[:-1], part.shape[-1]))
+                output[..., start:start + rows, :].copy_(part)
+                del part
+            return output
+        return chunked
+
+    if not rows:
+        return
+    stacks = [m for n, m in model.named_modules()
+              if n.split(".")[-1] == "transformer_blocks" and isinstance(m, torch.nn.ModuleList)]
+    if len(stacks) != 1 or not len(stacks[0]):
+        raise RuntimeError("Expected one H3 transformer_blocks stack")
+    for block in stacks[0]:
+        block.ff.forward = wrap(block.ff.forward)
+    print(f"Chunked {len(stacks[0])} H3 feed-forward layers at {rows} token rows")
+
+
 def offload_blocks(model, count, device):
     import torch
     from accelerate import cpu_offload
@@ -68,6 +98,7 @@ def sample(args, device):
                                         str(device), causal=args.causal)
     if len(models) != 1 or renderer[1].video_vae is not None:
         raise RuntimeError("Unsupported renderer loader")
+    chunk_feed_forward(models[0], args.ff_chunk)
     offload_blocks(models[0], args.blocks, device)
     torch.cuda.empty_cache()
     print("Sampling, allocated GiB", torch.cuda.memory_allocated()/GIB)
@@ -168,11 +199,15 @@ def supervise(args, stage):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blocks", type=int, choices=range(0, 25), default=6)
+    parser.add_argument("--ff-chunk", type=int, default=0, metavar="ROWS",
+                        help="Limit packed token rows per feed-forward call (0 disables)")
     parser.add_argument("--causal", action="store_true")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--member", type=Path)
     group.add_argument("--decode", type=Path, help="Directory with saved latent.safetensors")
     args = parser.parse_args()
+    if args.ff_chunk < 0:
+        parser.error("--ff-chunk must be nonnegative")
     args.root = Path(os.environ["SOLAR_DIR"]).resolve()
     args.h3 = Path(os.environ["H3_WEIGHTS"]).resolve()
     if args.member:
