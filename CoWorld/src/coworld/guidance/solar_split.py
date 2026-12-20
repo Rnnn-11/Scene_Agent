@@ -16,6 +16,7 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 GIB = 1024**3
+TOTAL_LIMIT_GIB = 190
 
 
 def chunk_feed_forward(model, rows):
@@ -306,11 +307,9 @@ class Memory(NamedTuple):
     rss: float
     pressure: float
 
-    def limit(self, starting=False):
-        limits = (170, 120, 48) if starting else (175, 125, 55)
-        for name, limit in zip(("total", "pressure", "rss"), limits):
-            if getattr(self, name) >= limit:
-                return name
+    def limit(self):
+        if self.total >= TOTAL_LIMIT_GIB:
+            return f"total >= {TOTAL_LIMIT_GIB} GiB"
         return None
 
 
@@ -335,14 +334,14 @@ def supervise(args, stage):
     if free < 80000:
         raise SystemExit(f"Start refused: GPU free {free} MiB < 80000")
     mem = memory()
-    if stage == "encode" and mem.total >= 95 and mem.pressure < 120 and mem.rss < 48:
+    if stage == "encode" and mem.total >= 95:
         # A cold text encoder can read another 62 GiB. The sampler's mapped
         # weights are not needed in this process. Keep the raw ceiling intact.
         print("Before encode: advising release of idle transformer_ref pages", mem, flush=True)
         advise_cache(args.h3 / "transformer_ref")
         mem = memory()
     print(stage, "free MiB", free, "GiB", mem, flush=True)
-    reason = mem.limit(starting=True)
+    reason = mem.limit()
     if reason:
         raise SystemExit(f"Start refused: {reason} limit, {mem}")
     cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *sys.argv[1:]]

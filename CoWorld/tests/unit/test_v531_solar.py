@@ -185,12 +185,38 @@ def test_solar_hot_weights_and_memory_limits(tmp_path):
 
     mem = read(127.882, 16.096, 89.27, 2.844, 92.114)
     assert mem.working > 125 and mem.pressure < 40
-    assert mem.limit() is None and mem.limit(starting=True) is None
-    assert read(175, 16, 130, 5, 135).limit() == 'total'
-    assert read(130, 55, 65, 0, 65).limit() == 'rss'
-    assert read(150, 20, 85, 5, 90, shmem=70).limit() == 'pressure'
-    assert read(150, 20, 85, 5, 90, dirty=45, writeback=22).limit() == 'pressure'
-    assert read(170, 20, 85, 5, 90).limit(starting=True) == 'total'
+    assert mem.limit() is None
+    assert split.Memory(167.29, 102.63, 55.29, 75.04).limit() is None
+    assert read(175, 16, 130, 5, 135).limit() is None
+    assert read(150, 20, 85, 5, 90, shmem=70).pressure == 130
+    assert read(150, 20, 85, 5, 90, dirty=45, writeback=22).pressure == 127
+    assert read(189.99, 80, 20, 5, 25).limit() is None
+    assert read(190, 16, 130, 5, 135).limit() == 'total >= 190 GiB'
+
+
+@pytest.mark.parametrize('at_start', [True, False])
+def test_solar_total_limit_at_start_and_during_encode(tmp_path, monkeypatch, at_start):
+    from unittest.mock import Mock
+
+    hot = split.Memory(189, 180, 70, 140)
+    full = split.Memory(190, 100, 30, 50)
+    readings = iter([full, full] if at_start else [hot, hot, hot, full])
+    monkeypatch.setattr(split, 'memory', lambda: next(readings))
+    monkeypatch.setattr(split.sp, 'check_output', lambda *a, **kw: '81090')
+    monkeypatch.setattr(split.time, 'sleep', lambda _: None)
+    child = Mock()
+    child.poll.return_value = None
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(split.sp, 'Popen', launch)
+    args = SimpleNamespace(out=tmp_path, h3=tmp_path, structure=tmp_path/'clip.mp4')
+    with pytest.raises(SystemExit, match='total >= 190 GiB'):
+        split.supervise(args, 'encode')
+    if at_start:
+        launch.assert_not_called()
+    else:
+        launch.assert_called_once()
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
 
 
 def test_one_shot_releases_only_after_success_and_restores_hook():
