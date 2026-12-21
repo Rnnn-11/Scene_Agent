@@ -8,7 +8,7 @@ from pydantic import Field, FiniteFloat
 from ..contracts import Strict
 from ..workspace import Failure, canonical
 from ..world.ir import Prototype, RecursiveNode, WorldIR
-from ..world.massing import _box_separation_3d, ir_conflicts
+from ..world.massing import _box_separation_3d, corners, ir_conflicts
 from ..world.spatial import SpatialRelation
 
 
@@ -25,15 +25,61 @@ class PlanPatch(Strict):
     connections: list[Connection] = Field(default_factory=list)
 
 
+def translation_scope(scene, errors):
+    """Use the same move permissions for the planner and the patch validator."""
+    ids = {nid for e in errors for nid in e.get('ids', [])}
+    tracked = {t['node_id'] for t in scene.motion_graph}
+    supports = {n.support for n in scene.nodes}
+    supports.update(r.target for r in scene.spatial_relations if r.relation == 'supported_by')
+    locked = {}
+    for node in scene.nodes:
+        if node.id not in ids:
+            continue
+        if not node.editable:
+            locked[node.id] = 'not editable'
+        elif node.id in tracked or node.authoring_mode == 'motion_code':
+            locked[node.id] = 'motion'
+        elif node.authoring_mode == 'group':
+            locked[node.id] = 'group'
+        elif node.id in supports:
+            locked[node.id] = 'support'
+    return {n.id for n in scene.nodes if n.id in ids and n.id not in locked}, locked
+
+
+def region_translation_bounds(proposal, errors):
+    """Feasible world-space deltas for all oriented solids in a single XZ region."""
+    regions = {r.id: r for r in proposal.plan.regions}
+    outside = {nid for e in errors if e['kind'] == 'outside_region' for nid in e['ids']}
+    crossing = {r.subject for r in proposal.ir.spatial_relations if r.relation == 'crosses'}
+    bounds = {}
+    for node in proposal.ir.nodes:
+        if node.id not in outside or node.id in crossing:
+            continue
+        points = [p for v in node.effective_volumes() if v.kind == 'solid' for p in corners(v)]
+        if not points:
+            continue
+        region = regions[node.region]
+        axes = {}
+        for axis, coords, i in (('dx', [x for x, _ in points], 0), ('dz', [z for _, z in points], 2)):
+            half = region.extents[i] / 2 + 0.001
+            axes[axis] = [region.center[i] - half - min(coords), region.center[i] + half - max(coords)]
+        bounds[node.id] = dict(**axes, fits=all(lo <= hi for lo, hi in axes.values()))
+    return bounds
+
+
 def patch_context(brief, proposal, errors):
     scene = proposal.ir
     ids = {nid for e in errors for nid in e.get('ids', [])}
     local = [n for n in scene.nodes if n.id in ids]
     regions = {n.region for n in local}
+    allowed, locked = translation_scope(scene, errors)
     return {
         'task': (
             'Repair the existing proposal. Return only a local patch matching response_schema. '
-            'Translate editable static leaves involved in conflicts by world-space xyz deltas. '
+            'Translate only IDs listed in translatable_ids, by world-space xyz deltas. '
+            'Omit locked IDs even for zero moves. Region extents are FULL widths, not radii. '
+            'region_translation_bounds gives necessary [min,max] dx,dz for each affected leaf. '
+            'If fits is false, translation cannot contain the leaf. Do not guess a move. '
             'Only if the intended attachment is indirect, supply a physical connecting instance '
             'and a fresh prototype per failed attached_to relation. Its solids must reach both '
             'endpoints and clear other geometry. The host adds both contacts and cross-region '
@@ -41,6 +87,9 @@ def patch_context(brief, proposal, errors):
         ),
         'brief': brief,
         'conflicts': errors,
+        'translatable_ids': sorted(allowed),
+        'locked_ids': locked,
+        'region_translation_bounds': region_translation_bounds(proposal, errors),
         'terrain': scene.terrain.model_dump(),
         'style': proposal.style.model_dump(),
         'existing_prototypes': sorted(scene.prototype_map()),
@@ -63,14 +112,11 @@ def apply_patch(proposal, errors, patch):
     trial = proposal.model_copy(deep=True)
     scene = trial.ir
     nodes = {n.id: n for n in scene.nodes}
-    ids = {nid for e in errors for nid in e.get('ids', [])}
-    fixed = {t['node_id'] for t in scene.motion_graph} | {n.support for n in scene.nodes}
-    fixed.update(r.target for r in scene.spatial_relations if r.relation == 'supported_by')
-    fixed.update(
-        n.id for n in scene.nodes if not n.editable or n.authoring_mode in ('group', 'motion_code')
-    )
-    if patch.translations.keys() - ((ids & nodes.keys()) - fixed):
-        raise Failure('invalid_patch', 'translation outside editable conflict set')
+    allowed, locked = translation_scope(scene, errors)
+    forbidden = patch.translations.keys() - allowed
+    if forbidden:
+        reasons = {nid: locked.get(nid, 'unknown or unrelated') for nid in sorted(forbidden)}
+        raise Failure('invalid_patch', f'translation outside editable conflict set: {reasons}')
     for nid, delta in patch.translations.items():
         node = nodes[nid]
         for obj in (node, *node.volumes):

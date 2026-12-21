@@ -1169,3 +1169,44 @@ def test_reference_kinds_reject_ambiguous_or_wrong_subject():
     ir.spatial_relations[0].relation = 'supported_by'
     with pytest.raises(Failure, match='unknown subject'):
         ir.validate_tree(plan)
+
+
+def test_translation_scope_reports_locked_and_unrelated_nodes():
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.local_patch import PlanPatch, apply_patch, patch_context
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene(5)
+    ir.nodes[2].editable = False
+    ir.motion_graph = [{'node_id': 'unit_3'}]
+    ir.spatial_relations = [SpatialRelation(subject='unit_0', target='unit_1', relation='supported_by')]
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    errors = [{'kind': 'outside_region', 'ids': [f'unit_{i}']} for i in range(4)]
+    ctx = patch_context({}, proposal, errors)
+    assert ctx['translatable_ids'] == ['unit_0']
+    assert ctx['locked_ids'] == {'unit_1': 'support', 'unit_2': 'not editable', 'unit_3': 'motion'}
+    with pytest.raises(Failure, match='unit_1.*support.*unit_4.*unrelated'):
+        apply_patch(proposal, errors, PlanPatch(translations={
+            'unit_0': [1, 0, 0], 'unit_1': [2, 0, 0], 'unit_4': [0, 0, 1],
+        }))
+
+
+def test_oriented_bounds_distinguish_displacement_and_infeasible_fit():
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.local_patch import region_translation_bounds
+    from coworld.world.spatial import SpatialRelation
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, style = scene()
+    node = ir.nodes[0]
+    node.base = [31, 0, 0]
+    node.size = [1, 1, 4]
+    node.yaw = 90
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    errors = ir_conflicts(ir, plan)
+    row = region_translation_bounds(proposal, errors)[node.id]
+    assert row['fits'] and row['dx'][1] == pytest.approx(-2.999)
+    node.size[2] = 62
+    assert not region_translation_bounds(proposal, errors)[node.id]['fits']
+    ir.spatial_relations = [SpatialRelation(subject=node.id, target='room', relation='crosses')]
+    assert not region_translation_bounds(proposal, errors)
