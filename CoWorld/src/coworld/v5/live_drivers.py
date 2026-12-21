@@ -560,6 +560,15 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 scene=ir.model_dump(),
                 previous=prior,
                 error=error,
+                **({'contact_repair': (
+                    'Repair all reported prototype pairs, including repeated instances. '
+                    'Hit bounds are XYZ intervals around intersecting triangle pairs in metres, '
+                    'not penetration depths. Preserve the approved poses and visible contacts. '
+                    'Trim surfaces at interfaces instead of overlapping them. For a supported '
+                    'side contact keep a gap below 1 mm. For a physical link seat its end '
+                    'against the fitting surface. Honor cutouts in thin surface panels. '
+                    'Do not fill reserved voids. Change only implicated modules.'
+                )} if error and 'l4_mesh_overlap' in error else {}),
             ),
             ids,
             required=prior is None,

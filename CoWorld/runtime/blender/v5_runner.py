@@ -86,7 +86,7 @@ def geometry(obj, graph):
                 )
             ).encode()
         ).hexdigest()
-        return tree, points, bounds, key
+        return tree, points, bounds, key, obj.name, triangles
     finally:
         evaluated.to_mesh_clear()
 
@@ -162,6 +162,94 @@ def nearest_surface(moving, others):
     return best if math.isfinite(best) else None
 
 
+def contact_evidence(left, right):
+    """Bound the intersecting triangle pairs in logical XYZ. This is not penetration depth."""
+    pairs = left[0].overlap(right[0])
+    evidence = dict(meshes=[left[4], right[4]], intersection='triangles' if pairs else 'containment')
+    if pairs:
+        limits = [[math.inf, -math.inf] for _ in range(3)]
+        for i, j in pairs:
+            a = [logical(left[1][k]) for k in left[5][i]]
+            b = [logical(right[1][k]) for k in right[5][j]]
+            for axis, (u, v) in enumerate(zip(zip(*a), zip(*b))):
+                limits[axis][0] = min(limits[axis][0], max(min(u), min(v)))
+                limits[axis][1] = max(limits[axis][1], min(max(u), max(v)))
+        evidence['hit_bounds_xyz_m'] = [[round(c, 5) for c in pair] for pair in limits]
+    return evidence
+
+
+def structural_envelopes(data, nodes):
+    """Identify static structures whose solid samples describe bearings or braces.
+
+    Keep the union-of-solids rule for ordinary assets, moving parts, nested
+    leaves and links. For a sampled structure, require the full mesh to stay
+    inside both its oriented node box and its region. Every sample, reserved
+    void, physical contact and pairwise mesh collision is checked separately.
+    """
+    regions = {r['id']: r for r in data['plan']['regions']}
+    moving = {t['node_id'] for t in data['motion']}
+    crossings = set()
+    braced = set()
+    for rel in data['ir']['spatial_relations']:
+        a, b = nodes.get(rel['subject']), nodes.get(rel['target'])
+        if rel['relation'] == 'crosses':
+            crossings.add(rel['subject'])
+        if (
+            rel['relation'] == 'supported_by'
+            and a
+            and b
+            and a['grounded']
+            and b['grounded']
+            and a['support']
+            and a['support'] == b['support']
+            and a['support_y'] is not None
+            and b['support_y'] is not None
+            and abs(a['support_y'] - b['support_y']) <= 0.001
+            and abs(a['base'][1] - b['base'][1]) <= 0.015
+        ):
+            braced.add(b['prototype_id'])
+    envelopes = {}
+    for nid, n in nodes.items():
+        if (
+            n['authoring_mode'] != 'hero_code'
+            or not n['grounded']
+            or nid in moving
+            or n['parent'] != n['region']
+            or not n['volumes']
+        ):
+            continue
+        solids = [v for v in n['bounds'] if v['kind'] == 'solid']
+        bearings = [
+            v for v in solids if v['grounded'] and abs(v['base'][1] - n['base'][1]) <= 0.015
+        ]
+        span = (
+            nid in crossings
+            and len(bearings) >= 2
+            and any(v.get('passage') for v in n['bounds'] if v['kind'] == 'void')
+        )
+        brace = (
+            n['prototype_id'] in braced
+            and n['support']
+            and bearings
+            and any(v['size'][1] < n['size'][1] for v in bearings)
+        )
+        if span or brace:
+            envelopes[nid] = regions[n['region']]
+    return envelopes
+
+
+def envelope_violation(points, node, solids, region):
+    if region is None:
+        return next((p for p in points if not any(in_volume(p, v) for v in solids)), None)
+    center, size = region['center'], region['extents']
+    for p in points:
+        if not in_volume(p, node) or any(
+            abs(p[i] - center[i]) > size[i] / 2 + 0.001 for i in (0, 2)
+        ):
+            return p
+    return None
+
+
 def validate(data):
     scene = bpy.context.scene
     nodes = {n['id']: n for n in data['instances']}
@@ -181,7 +269,11 @@ def validate(data):
         if v['kind'] == 'void'
     ]
     through = {(r['subject'], r['target']) for r in relations if r['relation'] == 'passes_through'}
-    supports = {r['subject']: r['target'] for r in relations if r['relation'] == 'supported_by'}
+    envelopes = structural_envelopes(data, nodes)
+    supports = {}
+    for r in relations:
+        if r['relation'] == 'supported_by':
+            supports.setdefault(r['subject'], []).append(r['target'])
     starts = {}
     for frame in data['frames']:
         print('[V5] validating frame', frame, flush=True)
@@ -233,8 +325,24 @@ def validate(data):
                 v.get('ground_y') is not None and abs(v['base'][1] - base) <= 0.015
                 for v in node['bounds']
             )
-            support = supports.get(nid, None if grounded else node.get('support'))
+            targets = supports.get(nid, [])
+            support = targets[-1] if targets else (None if grounded else node.get('support'))
             sample['support'][nid] = dict(base_y=base)
+            # A multi-bearing structure can rest on terrain and touch other
+            # hosts higher up. Check its declared base, then every mesh pair below.
+            primary = node.get('support')
+            if (
+                len(targets) > 1
+                and primary in targets
+                and node['grounded']
+                and (primary in parts or node.get('support_y') is not None)
+            ):
+                support = primary
+                if primary in ('terrain', 'ground') and node.get('support_y') is not None:
+                    gap = abs(base - node['support_y'])
+                    sample['support'][nid]['gap_m'] = gap
+                    if gap > 0.015:
+                        errors.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
             if support in parts and node['grounded']:
                 contacts_below = [p for p in points if abs(p.y - base) < 0.002]
                 gap = min(
@@ -271,8 +379,19 @@ def validate(data):
                         )
                     )
             solids = [v for v in node['bounds'] if v['kind'] == 'solid']
-            if any(not any(in_volume(p - delta, v) for v in solids) for p in points):
-                errors.append(dict(kind='outside_envelope', ids=[nid], frame=frame))
+            violation = envelope_violation(
+                (p - delta for p in points), node, solids, envelopes.get(nid)
+            )
+            if violation is not None:
+                errors.append(
+                    dict(
+                        kind='outside_envelope',
+                        ids=[nid],
+                        frame=frame,
+                        point=[round(x, 5) for x in violation],
+                        envelope='node_and_region' if nid in envelopes else 'solids',
+                    )
+                )
             for volume in solids:
                 subset = [p.y - delta.y for p in points if in_volume(p - delta, volume)]
                 if subset and volume.get('ground_y') is not None:
@@ -280,6 +399,13 @@ def validate(data):
                     sample['support'][nid].setdefault('ground_gap_m', {})[volume['id']] = gap
                     if abs(gap) > 0.015:
                         errors.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
+                # A single long face can span a small structural sample without
+                # placing a vertex inside it. Require actual BVH occupancy in
+                # that case. Grounded samples still need measured foot heights.
+                if not subset and nid in envelopes and not volume['grounded']:
+                    probe = void_mesh(volume)
+                    if any(overlap(part, probe) for part in parts[nid]):
+                        continue
                 if not subset or (
                     volume['grounded']
                     and node['grounded']
@@ -310,7 +436,8 @@ def validate(data):
                                 continue
                         errors.append(
                             dict(
-                                kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame
+                                kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame,
+                                **contact_evidence(left, right)
                             )
                         )
         for rel in relations:
@@ -372,6 +499,7 @@ def validate(data):
         status='pass' if passed else 'fail',
         missing_nodes=missing,
         verified_nodes=len(meshes),
+        structural_envelopes=sorted(envelopes),
         signatures=stamps,
         samples=samples,
         environment=repr(

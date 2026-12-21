@@ -23,6 +23,7 @@ def replay_coarse(run, binary, sandbox):
         ir = WorldIR.model_validate(snapshot['ir'])
         backend = BlenderNativeBackend({'blender_binary': str(binary), 'sandbox': sandbox})
         names = ['coarse-sources'] + [f'coarse-repair-{i}' for i in range(cfg.max_failed_repairs)]
+        names.extend(f'coarse-contact-{i}' for i in range(cfg.max_failed_repairs))
         saved = [name for name in names if name in state.checkpoints]
         if not saved:
             raise Failure('missing_cache', 'No saved coarse modules. No model call made.')

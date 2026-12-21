@@ -92,19 +92,22 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc',
+    'v5_runner.py': 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256',
     'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
     'v5_final.md': '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663',
 }
 
+_PRIOR_V5_RUNNER_SHA = '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc'
 _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4dc2698e4'
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last runner before separating structural bounds from contact samples.
+    {'v5_runner.py': _PRIOR_V5_RUNNER_SHA},
     # Prior commit 3e7d2c2 (Round-3 v5_final.md before exact 20 official scene.yaml defects)
-    {'v5_final.md': _R3_V5_FINAL_SHA},
+    {'v5_runner.py': _PRIOR_V5_RUNNER_SHA, 'v5_final.md': _R3_V5_FINAL_SHA},
     # Prior commit 8b42654 (pre-Scene-v2 v5_final.md prompt update)
-    {'v5_final.md': _PRIOR_V5_FINAL_SHA},
+    {'v5_runner.py': _PRIOR_V5_RUNNER_SHA, 'v5_final.md': _PRIOR_V5_FINAL_SHA},
     # Legacy runner-only diffs (both with current v5_final.md and prior v5_final.md)
     {'v5_runner.py': '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'},
     {'v5_runner.py': '9077728cd95552343bcb4226227c0132fff4758b4490852ae79039ddf9e5ef74'},
@@ -791,6 +794,75 @@ def _load(run, key):
     return data
 
 
+def _build_coarse(run, ir, plan, state, cfg, drivers, backend, receipt, freeze):
+    """Replay saved modules first. A validator migration keeps its own bounded receipts."""
+    limit = cfg.max_failed_repairs
+    upgraded = 'coarse-validator-migration' in state.checkpoints
+    prefix = 'coarse-contact' if upgraded else 'coarse-repair'
+    saved = ['coarse-sources']
+    if upgraded:
+        saved += [f'coarse-repair-{i}' for i in range(limit)]
+    repaired = [f'{prefix}-{i}' for i in range(limit) if f'{prefix}-{i}' in state.checkpoints]
+    saved.extend(repaired)
+    best = None
+    last = None
+
+    def check(name, sources, out):
+        nonlocal best, last
+        with tempfile.TemporaryDirectory(dir=run) as tmp:
+            ws = Path(tmp) / 'scene'
+            try:
+                backend.assemble(ir, plan, ws, custom_sources=sources)
+                gate = backend.validate_gates(ws, run / 'stage2' / out, ir=ir)
+            except Failure as exc:
+                if exc.code not in {'coarse_gate_failed', 'blender_failed', 'missing_source'}:
+                    raise
+                last = exc
+                return False
+            if gate.passed:
+                freeze(ws)
+                return True
+            last = Failure('coarse_gate_failed', str(gate.errors))
+            conflicts = gate.l4_mesh_check.get('conflicts', [])
+            if conflicts:
+                # Prefer fewer distinct defective pairs, then fewer failing samples.
+                kinds = {(c['kind'], tuple(c.get('ids', []))) for c in conflicts}
+                rank = (len(kinds), len(conflicts))
+                if best is None or rank < best[0]:
+                    best = (rank, name, sources, last)
+            return False
+
+    for index in reversed(range(len(saved))):
+        name = saved[index]
+        sources = _load(run, state.checkpoints[name])
+        out = f'contact-gates-{index}' if upgraded else f'gates-{index}'
+        if check(name, sources, out):
+            return
+        if not upgraded and len(repaired) < limit:
+            break
+
+    if upgraded and best is None:
+        raise last
+    if best:
+        _, name, sources, last = best
+    if not drivers.repair_coarse_fn:
+        raise last
+    for attempt in range(len(repaired), limit):
+        key = f'{prefix}-{attempt}'
+        print('Coarse repair', key, 'from', name, flush=True)
+        sources = receipt(
+            key,
+            lambda old=sources, error=str(last), index=attempt: (
+                drivers.repair_coarse_fn(ir, plan, old, error, index)
+            ),
+        )
+        name = key
+        out = f'contact-gates-{limit+attempt+1}' if upgraded else f'gates-{attempt+1}'
+        if check(name, sources, out):
+            return
+    raise best[3] if best else last
+
+
 def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, prepare_only=False):
     run = Path(run_dir).resolve()
     run.mkdir(parents=True, exist_ok=True)
@@ -847,6 +919,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
                         if state.fingerprint == digest(canonical([prompt, cfg_candidate, old_runtime])):
                             matched_prior = True
+                            if (
+                                prior_manifest.get('v5_runner.py') == _PRIOR_V5_RUNNER_SHA
+                                and 'coarse-sources' in state.checkpoints
+                                and all(f'coarse-repair-{i}' in state.checkpoints
+                                        for i in range(cfg.max_failed_repairs))
+                            ):
+                                state.checkpoints['coarse-validator-migration'] = _store(
+                                    run, dict(previous=state.fingerprint, current=current)
+                                )
                             break
                     if matched_prior:
                         break
@@ -1378,7 +1459,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     finish('stage2_coarse')
 
             if state.current_stage == 'stage2_coarse' and not state.workspace:
-                sources = receipt(
+                receipt(
                     'coarse-sources',
                     lambda: (
                         drivers.coarse_hero_fn(ir, plan, 'blender', run, ledger)
@@ -1386,38 +1467,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         else {}
                     ),
                 )
-                attempts = list(range(cfg.max_failed_repairs + 1))
-                exhausted = all(f'coarse-repair-{i}' in state.checkpoints for i in attempts[:-1])
-                if exhausted:
-                    attempts.reverse()
-                for attempt in attempts:
-                    if exhausted:
-                        key = f'coarse-repair-{attempt - 1}' if attempt else 'coarse-sources'
-                        sources = _load(run, state.checkpoints[key])
-                    with tempfile.TemporaryDirectory(dir=run) as tmp:
-                        ws = Path(tmp) / 'scene'
-                        try:
-                            backend.assemble(ir, plan, ws, custom_sources=sources)
-                            gate = backend.validate_gates(ws, run / 'stage2' / f'gates-{attempt}', ir=ir)
-                            if not gate.passed:
-                                raise Failure('coarse_gate_failed', str(gate.errors))
-                        except Failure as exc:
-                            if exc.code not in {'coarse_gate_failed', 'blender_failed', 'missing_source'}:
-                                raise
-                            if exhausted and attempt:
-                                continue
-                            if exhausted or not drivers.repair_coarse_fn or attempt >= cfg.max_failed_repairs:
-                                raise
-                            sources = receipt(
-                                f'coarse-repair-{attempt}',
-                                lambda old=sources, error=str(exc), index=attempt: (
-                                    drivers.repair_coarse_fn(ir, plan, old, error, index)
-                                ),
-                            )
-                            continue
-                        freeze(ws)
-                        save()
-                        break
+                _build_coarse(run, ir, plan, state, cfg, drivers, backend, receipt, freeze)
+                save()
             if state.current_stage == 'stage2_coarse':
                 coarse_holder: dict[str, Any] = {}
                 coarse_cfg = (

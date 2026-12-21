@@ -994,7 +994,11 @@ def test_lateral_contact_requires_ground_and_real_attachment(tmp_path):
     assert any(c['kind'] == 'support_gap' for c in gate.l4_mesh_check['conflicts'])
 
 
-def test_unbuilt_checkpoint_allows_only_previous_validator(tmp_path, monkeypatch):
+@pytest.mark.parametrize('prior_sha', [
+    '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482',
+    '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc',
+])
+def test_unbuilt_checkpoint_allows_only_previous_validator(tmp_path, monkeypatch, prior_sha):
     from coworld.v5 import pipeline
     from coworld.v5.pipeline import V5Drivers, run_v5
 
@@ -1003,7 +1007,7 @@ def test_unbuilt_checkpoint_allows_only_previous_validator(tmp_path, monkeypatch
 
     def prior(path):
         if path.name == 'v5_runner.py':
-            return '311b6fec177ad6126827f65c039a1252fd3d3190fc50d649a25f308d3a8b1482'
+            return prior_sha
         return filehash(path)
 
     with monkeypatch.context() as old:
@@ -1728,3 +1732,233 @@ def build(instance_spec, collection, root_origin):
     ws = tmp_path / 'scene'
     backend.assemble(result.ir, plan, ws, {'rod_asset': code})
     assert backend.validate_gates(ws, tmp_path / 'validate', ir=result.ir).passed
+
+
+@native
+def test_sampled_portal_keeps_opening_envelope_and_all_contacts(tmp_path):
+    from coworld.world.ir import SpatialRelation, Volume
+
+    ir, plan, _ = scene(2)
+    span, side = ir.nodes
+    span.base, span.size = [0, 0, 0], [4, 3, 1]
+    side.base, side.size = [2.5, 0, 0], [1, 1, 1]
+    span.support = side.support = 'terrain'
+    span.support_y = side.support_y = 0.0
+    span.authoring_mode, span.prototype_id = 'hero_code', 'frame'
+    ir.prototypes.append(
+        Prototype(
+            id='frame',
+            authoring_mode='hero_code',
+            category='frame',
+            brief='structural frame',
+            checks=['open'],
+        )
+    )
+    span.volumes = [
+        Volume(id='west', kind='solid', base=[-1.75, 0, 0], size=[0.5, 2, 1]),
+        Volume(id='east', kind='solid', base=[1.75, 0, 0], size=[0.5, 2, 1]),
+        Volume(id='top', kind='solid', base=[0, 2, 0], size=[0.4, 1, 1], grounded=False),
+        Volume(
+            id='clear',
+            kind='void',
+            role='passage',
+            base=[0, 0, 0],
+            size=[2.8, 1.9, 1],
+            grounded=False,
+        ),
+    ]
+    ir.spatial_relations = [
+        SpatialRelation(subject=span.id, relation='crosses', target='room'),
+        SpatialRelation(subject=span.id, relation='supported_by', target='terrain'),
+        SpatialRelation(subject=span.id, relation='supported_by', target=side.id),
+    ]
+    code = """from assets.parametric_kit import build_parametric
+def build(spec, collection, root_origin):
+    spec['volumes'][2]['size'][0] = 3.4
+    return build_parametric(spec, {}, collection, root_origin)
+"""
+    backend = BlenderNativeBackend()
+
+    def check(label, source):
+        ws = tmp_path / label
+        compiled = WorldIR.model_validate(ir.model_dump())
+        backend.assemble(compiled, plan, ws, {'frame': source})
+        return backend.validate_gates(ws, tmp_path / (label + '-gate'), ir=compiled)
+
+    ok = check('valid', code)
+    assert ok.passed, ok.errors
+    assert ok.checks['blender_reopen_and_bvh']['structural_envelopes'] == [span.id]
+    wide = check('wide', code.replace('3.4', '4.4'))
+    assert any(
+        e['kind'] == 'outside_envelope' and e['point'] for e in wide.l4_mesh_check['conflicts']
+    )
+    obstructed = check(
+        'blocked',
+        code.replace(
+            '= 3.4',
+            """= 3.4
+    spec['volumes'][2]['base'][1] = 1.7""",
+        ),
+    )
+    assert any(e['kind'] == 'mesh_void_intrusion' for e in obstructed.l4_mesh_check['conflicts'])
+    hollow = check(
+        'missing', code.replace("spec['volumes'][2]['size'][0] = 3.4", "del spec['volumes'][2]")
+    )
+    assert any(
+        e['kind'] == 'unsupported_or_missing_solid' for e in hollow.l4_mesh_check['conflicts']
+    )
+    side.base[0] += 0.25
+    missing = check('gap', code)
+    assert any(e['kind'] == 'mesh_clearance' for e in missing.l4_mesh_check['conflicts'])
+
+
+@native
+def test_shared_brace_envelope_requires_foot_and_side_contact(tmp_path):
+    from coworld.world.ir import SpatialRelation, Volume
+
+    ir, plan, _ = scene(3)
+    floor, post, prop = ir.nodes
+    floor.base, floor.size = [0, 0, 0], [6, 1, 6]
+    post.base, post.size = [0, 1, 0], [1, 2, 1]
+    prop.base = [1.0, 1, 0]
+    post.support = prop.support = floor.id
+    post.support_y = prop.support_y = 1.0
+    post.authoring_mode, post.prototype_id = 'hero_code', 'stand'
+    ir.prototypes.append(
+        Prototype(
+            id='stand',
+            authoring_mode='hero_code',
+            category='stand',
+            brief='braced stand',
+            checks=['touch'],
+        )
+    )
+    post.volumes = [Volume(id='foot', kind='solid', base=[0, 1, 0], size=[0.4, 0.2, 0.4])]
+    post.volumes.append(
+        Volume(id='brace', kind='solid', base=[0, 1.2, 0], size=[1, 0.8, 0.5], grounded=False)
+    )
+    ir.spatial_relations = [
+        SpatialRelation(subject=prop.id, relation='supported_by', target=post.id)
+    ]
+    code = """from assets.parametric_kit import build_parametric
+def build(spec,collection,root_origin):
+    spec['volumes'].append(dict(id='cap', kind='solid', base=[0,1.2,0], size=[1,.8,1], yaw=0))
+    return build_parametric(spec,{},collection,root_origin)
+"""
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'valid'
+    ir = WorldIR.model_validate(ir.model_dump())
+    backend.assemble(ir, plan, ws, {'stand': code})
+    gate = backend.validate_gates(ws, tmp_path / 'review', ir=ir)
+    assert gate.passed, gate.errors
+    ir.spatial_relations = []
+    gate = backend.validate_gates(ws, tmp_path / 'strict', ir=ir)
+    assert any(e['kind'] == 'outside_envelope' for e in gate.l4_mesh_check['conflicts'])
+
+
+def test_gate_feedback_preserves_distinct_failures():
+    from coworld.backends.blender import _mesh_feedback
+
+    ir, _, _ = scene(10)
+    errors = [dict(kind='outside_envelope', ids=[n.id]) for n in ir.nodes]
+    errors.append(dict(kind='support_gap', ids=[ir.nodes[-1].id]))
+    feedback = _mesh_feedback(errors, ir)
+    assert feedback['counts'] == dict(outside_envelope=10, support_gap=1)
+    assert feedback['examples'] == [errors[0], errors[-1]]
+
+
+@pytest.mark.parametrize('passing', ['cached', 'repaired', None])
+def test_migrated_coarse_receipts_replay_and_stop(tmp_path, monkeypatch, passing):
+    from types import SimpleNamespace
+    from coworld.v5 import pipeline
+    from coworld.v5.pipeline import V5Drivers, run_v5, _build_coarse, _store, _load
+    from coworld.v5.state import V5State
+
+    cfg = V5Config(arm='C', max_failed_repairs=2)
+    calls, checks, frozen = [], [], []
+
+    def repair(ir, plan, old, error, index):
+        calls.append(old)
+        assert 'l4_mesh_overlap' in error
+        return {'candidate': 3 + index}
+
+    drivers = V5Drivers(plan_fn=lambda *_: None, repair_coarse_fn=repair)
+    with monkeypatch.context() as old:
+        old.setattr(
+            pipeline,
+            'filehash',
+            lambda p: pipeline._PRIOR_V5_RUNNER_SHA if p.name == 'v5_runner.py' else filehash(p),
+        )
+        state = run_v5(tmp_path, 'assembly', cfg, drivers, prepare_only=True)
+    state.update(current_stage='stage2_coarse', status='blocked')
+    saved = {
+        k: _store(tmp_path, {'candidate': i})
+        for i, k in enumerate(['coarse-sources', 'coarse-repair-0', 'coarse-repair-1'])
+    }
+    state['checkpoints'] = saved
+    write(tmp_path / 'v5-state.json', state)
+    state = V5State.model_validate(
+        run_v5(tmp_path, None, cfg, drivers, resume=True, prepare_only=True)
+    )
+    assert 'coarse-validator-migration' in state.checkpoints
+
+    class Backend:
+        def assemble(self, ir, plan, ws, custom_sources):
+            checks.append(custom_sources['candidate'])
+
+        def validate_gates(self, ws, out, ir):
+            candidate = checks[-1]
+            errors = [dict(kind='l4_mesh_overlap', ids=['a', str(i)]) for i in range(candidate + 1)]
+            passed = (passing == 'cached' and candidate == 1) or (
+                passing == 'repaired' and candidate == 3
+            )
+            return SimpleNamespace(
+                passed=passed, errors=errors, l4_mesh_check={'conflicts': errors}
+            )
+
+    def receipt(key, fn):
+        assert key not in state.checkpoints
+        state.checkpoints[key] = _store(tmp_path, fn())
+        return _load(tmp_path, state.checkpoints[key])
+
+    def replay():
+        _build_coarse(
+            tmp_path,
+            None,
+            None,
+            state,
+            cfg,
+            drivers,
+            Backend(),
+            receipt,
+            lambda _: frozen.append(checks[-1]),
+        )
+
+    if passing:
+        replay()
+        assert checks == ([2, 1] if passing == 'cached' else [2, 1, 0, 3])
+        assert frozen == [checks[-1]]
+        assert calls == ([] if passing == 'cached' else [{'candidate': 0}])
+    else:
+        for _ in range(2):
+            with pytest.raises(Failure, match='l4_mesh_overlap'):
+                replay()
+        assert len(calls) == 2 and not frozen
+    assert all(state.checkpoints[k] == v for k, v in saved.items())
+
+
+@native
+def test_triangle_evidence_is_in_logical_space(tmp_path):
+    ir, plan, _ = scene(2)
+    a, b = ir.nodes
+    a.base, b.base = [0.0, 0.0, 1.0], [0.9, 0.0, 1.2]
+    b.size = [1.0, 0.8, 1.0]
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+    report = backend.validate_gates(ws, tmp_path / 'gates', ir=ir)
+    assert not report.passed
+    error = next(e for e in report.l4_mesh_check['conflicts'] if e['kind'] == 'l4_mesh_overlap')
+    assert len(error['meshes']) == 2
+    assert error['hit_bounds_xyz_m'][0] == pytest.approx([0.4, 0.5], abs=0.001)
+    assert error['hit_bounds_xyz_m'][2] == pytest.approx([0.7, 1.5], abs=0.001)

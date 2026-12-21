@@ -165,6 +165,7 @@ def report(run):
     checkpoint = state['status']
     status = 'starting' if active and checkpoint in ('blocked', 'prepared') else checkpoint
     edits = state['refinement_outcomes']
+    checkpoints = state.get('checkpoints', {})
     repair = run / 'optimization' / 'plan-repair.json'
     summary = run / 'usage_summary.json'
     usage = json.loads(summary.read_text())['overall'] if summary.exists() else {}
@@ -179,6 +180,8 @@ def report(run):
                 completed=state['completed_stages'],
                 elapsed_s=round(state['elapsed_s'], 1),
                 plan_repair=json.loads(repair.read_text()) if repair.is_file() else None,
+                coarse_repairs=sum(k.startswith('coarse-repair-') for k in checkpoints),
+                contact_repairs=sum(k.startswith('coarse-contact-') for k in checkpoints),
                 gate_retries=sum(e.get('gate_retries', 0) for e in edits),
                 edits=len(edits),
                 accepted=sum(bool(e['accepted']) for e in edits),

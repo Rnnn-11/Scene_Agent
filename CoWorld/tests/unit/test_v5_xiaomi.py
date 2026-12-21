@@ -113,6 +113,10 @@ def test_watch_waits_for_resumed_process(tmp_path, monkeypatch, capsys):
     run = tmp_path / 'runs/trial'
     state = dict(status='blocked', current_stage='stage2_coarse', completed_stages=[],
                  refinement_outcomes=[], elapsed_s=10, error='old failure')
+    state['checkpoints'] = {
+        'coarse-sources': 'a', 'coarse-repair-0': 'b', 'coarse-repair-1': 'c',
+        'coarse-validator-migration': 'd', 'coarse-contact-0': 'e',
+    }
     write(run / 'v5-state.json', state)
     with (run.parent / '.trial.launcher.lock').open('a+') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
@@ -128,3 +132,5 @@ def test_watch_waits_for_resumed_process(tmp_path, monkeypatch, capsys):
     final = json.loads(capsys.readouterr().out)
     assert final['status'] == 'blocked' and final['error'] == 'new failure'
     assert not final['launcher_active']
+    assert final['coarse_repairs'] == 2 and final['contact_repairs'] == 1
+    assert final['gate_retries'] == 0

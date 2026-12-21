@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +67,25 @@ def _compute_mask_coverage(mask_paths, id_palette, owners=None):
         row = {cam: sum(v['per_view'][cam] for v in components.values()) for cam in mask_paths}
         stats[nid] = dict(summarize(row, 512), components=components)
     return stats
+
+
+def _mesh_feedback(conflicts, scene):
+    """Show different failure kinds before repeated instances and frames."""
+    counts = Counter(e['kind'] for e in conflicts)
+    prototypes = {n.id: n.prototype_id for n in scene.nodes}
+    first, more, seen = {}, [], set()
+    for e in conflicts:
+        kind = e['kind']
+        key = (kind, tuple(prototypes.get(i, i) for i in e.get('ids', [])))
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind not in first:
+            first[kind] = e
+        elif len(more) < 12:
+            more.append(e)
+    examples = list(first.values()) + more[:max(0, 12 - len(first))]
+    return dict(counts=dict(counts), examples=examples)
 
 
 def _metadata(ir, plan):
@@ -527,7 +547,7 @@ class BlenderNativeBackend:
             checks['blender_reopen_and_bvh'] = data
             l4 = data['l4_mesh_check']
             if data['status'] != 'pass' or l4['status'] != 'verified':
-                errors.append(str(data['missing_nodes'] + l4['conflicts'][:8]))
+                errors.append(str(dict(missing=data['missing_nodes'], **_mesh_feedback(l4['conflicts'], scene))))
         except (Failure, OSError, ValueError, SyntaxError) as exc:
             checks.setdefault('py_syntax', {'status': 'fail'})
             errors.append(str(exc))
