@@ -399,10 +399,19 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             )
 
         try:
-            return call('v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates)
+            result = call(
+                'v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates
+            )
         except Failure as exc:
             if exc.code != 'invalid_response' or not (candidates or reference_candidates):
                 raise
+        else:
+            # A previously rejected proposal can now validate without either old patch.
+            path = run / 'optimization' / 'plan-repair.json'
+            if not cached_only and path.is_file():
+                write(path, dict(kind='revalidation', status='accepted', nodes=len(result[1].nodes),
+                                 conflicts=0, attempt=0, limit=cfg.max_failed_repairs))
+            return result
         if not candidates:
             # Replay old proposals unchanged before requesting a new, bounded repair.
             original, missing, slides = min(reversed(reference_candidates), key=lambda pair: len(pair[1]))

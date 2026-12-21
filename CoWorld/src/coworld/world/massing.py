@@ -5,7 +5,7 @@ from itertools import combinations
 from ..scene_records import artifact
 from ..workspace import read, write
 from .prototype import diagnose_repetition
-from .spatial import boundary_region_pairs, camera_for_reference, passage_role
+from .spatial import attachment_regions, boundary_region_pairs, camera_for_reference, passage_role
 
 CORRIDOR_MIN_HEIGHT = 2.5
 CAMERA_CLEARANCE = 0.35
@@ -270,6 +270,28 @@ def _point_in_region(x, z, region, tol=0.001):
     )
 
 
+def _in_attachment_regions(points, owner, host):
+    """Cover the footprint with two rectangles, including edges across their seam."""
+    def covered(x, z):
+        return _point_in_region(x, z, owner) or _point_in_region(x, z, host)
+
+    if not all(covered(*pt) for pt in points):
+        return False
+    # Any uncovered portion of a convex footprint must leave the owner through
+    # a side. Check the outer vertices and where each edge exits that side.
+    for axis, i in ((0, 0), (1, 2)):
+        for sign in (-1, 1):
+            edge = owner.center[i] + sign * (owner.extents[i] / 2 + 0.001)
+            for a, b in zip(points, points[1:] + points[:1]):
+                if (sign * (a[axis] - edge) > 0) == (sign * (b[axis] - edge) > 0):
+                    continue
+                t = (edge - a[axis]) / (b[axis] - a[axis])
+                x, z = (u + (v - u) * t for u, v in zip(a, b))
+                if not _point_in_region(x, z, host):
+                    return False
+    return True
+
+
 def _point_to_segment_2d(px, pz, ax, az, bx, bz):
     vx, vz = bx - ax, bz - az
     denom = vx * vx + vz * vz
@@ -322,6 +344,7 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
 
     relations = getattr(ir, 'spatial_relations', ()) or ()
     rels_by_subject: dict[str, list] = {}
+    attachments = attachment_regions(ir)
     exempt_solid_pairs: set[frozenset[str]] = set()
     exempt_void_pairs: set[tuple[str, str]] = set()
     for rel in relations:
@@ -363,7 +386,11 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
                 errors.append(dict(kind='outside_region', ids=[node.id], volume=vol.id))
         else:
             r = limits[node.region]
-            if any(not _point_in_region(x, z, r) for x, z in _corners(vol.base, vol.size, vol.yaw)):
+            points = corners(vol)
+            if not all(_point_in_region(x, z, r) for x, z in points) and not any(
+                _in_attachment_regions(points, r, limits[host])
+                for host in attachments.get(node.id, ())
+            ):
                 errors.append(dict(kind='outside_region', ids=[node.id], volume=vol.id))
 
         parent = by_id.get(node.parent)

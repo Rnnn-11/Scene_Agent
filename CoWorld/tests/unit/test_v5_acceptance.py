@@ -1962,3 +1962,146 @@ def test_triangle_evidence_is_in_logical_space(tmp_path):
     assert len(error['meshes']) == 2
     assert error['hit_bounds_xyz_m'][0] == pytest.approx([0.4, 0.5], abs=0.001)
     assert error['hit_bounds_xyz_m'][2] == pytest.approx([0.7, 1.5], abs=0.001)
+
+
+def _boundary_assembly():
+    """Two adjacent work areas with a repeated suspended link between fixtures."""
+    from coworld.v5.layout import Array, Layout, expand
+    from coworld.v5.live_drivers import Proposal
+    from coworld.world.ir import SpatialRelation, Volume
+
+    ir, plan, style = scene(3)
+    plan.regions = [
+        plan.regions[0].model_copy(update=dict(id=k, center=center, extents=size))
+        for k, center, size in [
+            ('floor', [0, 2, 0], [12, 8, 64]),
+            ('rack', [-14, 5, 0], [16, 14, 64]),
+        ]
+    ]
+    station, holder, link = ir.nodes
+    for n in ir.nodes:
+        n.grounded = False
+        n.region = n.parent = 'rack' if n is holder else 'floor'
+    station.base, station.size = [-4.75, -0.24, -25], [1.4, 1.02, 4.2]
+    holder.base, holder.size = [-6.45, 1.2, -23.8], [0.24, 0.58, 0.24]
+    link.base, link.size = [-5.89, 0.715, -23.8], [0.88, 0.93, 0.03]
+    link.volumes = [
+        Volume(id=k, kind='solid', base=base, size=size, grounded=False)
+        for k, base, size in [
+            ('upper', [-6.165, 1.25, -23.8], [0.33, 0.395, 0.03]),
+            ('lower', [-5.725, 0.715, -23.8], [0.55, 0.61, 0.03]),
+        ]
+    ]
+    ir.spatial_relations = [
+        SpatialRelation(
+            subject=link.id, target=station.id, relation='attached_to', tolerance_m=0.005
+        ),
+        SpatialRelation(
+            subject=link.id,
+            target=holder.id,
+            relation='attached_to',
+            tolerance_m=0.005,
+            allowed_regions=['floor', 'rack'],
+            boundary_contract=True,
+        ),
+    ]
+    ir, _ = expand(ir, Layout(arrays=[Array(members=[n.id for n in ir.nodes], count_z=4, gap_z=1)]))
+    return Proposal(plan=plan, ir=ir, style=style)
+
+
+def test_boundary_array_revalidates_without_patch_or_motion(tmp_path, monkeypatch):
+    from coworld.v5.live_drivers import make_live_drivers
+    from coworld.workspace import canonical, digest
+    from coworld.world.massing import ir_conflicts
+
+    p = _boundary_assembly()
+    before = p.model_dump()
+    cfg = V5Config(
+        arm='Q3', model_config_frozen={'author': dict(model='mock', effort='low', timeout_s=1)}
+    )
+    write(tmp_path / 'intent.json', {})
+    log_status = tmp_path / 'optimization/plan-repair.json'
+    write(log_status, dict(status='rolled_back', conflicts=4))
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        calls.append(payload['response_schema']['title'])
+        template = (Path(__file__).parents[2] / 'src/coworld/prompts/v5_plan.md').read_text()
+        prompt = template + '\n' + json.dumps(payload, ensure_ascii=False)
+        write(log / 'result.json', before)
+        write(
+            log / 'receipt.json',
+            dict(
+                key=digest(canonical([str(log), prompt, self.cfg, [], None])),
+                result_sha256=filehash(log / 'result.json'),
+            ),
+        )
+        return before
+
+    monkeypatch.setattr(CodexAgent, 'invoke', respond)
+    result = make_live_drivers(tmp_path, cfg).plan_fn('', {}, tmp_path, None)
+    assert read(log_status)['kind'] == 'revalidation' and read(log_status)['conflicts'] == 0
+    write(log_status, {'status': 'rolled_back'})
+    assert (
+        make_live_drivers(tmp_path, cfg, cached_only=True).plan_fn('', {}, tmp_path, None) == result
+    )
+    assert read(log_status) == {'status': 'rolled_back'}
+    assert calls == ['Proposal'] and result[1].model_dump() == before['ir']
+    assert not ir_conflicts(result[1], result[0])
+    assert not (tmp_path / 'optimization/plan-patch-0.json').exists()
+
+
+def test_boundary_contract_requires_named_regions_and_actual_contact():
+    from coworld.v5.local_patch import region_translation_bounds
+    from coworld.world.massing import ir_conflicts
+
+    p = _boundary_assembly()
+    ir, plan = p.ir, p.plan
+    contracts = [r for r in ir.spatial_relations if r.boundary_contract]
+    for r in contracts:
+        r.boundary_contract = False
+    original = ir_conflicts(ir, plan)
+    assert [e['kind'] for e in original] == ['outside_region'] * 4
+    assert len(region_translation_bounds(p, original)) == 4
+    for r in contracts:
+        r.boundary_contract = True
+        r.allowed_regions = ['floor']
+    assert ir_conflicts(ir, plan) == original
+    for r in contracts:
+        r.allowed_regions.append('rack')
+    assert not region_translation_bounds(p, original)
+    assert not ir_conflicts(ir, plan)
+    ir.nodes[1].base[0] -= 0.02
+    assert [e['kind'] for e in ir_conflicts(ir, plan)] == ['adjacency_gap']
+    ir.nodes[1].base[0] += 0.02
+    plan.regions[1].center[0] -= 0.1
+    # A strip between the regions remains unauthorized even if all corners fit.
+    assert [e['kind'] for e in ir_conflicts(ir, plan)] == ['outside_region'] * 4
+
+
+@native
+def test_boundary_link_reopens_with_both_contacts(tmp_path):
+    from coworld.world.ir import Volume
+    from coworld.world.massing import ir_conflicts
+
+    p = _boundary_assembly()
+    ir, plan = p.ir, p.plan
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'assembly'
+    backend.assemble(ir, plan, ws)
+    gate = backend.validate_gates(ws, tmp_path / 'review', ir=ir)
+    assert gate.passed, gate.errors
+    samples = gate.checks['blender_reopen_and_bvh']['samples']
+    assert len(samples[0]['clearance']) == 8
+    # The same authorized link must still respect a reserved space.
+    link = ir.nodes[2]
+    link.volumes.append(
+        Volume(
+            id='protected',
+            kind='void',
+            base=[-6.16, 1.3, -23.8],
+            size=[0.1, 0.2, 0.05],
+            grounded=False,
+        )
+    )
+    assert [e['kind'] for e in ir_conflicts(ir, plan)] == ['void_intrusion']

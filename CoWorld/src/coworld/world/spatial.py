@@ -71,6 +71,19 @@ def valid_subject(rel, nodes, regions, cameras):
             and camera_for_reference(cameras, rel.subject) is not None)
 
 
+def attachment_regions(ir) -> dict[str, set[str]]:
+    """Only the subject may extend into the explicitly authorized host region."""
+    leaves = {n.id: n.region for n in ir.nodes if n.authoring_mode != 'group'}
+    result: dict[str, set[str]] = {}
+    for rel in ir.spatial_relations:
+        if rel.relation != 'attached_to' or not rel.boundary_contract:
+            continue
+        owner, host = leaves.get(rel.subject), leaves.get(rel.target)
+        if owner and host and owner != host and {owner, host} <= set(rel.allowed_regions):
+            result.setdefault(rel.subject, set()).add(host)
+    return result
+
+
 def boundary_region_pairs(ir) -> list[dict]:
     """Return explicitly declared cross-region pairs eligible for Stage 5.5 joint boundary coordination."""
     by_id = {n.id: n for n in ir.nodes}

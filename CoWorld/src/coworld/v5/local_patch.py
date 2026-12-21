@@ -9,7 +9,7 @@ from ..contracts import Strict
 from ..workspace import Failure, canonical
 from ..world.ir import Prototype, RecursiveNode, WorldIR
 from ..world.massing import _box_separation_3d, corners, ir_conflicts
-from ..world.spatial import SpatialRelation
+from ..world.spatial import SpatialRelation, attachment_regions
 
 
 class Connection(Strict):
@@ -51,6 +51,7 @@ def region_translation_bounds(proposal, errors):
     regions = {r.id: r for r in proposal.plan.regions}
     outside = {nid for e in errors if e['kind'] == 'outside_region' for nid in e['ids']}
     crossing = {r.subject for r in proposal.ir.spatial_relations if r.relation == 'crosses'}
+    crossing.update(attachment_regions(proposal.ir))
     bounds = {}
     for node in proposal.ir.nodes:
         if node.id not in outside or node.id in crossing:
