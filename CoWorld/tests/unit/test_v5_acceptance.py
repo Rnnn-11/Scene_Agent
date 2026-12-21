@@ -2105,3 +2105,57 @@ def test_boundary_link_reopens_with_both_contacts(tmp_path):
         )
     )
     assert [e['kind'] for e in ir_conflicts(ir, plan)] == ['void_intrusion']
+
+
+@pytest.mark.parametrize('role', [
+    'non-navigable channel', 'not navigable', 'protected navigable space',
+    'keep-out navigable zone', 'navigation prohibited', 'unrelated cavity',
+])
+def test_restricted_void_is_not_a_passage(role):
+    from coworld.world.spatial import passage_role
+
+    assert not passage_role(role)
+
+
+@native
+def test_transit_requires_permission_and_keeps_solid_checks(tmp_path):
+    from coworld.world.ir import Volume
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    mover, host = ir.nodes
+    mover.base = [0.0, 0.0, -4.0]
+    host.base = [1.5, 0.0, 0.0]
+    host.volumes = [
+        *host.effective_volumes(),
+        Volume(
+            id='lane', kind='void', role='navigable air above water',
+            base=[0, 0, 0], size=[2, 2, 2], grounded=False,
+        ),
+    ]
+    ir.motion_graph = [dict(node_id=mover.id, points=[mover.base, [0, 0, 4]], frames=[1, 17])]
+    permit = SpatialRelation(subject=mover.id, relation='passes_through', target=host.id)
+    ir.spatial_relations = [permit]
+    backend = BlenderNativeBackend()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+
+    def check(label):
+        return backend.validate_gates(ws, tmp_path / label, ir=ir)
+
+    valid = check('permitted')
+    assert valid.passed, valid.errors
+    ir.spatial_relations = []
+    unauthorized = check('unauthorized')
+    assert [
+        e['frame'] for e in unauthorized.l4_mesh_check['conflicts']
+        if e['kind'] == 'mesh_void_intrusion'
+    ] == [9]
+    ir.spatial_relations = [permit]
+    host.volumes[-1].role = 'navigable space'
+    ir.motion_graph[0].update(points=[mover.base, [0.8, 0, 0.2], [0, 0, 4]], frames=[1, 9, 17])
+    hit = check('collision')
+    assert any(
+        e['kind'] == 'l4_mesh_overlap' and e['frame'] == 9
+        for e in hit.l4_mesh_check['conflicts']
+    )

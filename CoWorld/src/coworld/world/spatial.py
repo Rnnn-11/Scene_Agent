@@ -115,10 +115,16 @@ def boundary_region_pairs(ir) -> list[dict]:
     ]
 
 
-def passage_role(role):
-    # Treat compound labels like "central opening" consistently in both gates.
-    tokens = set(re.findall(r'[a-z]+', role.lower()))
-    if tokens & {'no', 'not', 'blocked', 'forbidden', 'exclusion', 'reserved', 'protected', 'keepout', 'closed'}:
+def passage_role(role: str) -> bool:
+    """Classify voids for both gates. Transit still requires a directed passes_through pair."""
+    words = re.findall(r'[a-z]+', role.lower())
+    tokens = set(words)
+    if tokens & {
+        'no', 'not', 'blocked', 'forbidden', 'prohibited', 'exclusion', 'reserved',
+        'protected', 'keepout', 'closed', 'nonnavigable', 'unnavigable',
+    } or re.search(r'\b(?:keep out|non navigable)\b', ' '.join(words)):
         return False
-    return bool(tokens & {'portal', 'passage', 'opening', 'channel', 'passageway', 'tunnel',
-                          'underpass', 'corridor', 'navigation', 'through', 'transit', 'aperture'})
+    return bool(tokens & {
+        'portal', 'passage', 'opening', 'channel', 'passageway', 'tunnel', 'underpass',
+        'corridor', 'navigation', 'navigable', 'through', 'transit', 'aperture',
+    })
