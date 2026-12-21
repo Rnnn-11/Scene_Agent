@@ -1457,3 +1457,274 @@ def test_normalization_preserves_protected_opening_and_rejects_mixed_dimensions(
     assert any(e['kind'] == 'void_intrusion' for e in remaining)
     assert all(a['operation'] == 'braces' for a in actions)
     assert trial.ir.spatial_relations == p.ir.spatial_relations
+
+
+def test_layout_rotated_assembly_and_identity():
+    from coworld.v5.layout import Layout, expand
+    from coworld.world.ir import Volume
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene(2)
+    low, high = ir.nodes
+    low.base, high.base = [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]
+    low.size, low.yaw = [2.0, 1.0, 3.0], 90.0
+    high.support = low.id
+    high.volumes = [Volume(id='cap', base=high.base, size=high.size, kind='solid')]
+    ir.spatial_relations = [
+        SpatialRelation(subject=high.id, relation='supported_by', target=low.id)
+    ]
+    original = ir.model_dump()
+    spec = Layout(
+        arrays=[dict(members=[low.id, high.id], count_x=3, count_z=2, gap_x=0.5, gap_z=0.25)]
+    )
+    result, _ = expand(ir, spec)
+    assert ir.model_dump() == original
+    assert len(result.nodes) == 12 and len(result.spatial_relations) == 6
+    result.validate_tree(plan)
+    assert not ir_conflicts(result, plan)
+    last = result.nodes[-1]
+    assert last.base == pytest.approx([7, 1, 2.25])
+    assert last.support == result.spatial_relations[-1].target == 'unit_0_2_1'
+    assert result.spatial_relations[-1].subject == last.id
+    assert last.volumes[0].base == last.base and last.volumes[0].id != 'cap'
+
+
+def test_layout_limits_and_motion():
+    from coworld.v5.layout import Layout, expand
+
+    ir, _, _ = scene(2)
+
+    def spec(count=2):
+        return Layout(arrays=[dict(members=['unit_0'], count_x=count)])
+
+    with pytest.raises(ValueError, match='512'):
+        expand(ir, spec(512))
+    ir.nodes[1].id = 'unit_0_1_0'
+    with pytest.raises(ValueError, match='collision'):
+        expand(ir, spec())
+    ir.motion_graph = [dict(node_id='unit_0', points=[ir.nodes[0].base, [0, 0, 1]])]
+    with pytest.raises(ValueError, match='static'):
+        expand(ir, spec())
+
+
+def test_layout_search_respects_locks_and_camera():
+    from coworld.v5.layout import Layout, expand, solve_slides
+    from coworld.v5.live_drivers import Proposal
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, style = scene(2)
+    for n in ir.nodes:
+        n.base = [0.0, 0.0, 0.0]
+    ir.camera_graph = [dict(points=[[-1, 0.5, 0]], target=[0, 0, 0])]
+    spec = Layout(slides=[dict(member=n.id, axis='x', step_m=0.5, steps=2) for n in ir.nodes])
+    ir.nodes[0].editable = False
+    ir, slides = expand(ir, spec)
+    errors = ir_conflicts(ir, plan, cameras=ir.camera_graph)
+    p = Proposal(ir=ir, plan=plan, style=style)
+    q, remaining, moves = solve_slides(p, errors, slides)
+    assert not remaining and moves == [dict(node='unit_1', dx=1.0, dz=0.0)]
+    assert q.ir.nodes[0] == ir.nodes[0] and q.ir.nodes[1].base == [1, 0, 0]
+    assert p.ir.nodes[1].base == [0, 0, 0]
+    slides['unit_1'].steps = 1
+    assert solve_slides(p, errors, slides) == (p, errors, [])
+
+
+def test_layout_paths_repair_contacts(tmp_path, monkeypatch):
+    from coworld.world.massing import ir_conflicts
+
+    p = _crossing_proposal()
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kw):
+        calls.append(payload['response_schema']['title'])
+        if len(calls) == 1:
+            return p.model_dump()
+        assert 'path_instructions' in payload['input']
+        by_id = {n.id: n for n in p.ir.nodes}
+        paths = []
+        for i, e in enumerate(payload['input']['conflicts']):
+            a, b = [by_id[k] for k in e['ids']]
+            sign = 1 if b.base[0] > 0 else -1
+            z = b.base[2]
+            path = [
+                [a.base[0], a.base[1] + a.size[1], z],
+                [sign * 5.85, 1.5, z],
+                [sign * 6.14, 1.62, z],
+            ]
+            paths.append(
+                dict(
+                    id=f'tie{i}',
+                    relation_id=e['relation'],
+                    brief='Braided line',
+                    diameter_m=0.02,
+                    points=path,
+                )
+            )
+        if len(calls) == 2:
+            paths[0]['points'][0][1] += 1
+        else:
+            assert 'misses' in payload['input']['feedback']['error']
+        return dict(paths=paths)
+
+    plan, ir, _ = repair_drivers(tmp_path, monkeypatch, respond).plan_fn('', {}, tmp_path, None)
+    assert calls == ['Proposal', 'PlanPatch', 'PlanPatch']
+    assert len(ir.nodes) == 49 and len(p.ir.nodes) == 45
+    assert not ir_conflicts(ir, plan, cameras=ir.camera_graph)
+    assert ir.nodes[-1].authoring_mode == 'hero_code'
+    assert ir.prototypes[-1].interface_spec['endpoints'] == ['float3', 'anchor3']
+
+
+@native
+def test_layout_grid_native(tmp_path, monkeypatch):
+    ir, plan, style = scene()
+
+    def respond(self, stage, root, log, payload, **kw):
+        assert 'layout_instructions' in payload['input']
+        return dict(
+            ir=ir.model_dump(),
+            plan=plan.model_dump(),
+            style=style.model_dump(),
+            layout=dict(
+                arrays=[dict(members=['unit_0'], count_x=4, count_z=3, gap_x=0.5, gap_z=0.5)]
+            ),
+        )
+
+    plan, result, _ = repair_drivers(tmp_path, monkeypatch, respond).plan_fn('', {}, tmp_path, None)
+    assert len(result.nodes) == 12
+    b = BlenderNativeBackend(dict(size=[96, 72], samples=1))
+    ws = tmp_path / 'scene'
+    b.assemble(result, plan, ws)
+    assert b.validate_gates(ws, tmp_path / 'validate', ir=result).passed
+
+
+def test_layout_seats_on_rotated_support_and_rejects_overhang():
+    from coworld.v5.layout import Layout, expand
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, _ = scene(2)
+    host, part = ir.nodes
+    host.base, host.size, host.yaw = [0.0, 0.0, 0.0], [2.0, 0.8, 6.0], 90.0
+    part.base, part.support = [-2.0, 5.0, 0.0], host.id
+    part.volumes = part.effective_volumes()
+    spec = Layout(seat_on_support=[part.id], arrays=[dict(members=[part.id], count_x=5)])
+    result, _ = expand(ir, spec)
+    assert not ir_conflicts(result, plan)
+    assert all(n.base[1] == n.support_y == 0.8 for n in result.nodes[1:])
+    assert result.nodes[-1].volumes[0].base == pytest.approx([2, 0.8, 0])
+    assert part.base[1] == 5.0
+    spec.arrays[0].count_x = 6
+    with pytest.raises(ValueError, match='footprint'):
+        expand(ir, spec)
+    spec.arrays[0].count_x = 1
+    part.support_y = 1.0
+    with pytest.raises(ValueError, match='locked'):
+        expand(ir, spec)
+
+
+def test_layout_receipt_replay_only_expands_once(tmp_path, monkeypatch):
+    from coworld.v5.live_drivers import make_live_drivers
+    from coworld.workspace import canonical, digest
+
+    ir, plan, style = scene()
+    cfg = V5Config(model_config_frozen={'author': dict(model='mock', effort='low', timeout_s=1)})
+    write(tmp_path / 'intent.json', {})
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kw):
+        calls.append(stage)
+        template = (Path(__file__).parents[2] / 'src/coworld/prompts/v5_plan.md').read_text()
+        prompt = template + '\n' + json.dumps(payload, ensure_ascii=False)
+        log.mkdir(parents=True)
+        raw = dict(
+            ir=ir.model_dump(),
+            plan=plan.model_dump(),
+            style=style.model_dump(),
+            layout=dict(arrays=[dict(members=['unit_0'], count_z=5, gap_z=1)]),
+        )
+        write(log / 'result.json', raw)
+        write(
+            log / 'receipt.json',
+            dict(
+                key=digest(canonical([str(log), prompt, self.cfg, [], None])),
+                result_sha256=filehash(log / 'result.json'),
+            ),
+        )
+        return raw
+
+    monkeypatch.setattr(CodexAgent, 'invoke', respond)
+    a = make_live_drivers(tmp_path, cfg).plan_fn('', {}, tmp_path, None)
+    b = make_live_drivers(tmp_path, cfg, cached_only=True).plan_fn('', {}, tmp_path, None)
+    assert len(a[1].nodes) == 5 and a == b and calls == ['v5_plan']
+
+
+def test_layout_path_cannot_tunnel_through_endpoint():
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.path_patch import PathPatch, compile_paths
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene(2)
+    a, b = ir.nodes
+    a.base, b.base = [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]
+    ir.spatial_relations = [
+        SpatialRelation(id='join', subject=a.id, relation='attached_to', target=b.id)
+    ]
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    patch = PathPatch(
+        paths=[
+            dict(
+                id='cable',
+                brief='flexible',
+                relation_id='join',
+                diameter_m=0.02,
+                points=[[-0.5, 0.5, 0], [1.5, 0.5, 0]],
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match='crosses'):
+        compile_paths(proposal, patch)
+
+
+@native
+def test_layout_native_straight_link(tmp_path):
+    from coworld.v5.live_drivers import Proposal
+    from coworld.v5.local_patch import apply_patch
+    from coworld.v5.path_patch import PathPatch, compile_paths
+    from coworld.world.massing import ir_conflicts
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene(2)
+    a, b = ir.nodes
+    a.base, b.base = [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]
+    ir.spatial_relations = [
+        SpatialRelation(id='join', subject=a.id, relation='attached_to', target=b.id)
+    ]
+    proposal = Proposal(ir=ir, plan=plan, style=style)
+    patch = PathPatch(
+        paths=[
+            dict(
+                id='rod',
+                brief='straight bar',
+                relation_id='join',
+                diameter_m=0.04,
+                points=[[0.5, 0.5, 0], [1.5, 0.5, 0]],
+            )
+        ]
+    )
+    compiled = compile_paths(proposal, patch)
+    result, remaining = apply_patch(proposal, ir_conflicts(ir, plan), compiled)
+    assert not remaining
+    spec = result.ir.prototypes[-1].interface_spec
+    assert len(spec['world_centerline']) == len(result.ir.nodes[-1].volumes) + 1
+    # Fixture builder for a square bar along X. Trim the conservative proxy
+    # boxes to touch at the segment endpoints, including the two mounting faces.
+    code = """from assets.parametric_kit import build_parametric
+def build(instance_spec, collection, root_origin):
+    for v in instance_spec['volumes']:
+        v['size'][0] -= v['size'][1]
+    return build_parametric(instance_spec, {}, collection, root_origin)
+"""
+    backend = BlenderNativeBackend(dict(size=[96, 72], samples=1))
+    ws = tmp_path / 'scene'
+    backend.assemble(result.ir, plan, ws, {'rod_asset': code})
+    assert backend.validate_gates(ws, tmp_path / 'validate', ir=result.ir).passed

@@ -18,6 +18,8 @@ from ..world.ir import WorldIR
 from ..world.massing import ir_conflicts
 from ..world.style import StyleBible
 from .evidence import SceneV2Verdict, Verdict, validate_verdict
+from . import layout as procedural
+from . import path_patch
 from .local_patch import PlanPatch, apply_patch, patch_context
 from .pipeline import V5Drivers
 from .visual_calls import (
@@ -73,6 +75,11 @@ class Proposal(Strict):
     plan: ScenePlan
     ir: WorldIR
     style: StyleBible
+
+
+class LayoutProposal(Proposal):
+    model_config = {'title': 'Proposal'}
+    layout: procedural.Layout = Field(default_factory=procedural.Layout)
 
 
 class Modules(Strict):
@@ -150,6 +157,17 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 attachments.append(dest)
             key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
             first = run / 'calls' / stage / key / '0'
+            # Retain the exact schema, prompt and request key for existing plan receipts.
+            if not first.exists() and schema in (Proposal, PlanPatch):
+                if schema is Proposal:
+                    schema = LayoutProposal
+                    context = dict(context, layout_instructions=procedural.INSTRUCTIONS)
+                elif any(c['kind'] == 'adjacency_gap' for c in context['conflicts']):
+                    schema = path_patch.PathPatch
+                    context = dict(context, path_instructions=path_patch.INSTRUCTIONS)
+                payload = dict(input=context, response_schema=schema.model_json_schema())
+                key = digest(canonical([stage, payload, [filehash(p) for p in attachments]]))
+                first = run / 'calls' / stage / key / '0'
             if not cached_only and (not first.exists() or disconnected(first)):
                 if stage == 'v5_compare' and len(attachments) > 16:
                     raise SplitComparison
@@ -299,7 +317,12 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         candidates = []
         reference_candidates = []
 
-        def validate(proposal):
+        def validate(proposal, slides=None):
+            if isinstance(proposal, LayoutProposal):
+                scene, slides = procedural.expand(proposal.ir, proposal.layout)
+                if proposal.layout.arrays:
+                    print('Expanded layout', len(proposal.ir.nodes), '->', len(scene.nodes), flush=True)
+                proposal = Proposal(plan=proposal.plan, ir=scene, style=proposal.style)
             scene = proposal.ir
             pending = any(n.needs_subdivision for n in scene.nodes)
             if cached_only:
@@ -312,7 +335,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 if exc.code == 'invalid_ir' and str(exc).startswith('spatial relation '):
                     missing = invalid_references(proposal)
                     if missing:
-                        reference_candidates.append((proposal, missing))
+                        reference_candidates.append((proposal, missing, slides))
                 raise
             if (
                 proposal.style.version != 'V0'
@@ -336,6 +359,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 from .plan_normalize import normalize
 
                 proposal, errors, actions = normalize(proposal, errors)
+                proposal, errors, shifts = procedural.solve_slides(proposal, errors, slides)
+                if shifts:
+                    print('Resolved layout conflicts', shifts, flush=True)
                 scene = proposal.ir
                 if actions:
                     print('Normalized plan', actions, flush=True)
@@ -379,7 +405,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 raise
         if not candidates:
             # Replay old proposals unchanged before requesting a new, bounded repair.
-            original, missing = min(reversed(reference_candidates), key=lambda pair: len(pair[1]))
+            original, missing, slides = min(reversed(reference_candidates), key=lambda pair: len(pair[1]))
             request = {
                 'task': (
                     'Repair only the invalid relation slots. Return replacements keyed exactly '
@@ -416,7 +442,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 patch = None
                 try:
                     patch = call('v5_plan', dict(request), ReferencePatch, once=True)
-                    result = validate(repair_references(original, patch))
+                    result = validate(repair_references(original, patch), slides)
                 except (ValueError, Failure) as exc:
                     if isinstance(exc, Failure) and exc.code not in (
                         'invalid_response', 'invalid_ir', 'invalid_patch', 'invalid_style',
@@ -457,7 +483,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             progress(index + 1, 'requested')
             try:
                 patch = call('v5_plan', request, PlanPatch, once=True)
-                best, errors = apply_patch(best, errors, patch)
+                compiled = path_patch.compile_paths(best, patch)
+                best, errors = apply_patch(best, errors, compiled)
             except (ValueError, Failure) as exc:
                 if isinstance(exc, Failure) and exc.code not in (
                     'invalid_response',
