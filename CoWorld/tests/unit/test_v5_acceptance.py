@@ -1117,3 +1117,55 @@ def test_reference_patch_preserves_valid_slots(tmp_path, monkeypatch):
     trial = repair_references(proposal, ReferencePatch(replacements=fixes))
     trial.ir.validate_tree(plan)
     assert ir.spatial_relations[0].allowed_regions == ['bad']
+
+
+def test_region_camera_and_unresolved_route_share_one_patch(tmp_path, monkeypatch):
+    from coworld.world.spatial import SpatialRelation, boundary_region_pairs
+    from coworld.world.massing import ir_conflicts
+
+    ir, plan, style = scene()
+    plan.regions.append(plan.regions[0].model_copy(update={'id': 'gallery', 'extents': [8, 4, 8]}))
+    ir.camera_graph = [
+        {key: f'path{i}', 'points': [[-2, 1, 2], [2, 1, 2]], 'target': [0, 0, 0]}
+        for i, key in enumerate(('name', 'id', 'camera_id'))
+    ]
+    ir.spatial_relations = [
+        SpatialRelation(subject='gallery', target='room', relation='contained_in', boundary_contract=True),
+        SpatialRelation(subject='unit_0', target='aisle', relation='passes_through'),
+        *(SpatialRelation(subject=f'path{i}', target='unit_0', relation='clearance_from',
+                          min_clearance_m=0.9) for i in range(3)),
+    ]
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        if payload['response_schema']['title'] == 'Proposal':
+            return {'ir': ir.model_dump(), 'plan': plan.model_dump(), 'style': style.model_dump()}
+        assert payload['input']['missing'] == {'1.target': 'aisle'}
+        assert payload['input']['cameras'] == ir.camera_graph
+        return {'replacements': {'1.target': 'room'}}
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    _, result, _ = drivers.plan_fn('', {}, tmp_path, None)
+    assert len(result.spatial_relations) == 5
+    assert result.spatial_relations[1].target == 'room'
+    assert boundary_region_pairs(result)[0]['regions'] == ['gallery', 'room']
+    assert not ir_conflicts(result, plan)
+    result.camera_graph[0]['points'] = [[-2, 0.5, 1.2], [2, 0.5, 1.2]]
+    plan.regions[1].center = [29, 2, 0]
+    assert {e['kind'] for e in ir_conflicts(result, plan)} == {
+        'camera_clearance', 'region_outside_container'
+    }
+
+
+def test_reference_kinds_reject_ambiguous_or_wrong_subject():
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, _ = scene()
+    cam = dict(name='sweep', points=[[1, 2, 3]], target=[0, 0, 0])
+    ir.camera_graph = [cam, dict(cam)]
+    ir.spatial_relations = [SpatialRelation(subject='sweep', target='unit_0', relation='clearance_from')]
+    with pytest.raises(Failure, match='unknown subject'):
+        ir.validate_tree(plan)
+    ir.camera_graph.pop()
+    ir.spatial_relations[0].relation = 'supported_by'
+    with pytest.raises(Failure, match='unknown subject'):
+        ir.validate_tree(plan)

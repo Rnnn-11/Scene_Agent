@@ -157,15 +157,15 @@ class ReferencePatch(Strict):
 
 
 def invalid_references(proposal):
-    from ..world.spatial import MEDIA_TARGETS
+    from ..world.spatial import MEDIA_TARGETS, valid_subject
 
-    nodes = {node.id for node in proposal.ir.nodes}
+    nodes = {node.id: node for node in proposal.ir.nodes}
     regions = {region.id for region in proposal.plan.regions}
     missing = {}
     for i, rel in enumerate(proposal.ir.spatial_relations):
-        if rel.subject not in nodes:
+        if not valid_subject(rel, nodes, regions, proposal.ir.camera_graph):
             missing[f'{i}.subject'] = rel.subject
-        if rel.target not in nodes | regions | MEDIA_TARGETS:
+        if rel.target not in nodes.keys() | regions | MEDIA_TARGETS:
             missing[f'{i}.target'] = rel.target
         for j, region in enumerate(rel.allowed_regions):
             if region not in regions:
@@ -176,7 +176,9 @@ def invalid_references(proposal):
 def repair_references(proposal, patch):
     missing = invalid_references(proposal)
     if not missing or patch.replacements.keys() != missing.keys():
-        raise Failure('invalid_patch', 'Replace exactly the reported missing references')
+        absent = sorted(missing.keys() - patch.replacements.keys())
+        extra = sorted(patch.replacements.keys() - missing.keys())
+        raise Failure('invalid_patch', f'Replace exactly the reported missing references. Missing {absent}, unexpected {extra}')
     trial = proposal.model_copy(deep=True)
     for key, value in patch.replacements.items():
         index, field, *slot = key.split('.')

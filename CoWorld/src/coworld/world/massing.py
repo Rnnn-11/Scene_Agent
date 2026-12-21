@@ -5,7 +5,7 @@ from itertools import combinations
 from ..scene_records import artifact
 from ..workspace import read, write
 from .prototype import diagnose_repetition
-from .spatial import boundary_region_pairs, passage_role
+from .spatial import boundary_region_pairs, camera_for_reference, passage_role
 
 CORRIDOR_MIN_HEIGHT = 2.5
 CAMERA_CLEARANCE = 0.35
@@ -459,8 +459,29 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
                     role=vv.role,
                 ))
 
-    # 3b. Explicit clearance_from and adjacent_to relation checks
+    # 3b. Explicit containment and separation. Check declared camera tracks even
+    # when a caller supplies only a subset of diagnostic views.
     for rel in relations:
+        if rel.relation == 'contained_in' and rel.subject in limits and rel.target in limits:
+            inner, outer = limits[rel.subject], limits[rel.target]
+            if any(abs(a - b) + w / 2 > d / 2 + rel.tolerance_m
+                   for a, b, w, d in zip(inner.center, outer.center, inner.extents, outer.extents)):
+                errors.append(dict(kind='region_outside_container',
+                                   ids=[rel.subject, rel.target], relation=rel.id))
+            continue
+        if rel.relation == 'clearance_from' and rel.subject not in by_id:
+            cam = camera_for_reference(ir.camera_graph, rel.subject)
+            if cam is None:
+                errors.append(dict(kind='unknown_camera', ids=[rel.subject], relation=rel.id))
+                continue
+            pts = cam['points']
+            margin = max(CAMERA_CLEARANCE, rel.min_clearance_m or 0)
+            for vol in solids_by_node.get(rel.target, []):
+                if (any(point_in_volume(pt, vol, margin) for pt in pts)
+                        or any(segment_hits_volume(a, b, vol, margin) for a, b in zip(pts, pts[1:]))):
+                    errors.append(dict(kind='camera_clearance', ids=[rel.target], camera=rel.subject,
+                                       relation=rel.id, volume=vol.id, min_clearance_m=margin))
+            continue
         if rel.subject not in solids_by_node or rel.target not in solids_by_node:
             continue
         min_sep = min(

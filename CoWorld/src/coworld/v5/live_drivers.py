@@ -377,7 +377,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             request = {
                 'task': (
                     'Repair only the invalid relation slots. Return replacements keyed exactly '
-                    'as missing. Subject must be a node ID, never a region or prototype. '
+                    'as missing. Use a node ID for physical subjects. Region-to-region contained_in '
+                    'and uniquely named camera clearance_from a physical leaf are also supported. '
+                    'Do not substitute a nearby physical object for a camera or region. '
+                    'For passes_through inspect the intended path and declared passage volumes. '
                     'Target must be an existing node, region or valid medium. allowed_regions '
                     'must be region IDs. Preserve the intended relationship. If no faithful '
                     'mapping exists return empty replacements.'
@@ -389,6 +392,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 'nodes': [n.model_dump(include={'id','region','parent','prototype_id','brief','base','size'})
                           for n in original.ir.nodes],
                 'regions': [r.model_dump() for r in original.plan.regions],
+                'cameras': original.ir.camera_graph,
+                'motion': original.ir.motion_graph,
+                'voids': [{'owner': n.id, 'volume': v.model_dump()} for n in original.ir.nodes
+                          for v in n.volumes if v.kind == 'void'],
             }
 
             for attempt in range(1, cfg.max_failed_repairs + 1):

@@ -54,6 +54,23 @@ class SpatialRelation(Strict):
         return self
 
 
+def camera_for_reference(cameras, subject):
+    """Only bind an explicit, unambiguous track identifier."""
+    matches = [track for track in cameras
+               if subject in (track.get('id'), track.get('name'), track.get('camera_id'))]
+    return matches[0] if len(matches) == 1 else None
+
+
+def valid_subject(rel, nodes, regions, cameras):
+    if rel.subject in nodes:
+        return True
+    if rel.subject in regions:
+        return rel.relation == 'contained_in' and rel.target in regions
+    return (rel.relation == 'clearance_from' and rel.target in nodes
+            and nodes[rel.target].authoring_mode != 'group'
+            and camera_for_reference(cameras, rel.subject) is not None)
+
+
 def boundary_region_pairs(ir) -> list[dict]:
     """Return explicitly declared cross-region pairs eligible for Stage 5.5 joint boundary coordination."""
     by_id = {n.id: n for n in ir.nodes}
@@ -70,7 +87,12 @@ def boundary_region_pairs(ir) -> list[dict]:
         elif rel.target in known_regions:
             regions.add(rel.target)
         regions.update(rel.allowed_regions)
-        owner = by_id[rel.subject].region
+        if rel.subject in by_id:
+            owner = by_id[rel.subject].region
+        elif rel.relation == 'contained_in':
+            owner = rel.subject
+        else:
+            continue  # Camera tracks have no owning region.
         for other in regions - {owner}:
             pair = tuple(sorted((owner,other)))
             pairs.setdefault(pair,[]).append(rel.id)

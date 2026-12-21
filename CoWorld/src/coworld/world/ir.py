@@ -8,7 +8,7 @@ from pydantic import Field, model_validator
 from ..contracts import Strict
 from ..workspace import Failure, canonical, digest
 from .prototype import InstanceVariation, PrototypeFamily, diagnose_repetition as diagnose_repetition
-from .spatial import MEDIA_TARGETS, SpatialRelation, boundary_region_pairs as boundary_region_pairs
+from .spatial import MEDIA_TARGETS, SpatialRelation, valid_subject, boundary_region_pairs as boundary_region_pairs
 from .style import StyleBible
 
 MAX_DEPTH = 3
@@ -295,7 +295,7 @@ class WorldIR(Strict):
                 if pid not in protos:
                     raise Failure('invalid_ir', f'family {fam.id} references unknown prototype {pid}')
         for rel in self.spatial_relations:
-            if rel.subject not in by_id:
+            if not valid_subject(rel, by_id, regions, self.camera_graph):
                 raise Failure('invalid_ir', f'spatial relation {rel.id} references unknown subject {rel.subject}')
             if rel.target not in by_id and rel.target not in regions and rel.target not in MEDIA_TARGETS:
                 raise Failure('invalid_ir', f'spatial relation {rel.id} references unknown target {rel.target}')
