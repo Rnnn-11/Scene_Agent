@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 from coworld.v5.live_drivers import Proposal
 from coworld.v5.local_patch import region_translation_bounds, translation_scope
+from coworld.v5.plan_normalize import normalize
 from coworld.world.massing import ir_conflicts
 
 
@@ -18,10 +19,14 @@ def diagnose(record):
     proposal = Proposal.model_validate(record['proposal'])
     ir = proposal.ir
     conflicts = ir_conflicts(ir, proposal.plan, cameras=ir.camera_graph)
+    _, remaining, actions = normalize(proposal, conflicts)
     allowed, locked = translation_scope(ir, conflicts)
     bounds = region_translation_bounds(proposal, conflicts)
     attempted = (record.get('patch') or {}).get('translations', {})
     return {
+        'normalization': actions,
+        'remaining': dict(Counter(e['kind'] for e in remaining)),
+        'remaining_ids': [e['ids'] for e in remaining],
         'counts': dict(Counter(e['kind'] for e in conflicts)),
         'matches_saved_conflicts': conflicts == record['conflicts'],
         'rejected_translations': {

@@ -333,7 +333,13 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             if errors:
                 from .plan_repair import align
 
-                repaired = align(scene, proposal.plan, errors, debug=cached_only)
+                from .plan_normalize import normalize
+
+                proposal, errors, actions = normalize(proposal, errors)
+                scene = proposal.ir
+                if actions:
+                    print('Normalized plan', actions, flush=True)
+                repaired = scene if not errors else align(scene, proposal.plan, errors, debug=cached_only)
                 if repaired is None:
                     candidates.append((proposal, errors))
                     raise Failure('invalid_ir', str(errors[:8]))

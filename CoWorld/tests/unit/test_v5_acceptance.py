@@ -1210,3 +1210,250 @@ def test_oriented_bounds_distinguish_displacement_and_infeasible_fit():
     assert not region_translation_bounds(proposal, errors)[node.id]['fits']
     ir.spatial_relations = [SpatialRelation(subject=node.id, target='room', relation='crosses')]
     assert not region_translation_bounds(proposal, errors)
+
+
+def _crossing_proposal():
+    """Reconstruct the geometry of the 45-node failure without model receipts."""
+    from coworld.v5.live_drivers import Proposal
+    from coworld.world.ir import Volume
+    from coworld.world.spatial import SpatialRelation
+
+    ir, plan, style = scene()
+    template = ir.nodes.pop()
+    ir.terrain.base_y = -2
+    plan.assumptions = ['Region extents are half-sizes. Node sizes are full dimensions.']
+    plan.regions = [
+        plan.regions[0].model_copy(update=dict(id=k, center=c, extents=d))
+        for k, c, d in [
+            ('medium', [0, 2, 0], [6, 4, 34]),
+            ('west', [-13, 6, 0], [7, 8, 34]),
+            ('east', [13, 6, 0], [7, 8, 34]),
+            ('span', [0, 1.8, 0], [12, 3.8, 2.2]),
+            ('inner', [10.8, 2.85, 16], [3.45, 1.65, 8.5]),
+        ]
+    ]
+    for key, kind in [('film', 'surface_patch'), ('post', 'lamp_fixture')]:
+        ir.prototypes.append(
+            Prototype(
+                id=key,
+                authoring_mode='parametric',
+                category=key,
+                brief=key,
+                checks=['visible'],
+                parametric=dict(archetype=kind),
+            )
+        )
+
+    def node(k, region, base, size, support=None, proto='unit', grounded=True):
+        n = template.model_copy(
+            deep=True,
+            update=dict(
+                id=k,
+                region=region,
+                parent=region,
+                base=base,
+                size=size,
+                grounded=grounded,
+                support=support,
+                prototype_id=proto,
+            ),
+        )
+        ir.nodes.append(n)
+        return n
+
+    def rel(a, kind, b, **kw):
+        ir.spatial_relations.append(SpatialRelation(subject=a, relation=kind, target=b, **kw))
+
+    node('sheet', 'medium', [0, -0.01, 0], [12, 0.01, 68], proto='film', grounded=False)
+    rel('inner', 'contained_in', 'east')
+    for sign, side in [(-1, 'west'), (1, 'east')]:
+        floor = side + '_floor'
+        node(floor, side, [sign * 13, -2, 0], [14, 3.2, 68], 'terrain').support_y = -2
+        for i, z in enumerate([-17, -11.4, -5.8, 10, 15.6, 21.2]):
+            node(side + str(i), side, [sign * 16.7, 1.2, z], [6.4, 9, 5.56], floor)
+        for i, z in enumerate([-24, -10, 10, 24]):
+            b = node(
+                side + '_post' + str(i), side, [sign * 6.48, 1.2, z], [0.44, 3.65, 4], floor, 'post'
+            )
+            b.volumes = [
+                Volume(
+                    id=b.id + '/foot',
+                    kind='solid',
+                    base=[sign * 6.48, 1.2, z + 1.8],
+                    size=[0.25, 0.12, 0.25],
+                )
+            ]
+            if i != (2 if sign < 0 else 1):
+                a = node(side + '_prop' + str(i), side, [sign * 6.86, 1.2, z], [0.7, 1.14, 1.82], floor)
+                rel(a.id, 'supported_by', b.id)
+    arch = node('portal', 'span', [0, -2, 0], [24, 7.45, 4.4], 'terrain')
+    arch.support_y = -2
+    rel('portal', 'supported_by', 'terrain')
+    arch.volumes = [
+        Volume(id=k, kind='solid', base=[x, -2, 0], size=[0.7, 2.65, 4.4])
+        for k, x in [('left', -5.65), ('right', 5.65)]
+    ] + [
+        Volume(id='top', kind='solid', base=[0, 3.81, 0], size=[3, 0.48, 4.4], grounded=False),
+        Volume(
+            id='hole',
+            kind='void',
+            role='navigation opening',
+            base=[0, -0.6, 0],
+            size=[6, 3.75, 4.4],
+            grounded=False,
+        ),
+    ]
+    rel('portal', 'crosses', 'medium', allowed_regions=['west', 'east', 'span', 'medium'])
+    for side in ['west', 'east']:
+        rel('portal', 'supported_by', side + '_floor')
+    for i in range(6):
+        node(
+            'set' + str(i),
+            'inner',
+            [[8.85, 12][i % 2], 1.2, 10.5 + 5.5 * (i // 2)],
+            [2.5, 2.82, 2.5],
+            'east_floor',
+        )
+    for i, (base, size, z) in enumerate(
+        [
+            ([-4.82, -0.34, -18], [1.65, 1.04, 5], -15.8),
+            ([-4.82, -0.22, 17], [1.48, 0.82, 4.6], 19),
+            ([4.8, -0.38, -18.5], [1.8, 1.16, 5.6], -16),
+            ([4.82, -0.26, 14], [1.5, 0.92, 4.1], 15.8),
+            ([0, -0.3, 9], [1.62, 1.06, 4.5], None),
+        ]
+    ):
+        a = node('float' + str(i), 'medium', base, size, 'sheet', grounded=False)
+        rel(a.id, 'floats_on', 'sheet')
+        if z is None:
+            rel(a.id, 'passes_through', 'portal')
+            ir.motion_graph = [dict(node_id=a.id, points=[base, [0, -0.3, 0], [0, -0.3, -9]])]
+        else:
+            side = 'west' if i < 2 else 'east'
+            b = node(
+                'anchor' + str(i),
+                side,
+                [-6.32 if i < 2 else 6.32, 1.2, z],
+                [0.36, 0.52, 0.36],
+                side + '_floor',
+            )
+            rel(a.id, 'attached_to', b.id)
+    ir.camera_graph = [
+        dict(target=[0, 2, 0], points=points)
+        for points in [
+            [[-6.9, 2.75, 29], [-5.1, 3.15, 25], [-3.35, 3.8, 21], [-1.8, 4.65, 17], [-0.65, 5.5, 13]],
+            [[8.6, 2.85, 29.5], [7.1, 4.95, 27.5], [4.8, 6.15, 23], [2.5, 7.05, 18]],
+            [[-4, 2.8, -29], [-3.5, 3.55, -24], [-2.4, 4.65, -19], [-1, 5.6, -14]],
+        ]
+    ]
+    return Proposal(plan=plan, ir=ir, style=style)
+
+
+def test_normalize_crossing_geometry():
+    from coworld.v5.plan_normalize import normalize
+    from coworld.world.massing import ir_conflicts
+
+    original = _crossing_proposal()
+    before = original.model_dump()
+    errors = ir_conflicts(original.ir, original.plan, cameras=original.ir.camera_graph)
+    result, remaining, actions = normalize(original, errors)
+    assert len(errors) == 59
+    assert [a['after'] for a in actions] == [13, 10, 4]
+    assert original.model_dump() == before
+    assert [n.base for n in result.ir.nodes] == [n.base for n in original.ir.nodes]
+    assert [e['ids'] for e in remaining] == [[f'float{i}', f'anchor{i}'] for i in range(4)]
+    assert normalize(result, remaining)[2] == []
+    assert result.ir.nodes[0].authoring_mode == 'hero_code'
+    assert len(result.ir.nodes[0].volumes) == 3
+
+
+def test_normalize_keeps_ambiguous_conflicts():
+    from coworld.v5.plan_normalize import normalize
+    from coworld.world.massing import ir_conflicts
+
+    p = _crossing_proposal()
+    p.plan.assumptions = []
+    p.ir.motion_graph = []
+    for n in p.ir.nodes:
+        if n.prototype_id == 'post':
+            n.editable = False
+    errors = ir_conflicts(p.ir, p.plan, cameras=p.ir.camera_graph)
+    assert normalize(p, errors)[2] == []
+
+
+def test_normalized_plan_requests_only_missing_links(tmp_path, monkeypatch):
+    from coworld.world.massing import ir_conflicts
+
+    p = _crossing_proposal()
+    calls = []
+
+    def respond(self, stage, root, log, payload, **kwargs):
+        calls.append(payload['response_schema']['title'])
+        if len(calls) == 1:
+            return p.model_dump()
+        conflicts = payload['input']['conflicts']
+        assert len(conflicts) == 4
+        links = []
+        by_id = {n.id: n for n in p.ir.nodes}
+        for i, e in enumerate(conflicts):
+            a, b = [by_id[k] for k in e['ids']]
+            top = a.base[1] + a.size[1]
+            x, z = a.base[0], b.base[2]
+            proto = p.ir.prototypes[0].model_copy(update=dict(id=f'link{i}'))
+            n = a.model_copy(
+                update=dict(
+                    id=f'wire{i}',
+                    prototype_id=proto.id,
+                    support=None,
+                    base=[(x + b.base[0]) / 2, top, z],
+                    size=[abs(x - b.base[0]) + 0.02, 1.4 - top, 0.02],
+                )
+            )
+            links.append(
+                dict(
+                    relation_id=e['relation'],
+                    prototype=proto.model_dump(),
+                    instance=dict(
+                        n.model_dump(),
+                        volumes=[
+                            dict(
+                                id=f'leg{i}',
+                                kind='solid',
+                                base=[x, top, z],
+                                size=[0.02, 1.38 - top, 0.02],
+                                grounded=False,
+                            ),
+                            dict(
+                                id=f'arm{i}',
+                                kind='solid',
+                                base=[n.base[0], 1.38, z],
+                                size=[n.size[0], 0.02, 0.02],
+                                grounded=False,
+                            ),
+                        ],
+                    ),
+                )
+            )
+        return dict(connections=links)
+
+    drivers = repair_drivers(tmp_path, monkeypatch, respond)
+    plan, ir, _ = drivers.plan_fn('', {}, tmp_path, None)
+    assert calls == ['Proposal', 'PlanPatch']
+    assert len(ir.nodes) == 49
+    assert not ir_conflicts(ir, plan, cameras=ir.camera_graph)
+
+
+def test_normalization_preserves_protected_opening_and_rejects_mixed_dimensions():
+    from coworld.v5.plan_normalize import normalize
+    from coworld.world.massing import ir_conflicts
+
+    p = _crossing_proposal()
+    portal = next(n for n in p.ir.nodes if n.id == 'portal')
+    portal.volumes[-1].role = 'protected opening'
+    p.plan.regions[0].extents = [12, 8, 68]
+    errors = ir_conflicts(p.ir, p.plan, cameras=p.ir.camera_graph)
+    trial, remaining, actions = normalize(p, errors)
+    assert trial.plan == p.plan
+    assert any(e['kind'] == 'void_intrusion' for e in remaining)
+    assert all(a['operation'] == 'braces' for a in actions)
+    assert trial.ir.spatial_relations == p.ir.spatial_relations

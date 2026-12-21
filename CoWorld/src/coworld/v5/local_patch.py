@@ -82,7 +82,10 @@ def patch_context(brief, proposal, errors):
             'If fits is false, translation cannot contain the leaf. Do not guess a move. '
             'Only if the intended attachment is indirect, supply a physical connecting instance '
             'and a fresh prototype per failed attached_to relation. Its solids must reach both '
-            'endpoints and clear other geometry. The host adds both contacts and cross-region '
+            'endpoints and clear other geometry. Prefer connections with unchanged endpoint '
+            'positions for indirect attachments. Use connected smaller solid boxes for bent '
+            'links to avoid intersecting the underlying supports. Use grounded=false for suspended '
+            'instances and their volumes. The host adds both contacts and cross-region '
             'permissions. Never change requirements, tolerances, or unrelated objects.'
         ),
         'brief': brief,
