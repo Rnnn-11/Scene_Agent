@@ -127,9 +127,47 @@ def environment():
     return env
 
 
+def check_solar(env):
+    """Verify the same local paths and interpreter used by the real Solar worker."""
+    from coworld.guidance import SingleGPUVideoConfig
+
+    cfg = SingleGPUVideoConfig(**SingleGPUVideoConfig.solar_paths())
+    root, h3 = Path(cfg.repo_dir), Path(cfg.h3_dir)
+    if not os.access(cfg.python_bin, os.X_OK):
+        raise SystemExit(f'Missing H3_PYTHON: {cfg.python_bin}. Use the Solar host or set H3_PYTHON.')
+    for path in (
+        h3 / 'modular_model_index.json', root / 'scripts/render.py',
+        root / 'weights/solarrenderer_control_lora.safetensors',
+        root / 'weights/solarrenderer_4step_lora.safetensors',
+    ):
+        if not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f'Missing Solar input: {path}')
+    for name in ('ffmpeg', 'ffprobe', 'nvidia-smi'):
+        if not shutil.which(name, path=env['PATH']):
+            raise SystemExit(f'Missing executable: {name}')
+    subprocess.run(
+        [cfg.python_bin, '-c',
+         'import accelerate, av, imageio, safetensors, torch; '
+         'from diffusers.modular_pipelines.minimax_h3 import encoders; '
+         'print("Solar H3 CUDA", torch.cuda.get_device_name(0))'],
+        env=dict(env, CUDA_VISIBLE_DEVICES='0'), check=True, timeout=300,
+    )
+    free = int(subprocess.check_output(
+        ['nvidia-smi', '-i', '0', '--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+        env=env, text=True, timeout=30,
+    ).strip())
+    if free < 80000:
+        raise SystemExit(f'Solar needs 80000 MiB free on GPU 0, found {free} MiB')
+    print('SolarRenderer ready', root, h3, 'free MiB', free, flush=True)
+
+
 def guidance(arm, frozen):
     if arm == 'C':
         return []
+    if arm == 'E2':
+        if frozen.get('video_mock') or frozen.get('video_backend') not in (None, 'solar_single_gpu'):
+            raise SystemExit('Expected a real SolarRenderer E2 run')
+        return ['--video-backend', 'solar_single_gpu']
     python = Path(
         frozen.get('qwen_python') or os.environ.get('QWEN_PYTHON', '/tmp/coworld-media/bin/python')
     )
@@ -208,7 +246,8 @@ def main():
     )
     parser.add_argument('--run', default='v5-canal-g-01')
     parser.add_argument('--case')
-    parser.add_argument('--arm', choices=list('CDEFG'))
+    parser.add_argument('--arm', choices=[*'CDEFG', 'E2'])
+    parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
     args = parser.parse_args()
     run = runpath(args.run)
     if args.action == 'check-coarse':
@@ -249,6 +288,23 @@ def main():
     case = frozen.get('case') or load_case(args.case or 'scn_hard_canal_town')
     if args.case and args.case != case['case_id']:
         raise SystemExit('Cannot change the case on resume')
+    if args.baseline_run and (arm != 'E2' or args.action not in ('start', 'check')):
+        raise SystemExit('--baseline-run is for E2 start/check only. Resume uses the frozen baseline.')
+    if arm == 'E2' and args.action == 'check-qwen':
+        raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
+    opts = guidance(arm, frozen)
+    if args.baseline_run:
+        from coworld.v5.paired_q import load_and_verify_shared_s3_baseline
+
+        baseline_dir = runpath(args.baseline_run) / 's3-baseline'
+        try:
+            baseline, *_ = load_and_verify_shared_s3_baseline(baseline_dir)
+        except (Failure, OSError, ValueError) as exc:
+            raise SystemExit(f'Invalid S3 baseline {baseline_dir}: {exc}') from exc
+        if baseline.case_id != case['case_id'] or baseline.prompt != case['prompt']:
+            raise SystemExit('S3 case or prompt mismatch')
+        opts.extend(['--shared-s3-baseline', str(baseline_dir)])
+        print('Verified neutral S3', baseline.s3_baseline_hash, flush=True)
     print('Case', case['case_id'], 'requirements', len(case['must_have']), 'arm', arm)
     print('Author', config_data['codex'], 'judge', config_data['independent_judge'])
     env = environment()
@@ -269,7 +325,8 @@ def main():
     }
     public.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     subprocess.run(['codex', '--version'], env=public, check=True, timeout=90)
-    opts = guidance(arm, frozen)
+    if arm == 'E2':
+        check_solar(public)
     with tempfile.TemporaryDirectory() as folder:
         try:
             image = smoke(config_data['blender_sandbox'], Path(folder))
@@ -289,7 +346,7 @@ def main():
                 f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
                 f'Blender diagnostics: {path}'
             ) from exc
-        if opts:
+        if opts and arm != 'E2':
             subprocess.run(
                 [
                     opts[1],

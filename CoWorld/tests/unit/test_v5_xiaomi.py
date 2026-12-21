@@ -134,3 +134,89 @@ def test_watch_waits_for_resumed_process(tmp_path, monkeypatch, capsys):
     assert not final['launcher_active']
     assert final['coarse_repairs'] == 2 and final['contact_repairs'] == 1
     assert final['gate_retries'] == 0
+
+
+def test_e2_neutral_baseline_start_and_resume_without_qwen(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from coworld import case_import
+    from coworld.v5.paired_q import export_shared_s3_baseline
+    from coworld.workspace import write
+
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    case = dict(case_id='case', prompt='A moving object', must_have=[])
+    monkeypatch.setattr(case_import, 'load_case', lambda name: case)
+    baseline = tmp_path / 'runs/prior/s3-baseline'
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    (ws / 'scene.blend').write_bytes(b'fixture')
+    export_shared_s3_baseline(
+        dest_dir=baseline, prompt=case['prompt'], case_id='case', source_ws=ws,
+        ir_dict={}, plan_dict={}, style_dict={}, workspace_hash='ws', lookdev_hash='ld',
+    )
+    monkeypatch.setattr(launcher, 'environment', lambda: {'PATH': str(tmp_path)})
+    monkeypatch.setattr(launcher, 'smoke', lambda *args: None)
+    checks, launches, prepares = [], [], []
+    monkeypatch.setattr(launcher, 'check_solar', lambda env: checks.append(env))
+    run = tmp_path / 'runs/new'
+
+    def invoke(cmd, **kwargs):
+        if cmd == ['codex', '--version']:
+            return
+        assert cmd[-1] == '--prepare-only'
+        prepares.append(cmd)
+        write(run / 'v5-state.json', dict(current_stage='stage0_intent'))
+        write(run / 'v5-config.json', dict(
+            arm='E2', case=case, video_backend='solar_single_gpu', shared_s3_baseline=str(baseline),
+        ))
+
+    def launch(cmd, **kwargs):
+        launches.append(cmd)
+        return SimpleNamespace(pid=101)
+
+    monkeypatch.setattr(subprocess, 'run', invoke)
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    start = ['launcher.py', 'start', '--run', 'new', '--arm', 'E2', '--baseline-run', 'prior']
+    monkeypatch.setattr(sys, 'argv', start)
+    launcher.main()
+    assert prepares[0][-7:] == [
+        '--ablation', 'E2', '--video-backend', 'solar_single_gpu',
+        '--shared-s3-baseline', str(baseline), '--prepare-only',
+    ]
+    monkeypatch.setattr(sys, 'argv', ['launcher.py', 'resume', '--run', 'new'])
+    launcher.main()
+    assert prepares[1][-2:] == ['--resume', '--prepare-only']
+    assert len(launches) == len(checks) == 2
+    assert all(cmd[-2:] == ['--resume', '--live'] for cmd in launches)
+    (baseline / 's3-workspace/scene.blend').write_bytes(b'changed')
+    monkeypatch.setattr(sys, 'argv', [*start[:3], 'other', *start[4:]])
+    with pytest.raises(SystemExit, match='Invalid S3 baseline'):
+        launcher.main()
+    assert len(launches) == 2 and not (tmp_path / 'runs/other').exists()
+
+
+def test_e2_solar_preflight_missing_weights_and_busy_gpu(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    monkeypatch.setenv('H3_PYTHON', sys.executable)
+    monkeypatch.setenv('H3_WEIGHTS', str(tmp_path))
+    monkeypatch.setenv('SOLAR_DIR', str(tmp_path))
+    with pytest.raises(SystemExit, match='modular_model_index'):
+        launcher.check_solar({})
+    for rel in ('modular_model_index.json', 'scripts/render.py',
+                'weights/solarrenderer_control_lora.safetensors',
+                'weights/solarrenderer_4step_lora.safetensors'):
+        path = tmp_path / rel
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'fixture')
+    monkeypatch.setattr(launcher.shutil, 'which', lambda name, path: name)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: None)
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **k: '79000')
+    with pytest.raises(SystemExit, match='80000 MiB'):
+        launcher.check_solar({'PATH': ''})
+    with pytest.raises(SystemExit, match='real SolarRenderer'):
+        launcher.guidance('E2', {'video_mock': True})

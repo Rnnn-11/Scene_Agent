@@ -30,3 +30,21 @@ tail -F "$RUN/video/video-backend.log"
 GPU 任务串行。Solar E2 不使用首帧，E3 使用从轨迹第一帧经 Qwen 四步编辑生成的锚点。FLUX 使用 512×512 四步冒烟测试。DA3 验证非恒定有限深度，SAM2 验证中心点分割。两个辅助模型默认尝试 H3 环境，可用 DA3_PYTHON、SAM2_PYTHON 和 DA3_WEIGHTS、SAM2_WEIGHTS 指定本地环境及模型目录。原生 SAM2 另支持 SAM2_CHECKPOINT 和 SAM2_CONFIG。WorldRender 与 LTX 只检查本地环境和权重，成功标为 env_only。日志位于验收目录下的 acceptance/，Solar E2 日志仍在 video/。
 
 普通错误继续后续独立检查，缺少 Qwen 锚点时跳过 E3。显存不足、内存超限或保护程序触发时停止队列。查看 summary.json 与分项日志后可再次 start。不要同时开启另一份独立推理。
+
+## 启动 E2 视频引导实验
+
+在装好 H3 和 Blender 的小米开发机上执行。E2 的视觉引导只用 SolarRenderer，输入为结构视频和文本，不启动 Qwen 图像编辑，也不传首帧。实验的规划、精修和评审仍使用 Mify。下面的命令复用已有实验在引导前导出的中性 S3 白模。启动器会核对案例、提示词、中性标记和文件哈希。新实验另存目录，原实验保留。独立重新规划时可省略 `--baseline-run`。
+
+```bash
+if [ -r /tmp/coworld-env.sh ]; then source /tmp/coworld-env.sh; fi
+cd /mnt/images-ks3-hd/workspace/chenkaijin/Scene_Agent
+export C3D_PYTHON="${C3D_PYTHON:-$PWD/CoWorld/.venv/bin/python}"
+export H3_PYTHON="${H3_PYTHON:-/tmp/h3-env/bin/python}"
+export RUN=v531-canal-e2-r01
+bash experiments/v5-xiaomi/run.sh start --run "$RUN" --arm E2 --baseline-run v531-canal-q3-r01
+bash experiments/v5-xiaomi/run.sh watch --run "$RUN"
+```
+
+只做离线预检时把 `start` 换成 `check`。中断后使用 `bash experiments/v5-xiaomi/run.sh resume --run "$RUN"`，沿用冻结的基线配置。每次启动或恢复都需提供相同的 H3 环境和权重路径。预检会检查 Python 依赖、LoRA、模型索引、CUDA 和 GPU 0 空闲显存。正式推理在预检之后进行。
+
+首段视频位于 `CoWorld/runs/$RUN/reference/global-anchor-video/video/render.mp4`，旁边有 `video-backend.log` 和 `video-receipt.json`。后续片段位于 `optimization/` 下各次请求的目录。视频用于指导三维场景精修，最终交付文件为 `deliverable/scene.blend`。
