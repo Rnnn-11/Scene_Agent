@@ -92,16 +92,19 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256',
+    'v5_runner.py': '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5',
     'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
     'v5_final.md': '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663',
 }
 
+_PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
 _PRIOR_V5_RUNNER_SHA = '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc'
 _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4dc2698e4'
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last runner before preview material color/scalar coercion + Landlock crash fast-exit.
+    {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA},
     # Last runner before separating structural bounds from contact samples.
     {'v5_runner.py': _PRIOR_V5_RUNNER_SHA},
     # Prior commit 3e7d2c2 (Round-3 v5_final.md before exact 20 official scene.yaml defects)
@@ -900,20 +903,25 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 state.fingerprint != current
                 and resume
                 and state.current_stage == 'stage2_coarse'
-                and not state.workspace
+                and 'stage2_coarse' not in state.completed_stages
                 and not state.deliverable
                 and stored == prompt
                 and cfg_schema_compatible
                 and all(files.get(k) == v for k, v in CURRENT_RUNTIME_VERSIONS.items())
             ):
-                # Only unbuilt Stage 2 checkpoints matching complete known prior runtime manifests
+                # Unbuilt Stage 2 checkpoints matching complete known prior runtime manifests
                 # (and/or legacy V5Config schemas with only new default fields added) can advance.
+                # Already-built Stage 2 checkpoints (blocked before Stage 3, e.g. at S6 material
+                # preview) may advance ONLY from _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA where build,
+                # validate, capture and precheck are unchanged.
                 matched_prior = False
                 for cfg_candidate in (stored_cfg_raw, cfg.model_dump()):
-                    if state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime])):
+                    if not state.workspace and state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime])):
                         matched_prior = True
                         break
                     for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
+                        if state.workspace and prior_manifest != {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA}:
+                            continue
                         old_files = files.copy()
                         old_files.update(prior_manifest)
                         old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
@@ -1565,10 +1573,25 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                     mat_long_edge = min(512, max(128, max(cfg.blender_capture_size)))
                     for fam, (mspec, rep_geom) in sorted(seen_fams.items()):
+                        raw_uv = mspec.get('uv_scale', 1.0) if isinstance(mspec, dict) else 1.0
+                        if isinstance(raw_uv, (list, tuple)) and raw_uv:
+                            uv_nums = [
+                                float(x)
+                                for x in raw_uv
+                                if not isinstance(x, bool) and isinstance(x, (int, float))
+                            ]
+                            safe_uv = (sum(uv_nums) / len(uv_nums)) if uv_nums else 1.0
+                        else:
+                            try:
+                                safe_uv = float(raw_uv) if not isinstance(raw_uv, bool) and raw_uv is not None else 1.0
+                            except (TypeError, ValueError):
+                                safe_uv = 1.0
+                        if not (safe_uv > 0.0 and safe_uv < 1e6):
+                            safe_uv = 1.0
                         entry_p, _ = mat_preview_cache.get_or_render(
                             family_id=fam,
                             material_hash=digest(canonical(mspec))[:16],
-                            uv_scale=float(mspec.get('uv_scale', 1.0)) if isinstance(mspec, dict) else 1.0,
+                            uv_scale=safe_uv,
                             rep_geometry_hash=rep_geom,
                             lookdev_hash=lookdev_s4.lookdev_hash(),
                             long_edge_px=mat_long_edge,

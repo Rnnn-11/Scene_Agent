@@ -4,8 +4,10 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import bpy
@@ -1044,6 +1046,109 @@ def _render_software_clay_png(entries, cam, width, height, dest_path):
     bpy.data.images.remove(img)
 
 
+def _srgb_to_linear(channel: float) -> float:
+    c = max(0.0, min(1.0, float(channel)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _coerce_float(val, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
+    out = None
+    if isinstance(val, bool) or val is None:
+        out = None
+    elif isinstance(val, (int, float)):
+        if math.isfinite(val):
+            out = float(val)
+    elif isinstance(val, str):
+        try:
+            parsed = float(val.strip())
+            if math.isfinite(parsed):
+                out = parsed
+        except ValueError:
+            out = None
+    elif isinstance(val, (list, tuple)) and val:
+        nums = [
+            float(x)
+            for x in val
+            if not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+        ]
+        if nums:
+            out = sum(nums) / len(nums)
+    elif isinstance(val, dict):
+        for key in ('value', 'default', 'mean'):
+            if key in val:
+                return _coerce_float(val[key], default, lo=lo, hi=hi)
+        if 'min' in val and 'max' in val:
+            a = _coerce_float(val['min'], default)
+            b = _coerce_float(val['max'], default)
+            out = 0.5 * (a + b)
+    if out is None or not math.isfinite(out):
+        out = float(default)
+    if lo is not None:
+        out = max(lo, out)
+    if hi is not None:
+        out = min(hi, out)
+    return out
+
+
+def _coerce_rgba(val, default=(0.65, 0.52, 0.42, 1.0)) -> tuple[float, float, float, float]:
+    fallback = tuple(float(c) for c in default)
+    if val is None or isinstance(val, bool):
+        return fallback
+    if isinstance(val, dict):
+        for key in ('rgba', 'rgb', 'hex', 'hex_color', 'base_color', 'color', 'value'):
+            if key in val and val[key] is not None:
+                return _coerce_rgba(val[key], fallback)
+        if all(k in val for k in ('r', 'g', 'b')):
+            seq = [val['r'], val['g'], val['b']]
+            if 'a' in val and val['a'] is not None:
+                seq.append(val['a'])
+            return _coerce_rgba(seq, fallback)
+        return fallback
+    if isinstance(val, str):
+        s = val.strip()
+        m_hex = re.fullmatch(r'(?:#|0x)?([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})', s)
+        if m_hex:
+            h = m_hex.group(1)
+            if len(h) == 3:
+                h = ''.join(ch * 2 for ch in h)
+            r = _srgb_to_linear(int(h[0:2], 16) / 255.0)
+            g = _srgb_to_linear(int(h[2:4], 16) / 255.0)
+            b = _srgb_to_linear(int(h[4:6], 16) / 255.0)
+            a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+            return (r, g, b, max(0.0, min(1.0, a)))
+        m_rgb = re.fullmatch(r'rgba?\s*\(([^)]+)\)', s, flags=re.IGNORECASE)
+        if m_rgb:
+            parts = [p.strip() for p in m_rgb.group(1).split(',')]
+            try:
+                nums = [float(p) for p in parts]
+            except ValueError:
+                return fallback
+            return _coerce_rgba(nums, fallback)
+        return fallback
+    if isinstance(val, (list, tuple)) and len(val) in (3, 4):
+        if not all(
+            not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+            for x in val
+        ):
+            return fallback
+        nums = [float(x) for x in val]
+        if any(c > 1.0 for c in nums[:3]):
+            r, g, b = (_srgb_to_linear(c / 255.0) for c in nums[:3])
+            a = (nums[3] / 255.0 if nums[3] > 1.0 else nums[3]) if len(nums) == 4 else 1.0
+        else:
+            r, g, b = (max(0.0, min(1.0, c)) for c in nums[:3])
+            a = nums[3] if len(nums) == 4 else 1.0
+        return (r, g, b, max(0.0, min(1.0, a)))
+    return fallback
+
+
+def _material_base_color(mspec: dict) -> tuple[float, float, float, float]:
+    for key in ('base_color', 'color', 'albedo', 'base_color_hex', 'hex', 'hex_color', 'rgba', 'rgb'):
+        if key in mspec and mspec[key] is not None:
+            return _coerce_rgba(mspec[key])
+    return (0.65, 0.52, 0.42, 1.0)
+
+
 def preview(req):
     """Tiered S6 preview: clay (Workbench/EEVEE with headless software fallback) or dual-light material preview."""
     t_init = time.perf_counter()
@@ -1145,18 +1250,24 @@ def preview(req):
         mnt = mat.node_tree
         bsdf = mnt.nodes.get('Principled BSDF')
         if bsdf:
-            base_col = mspec.get('base_color', [0.65, 0.52, 0.42, 1.0])
-            if len(base_col) == 3:
-                base_col = list(base_col) + [1.0]
+            base_col = _material_base_color(mspec)
             bsdf.inputs['Base Color'].default_value = base_col
             if 'Roughness' in bsdf.inputs:
-                bsdf.inputs['Roughness'].default_value = float(mspec.get('roughness', 0.55))
+                bsdf.inputs['Roughness'].default_value = _coerce_float(
+                    mspec.get('roughness'), 0.55, lo=0.0, hi=1.0
+                )
             if 'Metallic' in bsdf.inputs:
-                bsdf.inputs['Metallic'].default_value = float(mspec.get('metallic', 0.0))
+                bsdf.inputs['Metallic'].default_value = _coerce_float(
+                    mspec.get('metallic'), 0.0, lo=0.0, hi=1.0
+                )
             if 'IOR' in bsdf.inputs and mspec.get('ior') is not None:
-                bsdf.inputs['IOR'].default_value = float(mspec['ior'])
-            bump_strength = float(mspec.get('bump_strength', 0.0))
-            uv_scale = float(req.get('uv_scale', mspec.get('uv_scale', 1.0)))
+                bsdf.inputs['IOR'].default_value = _coerce_float(
+                    mspec.get('ior'), 1.45, lo=1.0, hi=3.0
+                )
+            bump_strength = _coerce_float(mspec.get('bump_strength'), 0.0, lo=0.0, hi=1.0)
+            uv_scale = _coerce_float(
+                req.get('uv_scale', mspec.get('uv_scale', 1.0)), 1.0, lo=0.01, hi=100.0
+            )
             if bump_strength > 0.0:
                 tcoord = mnt.nodes.new('ShaderNodeTexCoord')
                 mapping = mnt.nodes.new('ShaderNodeMapping')
@@ -1372,7 +1483,16 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except BaseException:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Avoid PulseAudio teardown deadlock when seccomp blocks its wakeup socket.
+        if os.environ.get('COWORLD_LANDLOCK_WORKER') == '1':
+            os._exit(1)
+        raise
     # PulseAudio teardown can deadlock when seccomp blocks its wakeup socket.
     # Only skip native teardown after synchronous saves and report close succeed.
     if os.environ.get('COWORLD_LANDLOCK_WORKER') == '1':
