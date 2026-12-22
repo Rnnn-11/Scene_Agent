@@ -56,7 +56,7 @@ from ..world.ir import (
     choose_backend,
     diagnose_repetition,
 )
-from ..world.lookdev import LookdevSnapshot, default_lookdev
+from ..world.lookdev import LookdevSnapshot, default_lookdev, lookdev_from_intent
 from ..world.massing import ir_conflicts
 from ..world.placement import ObstacleBox, PlacementProblem, solve_placement
 from ..world.recursive_plan import plan_recursively
@@ -92,17 +92,26 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5',
-    'v5_scene.py': '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf',
-    'v5_final.md': '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663',
+    'v5_runner.py': 'e842b8a171ac21d9daa6ff681a48ffe61ad05cf44b9b78bd99d649308698ba00',
+    'v5_scene.py': '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24',
+    'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
 }
 
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
+_P0_PRIOR_V5_RUNNER_SHA = '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5'
+_P0_PRIOR_V5_SCENE_SHA = '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf'
+_P0_PRIOR_V5_FINAL_SHA = '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663'
 _PRIOR_V5_RUNNER_SHA = '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a6080302eb8f5cc'
 _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4dc2698e4'
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last manifest before P0 outdoor horizon backdrop + view_roles judge prompt update.
+    {
+        'v5_runner.py': _P0_PRIOR_V5_RUNNER_SHA,
+        'v5_scene.py': _P0_PRIOR_V5_SCENE_SHA,
+        'v5_final.md': _P0_PRIOR_V5_FINAL_SHA,
+    },
     # Last runner before preview material color/scalar coercion + Landlock crash fast-exit.
     {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA},
     # Last runner before separating structural bounds from contact samples.
@@ -152,9 +161,14 @@ def _resolve_lookdev(ir: WorldIR) -> LookdevSnapshot:
     intent = (
         ir.style_bible.lighting
         if (ir.style_bible and getattr(ir.style_bible, 'lighting', None))
-        else 'neutral_daylight'
+        else None
     )
-    return default_lookdev(interior=ir.interior).model_copy(update={'lighting_intent': intent})
+    weather = (
+        ir.style_bible.weather
+        if (ir.style_bible and getattr(ir.style_bible, 'weather', None))
+        else None
+    )
+    return lookdev_from_intent(intent, weather=weather, interior=ir.interior)
 
 
 def _rep_geometry_for_category(category: str) -> str:
@@ -696,8 +710,13 @@ def _compute_metrics(
         total_edits += o.get('gate_retries', 0)
         qwen_calls += o.get('reference_retries', 0)
         if o.get('stage') == 'global_refine':
+            if tier != 'code_only':
+                ref_edit_attempts += 1
+                ref_edit_success += int(o['accepted'])
+        elif tier == 'Video':
             ref_edit_attempts += 1
-            ref_edit_success += int(o['accepted'])
+            if o.get('accepted'):
+                ref_edit_success += 1
         elif tier != 'code_only':
             qwen_calls += 1
             if tier != 'Rejected':
@@ -1449,10 +1468,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         raise Failure(
                             'missing_temporal', 'temporal acceptance requires motion or camera path'
                         )
-                    # Attach UNFROZEN S3_trial Lookdev at S1/S3; S4 freeze occurs ONLY after coarse whitebox renders are verified!
+                    # Attach UNFROZEN S3_trial Lookdev derived from declared lighting & weather intent;
+                    # S4 freeze occurs ONLY after coarse whitebox renders are verified!
                     if is_paired_arm and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
-                        trial_ld = default_lookdev(interior=ir.interior).model_copy(
-                            update={'lighting_intent': style.lighting or 'neutral_daylight'}
+                        trial_ld = lookdev_from_intent(
+                            style.lighting, weather=style.weather, interior=ir.interior
                         )
                         ir = ir.model_copy(
                             update={
@@ -1721,22 +1741,34 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             steps=cfg.qwen_steps,
                             seed=req_seed,
                             max_repairs=cfg.max_failed_repairs,
+                            lookdev_frozen=_resolve_lookdev(ir).frozen,
                         )
                         cache_hit = bool(g.generation_metrics.get('cache_hit', False))
+                        internal_retries = int(g.generation_metrics.get('internal_retries', 0))
+                        backend_execs = int(
+                            g.generation_metrics.get('backend_executions', 0 if cache_hit else 1)
+                        )
+                        attempt_dirs = list(g.generation_metrics.get('attempt_dirs') or [g.bundle_dir])
+                        if g.bundle_dir not in attempt_dirs:
+                            attempt_dirs.append(g.bundle_dir)
                         bname = 'qwen_image_edit_mock' if daemon.mock else 'qwen_image_edit'
                         return {
                             'backend_name': bname,
-                            'backend_called': not cache_hit,
-                            'backend_succeeded': not cache_hit,
+                            'backend_called': backend_execs > 0,
+                            'backend_succeeded': backend_execs > 0,
+                            'backend_retries': internal_retries,
+                            'backend_executions': backend_execs,
                             'sent': ['rgb', 'prompt'],
                             'accepted': ['rgb', 'prompt'],
                             'consumption_verified': ['rgb', 'prompt'],
-                            'outcome': ('reused' if cache_hit else 'adopted') if g.admitted else 'rejected',
+                            'outcome': ('reused' if (cache_hit and backend_execs == 0) else 'adopted')
+                            if g.admitted
+                            else 'rejected',
                             'artifact_hashes': {
                                 str(f): filehash(f) for f in (Path(g.bundle_dir) / 'target.png',
                                                              Path(g.bundle_dir) / 'guidance-result.json')
                             },
-                            'artifact_paths': [g.bundle_dir],
+                            'artifact_paths': attempt_dirs,
                             'external_api_used': False,
                         }
 
@@ -2039,6 +2071,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 ),
                                 video_reference=wm1_vid_ref,
                             )
+                            global_tier = (
+                                anchor.tier
+                                if (anchor is not None and anchor.admitted)
+                                else ('Video' if wm1_vid_ref is not None else 'code_only')
+                            )
                             edit(
                                 'global',
                                 transact,
@@ -2052,6 +2089,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 },
                                 author=drivers.author_global_fn,
                                 packet=global_packet,
+                                tier=global_tier,
                             )
                             if not state.refinement_outcomes[-1]['accepted']:
                                 coarse = checked_cap('coarse')

@@ -124,6 +124,7 @@ class ReferenceReceipt(Strict):
     backend_called: bool = False
     backend_succeeded: bool = False
     backend_retries: int = 0
+    backend_executions: int = 0
     exported: list[str] = Field(default_factory=list)
     requested: list[str] = Field(default_factory=list)
     sent: list[str] = Field(default_factory=list)
@@ -474,6 +475,7 @@ class ReferenceRouter:
                         'backend_called': False,
                         'backend_succeeded': False,
                         'backend_retries': 0,
+                        'backend_executions': 0,
                         'reason': f'within_run_reuse:{cached.request_id}',
                     }
                 )
@@ -531,6 +533,13 @@ class ReferenceRouter:
                 real_backend_succeeded = bool(
                     res.get('backend_succeeded', real_backend_called and outcome != 'backend_failed')
                 )
+                reported_retries = max(0, int(res.get('backend_retries', 0)))
+                total_retries = retries + reported_retries
+                reported_execs = res.get('backend_executions')
+                if reported_execs is not None:
+                    total_execs = max(0, int(reported_execs))
+                else:
+                    total_execs = (1 + total_retries) if real_backend_called else 0
                 receipt = ReferenceReceipt(
                     request_id=req.request_id,
                     dedup_key=dkey,
@@ -546,7 +555,8 @@ class ReferenceRouter:
                     backend_name=str(res.get('backend_name', backend_name)),
                     backend_called=real_backend_called,
                     backend_succeeded=real_backend_succeeded,
-                    backend_retries=retries,
+                    backend_retries=total_retries,
+                    backend_executions=total_execs,
                     exported=list(req.exported_conditions),
                     requested=[req.requested_modality],
                     sent=sent,
@@ -610,6 +620,10 @@ class ReferenceRouter:
             'backend_calls': sum(1 for r in self.receipts if r.backend_called),
             'backend_succeeded': sum(1 for r in self.receipts if r.backend_succeeded),
             'backend_retries': sum(r.backend_retries for r in self.receipts),
+            'total_backend_executions': sum(
+                r.backend_executions if r.backend_executions > 0 else (1 if r.backend_called else 0)
+                for r in self.receipts
+            ),
             'denied_requests': sum(1 for r in self.receipts if r.outcome == 'denied'),
             'capability_missing': sum(1 for r in self.receipts if r.outcome == 'capability_missing'),
             'backend_failed': sum(1 for r in self.receipts if r.outcome == 'backend_failed'),

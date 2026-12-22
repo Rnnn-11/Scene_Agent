@@ -118,6 +118,9 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
     focus = kwargs['refinement_focus']
     dest = Path(dest_dir)
     result = _generate_reference(daemon, dest_dir=dest, seed=seed, **kwargs)
+    total_execs = 0 if result.generation_metrics.get('cache_hit') else 1
+    internal_retries = 0
+    attempt_dirs = [str(dest)]
     for attempt in range(1, max_repairs + 1):
         if result.admitted:
             break
@@ -126,7 +129,14 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
             result.admission.reasons
         )[:800]
         result = _generate_reference(daemon, dest_dir=retry_dir, seed=seed + attempt, **kwargs)
+        internal_retries = attempt
+        if not result.generation_metrics.get('cache_hit'):
+            total_execs += 1
+        attempt_dirs.append(str(retry_dir))
         result.generation_metrics['rejected_attempts'] = attempt
+    result.generation_metrics['internal_retries'] = internal_retries
+    result.generation_metrics['backend_executions'] = total_execs
+    result.generation_metrics['attempt_dirs'] = attempt_dirs
     return result
 
 
@@ -149,6 +159,7 @@ def _generate_reference(
     steps: int | None = None,
     seed: int = 0,
     extra_images: list[Path | str] | tuple[Path | str, ...] = (),
+    lookdev_frozen: bool = False,
 ) -> GuidanceResult:
     """Run one context-aware Render-to-Edit cycle: 4-slot prompt -> Qwen daemon -> honest validation -> archive."""
     dest = Path(dest_dir)
@@ -196,6 +207,7 @@ def _generate_reference(
         source_depth_path=source_depth,
         target_depth_path=target_depth,
         semantic_review=semantic_review,
+        lookdev_frozen=lookdev_frozen,
     )
     prompt_payload = {
         **prompt_spec.model_dump(),

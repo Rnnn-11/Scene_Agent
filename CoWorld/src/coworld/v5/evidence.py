@@ -1,5 +1,6 @@
 """Reopened scene evidence. Model responses never supply mask measurements."""
 
+import inspect as py_inspect
 import json
 import math
 import tempfile
@@ -315,6 +316,27 @@ class SceneV2Verdict(Strict):
     motion_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
+def classify_judge_views(cap, view_labels: dict[str, str]) -> dict[str, list[str]]:
+    """Separate anonymous judge views into authored camera shots, overviews, and inspection focus close-ups."""
+    cam_by_name = {c.name: c for c in getattr(cap, 'cameras', ()) or ()}
+    authored: list[str] = []
+    overviews: list[str] = []
+    inspection: list[str] = []
+    for orig_name, anon_label in view_labels.items():
+        cam = cam_by_name.get(orig_name)
+        if orig_name.startswith('shot_') or (cam is not None and getattr(cam, 'track', None) is not None):
+            authored.append(anon_label)
+        elif orig_name.startswith('overview'):
+            overviews.append(anon_label)
+        else:
+            inspection.append(anon_label)
+    return {
+        'authored_shots': authored,
+        'overviews': overviews,
+        'inspection_focus': inspection,
+    }
+
+
 def judge_final(
     driver,
     brief,
@@ -332,6 +354,7 @@ def judge_final(
         views = anonymous_views(cap.rgb_paths, Path(folder), 'render')
         dynamic = []
         labels = dict(zip(cap.rgb_paths, views))
+        view_roles = classify_judge_views(cap, labels)
         for frame in samples:
             if frame['motion'] or frame['cameras']:
                 dynamic.append(
@@ -349,7 +372,18 @@ def judge_final(
                         ],
                     )
                 )
-        raw_out = driver(brief, views, dynamic)
+        has_role_split = bool(
+            (view_roles['authored_shots'] or view_roles['overviews'])
+            and view_roles['inspection_focus']
+        )
+        sig = py_inspect.signature(driver)
+        accepts_roles = 'view_roles' in sig.parameters or any(
+            p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_roles and has_role_split:
+            raw_out = driver(brief, views, dynamic, view_roles=view_roles)
+        else:
+            raw_out = driver(brief, views, dynamic)
         schema_cls = SceneV2Verdict if require_scene_v2 else Verdict
         try:
             verdict = schema_cls.model_validate(raw_out)
@@ -359,6 +393,8 @@ def judge_final(
         rows = verdict.findings
         dumped = verdict.model_dump()
         out = dict(dumped, must_pass_rate=sum(r.passed for r in rows) / len(rows))
+        if has_role_split:
+            out['view_roles'] = view_roles
         if deliverable_blend_sha256:
             out['deliverable_blend_sha256'] = deliverable_blend_sha256
         if case_sha256:
@@ -408,7 +444,7 @@ def verify_final_evidence(run, checkpoints, brief, score):
             raise ValueError(f'changed {name} checkpoint')
         return data
 
-    def replay(original, views, temporal):
+    def replay(original, views, temporal, view_roles=None):
         # Reconstruct the exact attachments sent to the isolated judge, including large tiled atlases.
         images = [Path(v) for v in views.values()]
         layout = None
@@ -416,6 +452,8 @@ def verify_final_evidence(run, checkpoints, brief, score):
             images, layout = sheets(images, list(views), images[0].parent)
         hashes = [filehash(image) for image in images]
         expected = dict(brief=original, views=list(views), temporal=temporal)
+        if view_roles is not None:
+            expected['view_roles'] = view_roles
         for path in sorted((run / 'calls/v5_final').rglob('receipt.json')):
             log = path.parent
             invocation = read(log / 'invocation.json')

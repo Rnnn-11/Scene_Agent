@@ -731,11 +731,14 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
     is_v531_arm = cfg.arm in ('Q0', 'Q1', 'Q2', 'Q3', 'E0', 'E1', 'E2', 'E3')
 
-    def final(brief, views, temporal):
+    def final(brief, views, temporal, view_roles=None):
         schema_cls = SceneV2Verdict if is_v531_arm else Verdict
+        payload = dict(brief=brief, views=list(views), temporal=temporal)
+        if view_roles is not None:
+            payload['view_roles'] = view_roles
         return call(
             'v5_final',
-            dict(brief=brief, views=list(views), temporal=temporal),
+            payload,
             schema_cls,
             views.values(),
             check=lambda verdict: validate_verdict(verdict, brief, views),

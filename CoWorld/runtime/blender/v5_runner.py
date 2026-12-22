@@ -56,7 +56,7 @@ def signature(obj):
 def groups():
     result = {}
     for obj in bpy.context.scene.objects:
-        if obj.type == 'MESH' and not obj.hide_render:
+        if obj.type == 'MESH' and not obj.hide_render and not obj.get('coworld_backdrop'):
             result.setdefault(str(obj.get('coworld_id', '')), []).append(obj)
     return result
 
@@ -604,6 +604,10 @@ def capture(req):
         rgb_paths[cam['name']] = str(rgb_file)
 
     # Instance mask pass: flat emission ID colors with zero bounces & Raw color management.
+    scene.render.use_compositing = False
+    for obj in bpy.context.scene.objects:
+        if obj.get('coworld_backdrop'):
+            obj.hide_render = True
     id_palette, owners = {}, {}
     for nid, objects in sorted(groups().items()):
         for obj in objects:

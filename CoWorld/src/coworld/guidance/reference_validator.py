@@ -53,6 +53,8 @@ class ReferenceValidationReport(Strict):
     key_object_consistency: CheckResult
     depth_order_consistency: CheckResult
     style_consistency: CheckResult
+    material_consistency: CheckResult | None = None
+    lighting_consistency: CheckResult | None = None
     evidence_files: dict[str, str | None] = Field(default_factory=dict)
     evidence_sha256: dict[str, str | None] = Field(default_factory=dict)
 
@@ -95,8 +97,8 @@ def _load_gray_array(path: Path, size: tuple[int, int]) -> np.ndarray:
         return np.asarray(g, dtype=np.float32)
 
 
-def _sobel_magnitude(luma: np.ndarray) -> np.ndarray:
-    """Fast 3x3 Sobel gradient magnitude on a 2D luminance array."""
+def _sobel_xy(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast 3x3 Sobel signed gradients (gx, gy) and magnitude on a 2D luminance array."""
     p = np.pad(luma, 1, mode='edge')
     gx = (
         -p[:-2, :-2] + p[:-2, 2:]
@@ -107,42 +109,161 @@ def _sobel_magnitude(luma: np.ndarray) -> np.ndarray:
         -p[:-2, :-2] - 2.0 * p[:-2, 1:-1] - p[:-2, 2:]
         + p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:]
     )
-    return np.hypot(gx, gy)
+    return gx, gy, np.hypot(gx, gy)
+
+
+def _sobel_magnitude(luma: np.ndarray) -> np.ndarray:
+    """Fast 3x3 Sobel gradient magnitude on a 2D luminance array."""
+    return _sobel_xy(luma)[2]
+
+
+def _box_blur_2d(arr: np.ndarray, radius: int) -> np.ndarray:
+    """Fast separable 2D box blur using cumulative sums (zero external deps)."""
+    if radius <= 0:
+        return arr
+    k = 2 * radius + 1
+    # Horizontal pass
+    ph = np.pad(arr, ((0, 0), (radius, radius)), mode='edge')
+    ch = np.cumsum(np.pad(ph, ((0, 0), (1, 0)), mode='constant'), axis=1)
+    tmp = (ch[:, k:] - ch[:, :-k]) / float(k)
+    # Vertical pass
+    pv = np.pad(tmp, ((radius, radius), (0, 0)), mode='edge')
+    cv = np.cumsum(np.pad(pv, ((1, 0), (0, 0)), mode='constant'), axis=0)
+    return (cv[k:, :] - cv[:-k, :]) / float(k)
+
+
+def _lowpass_luma(luma: np.ndarray, radius: int = 2, passes: int = 2) -> np.ndarray:
+    out = luma.astype(np.float32, copy=False)
+    for _ in range(passes):
+        out = _box_blur_2d(out, radius)
+    return out
+
+
+def _dilate_binary(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0:
+        return mask
+    h, w = mask.shape
+    padded = np.pad(mask, radius, mode='constant', constant_values=False)
+    out = np.zeros_like(mask, dtype=bool)
+    for dy in range(2 * radius + 1):
+        for dx in range(2 * radius + 1):
+            out |= padded[dy : dy + h, dx : dx + w]
+    return out
+
+
+def _resize_gray(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    if (arr.shape[1], arr.shape[0]) == size:
+        return arr
+    im = Image.fromarray(np.clip(arr, 0.0, 255.0).astype(np.uint8), mode='L')
+    return np.asarray(im.resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+
+
+def _scale_dims(w: int, h: int, long_edge: int) -> tuple[int, int]:
+    if max(w, h) <= long_edge:
+        return max(16, w), max(16, h)
+    if w >= h:
+        return long_edge, max(16, int(round(h * long_edge / w)))
+    return max(16, int(round(w * long_edge / h))), long_edge
 
 
 def _composition_score(src_rgb: np.ndarray, tgt_rgb: np.ndarray, weight_mask: np.ndarray | None = None) -> tuple[float, str]:
-    """Deterministic RGB structural edge correlation & top-edge IoU between source and edited target."""
+    """Multi-scale low-pass structural cosine + bidirectional tolerant coarse-edge F1 + macro luma correlation.
+
+    Smoothing before edge extraction prevents high-frequency surface texture added by image-edit
+    models from masquerading as composition drift, while bidirectional F1 prevents noisy-edge gaming.
+    """
     src_luma = 0.299 * src_rgb[..., 0] + 0.587 * src_rgb[..., 1] + 0.114 * src_rgb[..., 2]
     tgt_luma = 0.299 * tgt_rgb[..., 0] + 0.587 * tgt_rgb[..., 1] + 0.114 * tgt_rgb[..., 2]
-    g_src = _sobel_magnitude(src_luma)
-    g_tgt = _sobel_magnitude(tgt_luma)
+    h0, w0 = src_luma.shape
 
-    if weight_mask is not None and np.any(weight_mask > 0):
-        # Emphasize foreground instance region while retaining background composition check.
-        w = np.where(weight_mask > 0, 2.0, 0.5).astype(np.float32)
-    else:
-        w = np.ones_like(g_src, dtype=np.float32)
+    scales = (
+        (_scale_dims(w0, h0, 160), 2, 1),  # (target_wh, blur_radius, edge_dilate_tol)
+        (_scale_dims(w0, h0, 96), 1, 1),
+    )
+    cos_vals: list[float] = []
+    f1_vals: list[float] = []
+    macro_corr = 0.0
 
-    ws = g_src * w
-    wt = g_tgt * w
-    denom = float(np.linalg.norm(ws) * np.linalg.norm(wt))
-    if denom <= 1e-6:
-        # Both images are flat/edgeless: fallback to normalized pixel correlation.
-        diff = float(np.mean(np.abs(src_luma - tgt_luma)) / 255.0)
-        score = round(max(0.0, 1.0 - diff), 4)
-        return score, f'flat_luma_similarity={score}'
+    for idx, (swh, blur_r, dil_tol) in enumerate(scales):
+        sl = _lowpass_luma(_resize_gray(src_luma, swh), radius=blur_r, passes=2)
+        tl = _lowpass_luma(_resize_gray(tgt_luma, swh), radius=blur_r, passes=2)
+        gxs, gys, gs = _sobel_xy(sl)
+        gxt, gyt, gt = _sobel_xy(tl)
 
-    cos_sim = float(np.sum(ws * wt) / denom)
-    t_src = np.percentile(g_src, 75)
-    t_tgt = np.percentile(g_tgt, 75)
-    e_src = g_src > max(float(t_src), 12.0)
-    e_tgt = g_tgt > max(float(t_tgt), 12.0)
-    union = int(np.logical_or(e_src, e_tgt).sum())
-    edge_iou = float(np.logical_and(e_src, e_tgt).sum() / union) if union > 0 else 1.0
+        if weight_mask is not None and np.any(weight_mask > 0):
+            wm = _resize_gray(weight_mask, swh)
+            w = np.where(wm > 0.5, 2.0, 0.5).astype(np.float32)
+        else:
+            w = np.ones_like(gs, dtype=np.float32)
 
-    # Combine cosine gradient alignment (insensitive to uniform contrast/texture boost) and binary edge IoU.
-    score = round(min(1.0, max(0.0, 0.65 * cos_sim + 0.35 * edge_iou)), 4)
-    return score, f'grad_cosine={cos_sim:.3f}, edge_iou={edge_iou:.3f}'
+        w2 = w * w
+        # Axis-balanced signed gradient cosine: catches pure horizontal or vertical object shifts
+        # while smoothing away high-frequency interior textures added in place.
+        nx_s, nx_t = float(np.sqrt(np.sum(w2 * gxs * gxs))), float(np.sqrt(np.sum(w2 * gxt * gxt)))
+        ny_s, ny_t = float(np.sqrt(np.sum(w2 * gys * gys))), float(np.sqrt(np.sum(w2 * gyt * gyt)))
+        axis_sims = []
+        if nx_s * nx_t > 1e-6:
+            axis_sims.append(max(0.0, min(1.0, float(np.sum(w2 * gxs * gxt)) / (nx_s * nx_t))))
+        if ny_s * ny_t > 1e-6:
+            axis_sims.append(max(0.0, min(1.0, float(np.sum(w2 * gys * gyt)) / (ny_s * ny_t))))
+        if not axis_sims:
+            diff = float(np.mean(np.abs(sl - tl)) / 255.0)
+            c_sim = max(0.0, 1.0 - diff)
+            e_f1 = c_sim
+        else:
+            # Penalize single-axis shift (e.g. horizontal object translation with static horizon).
+            c_sim = 0.5 * (sum(axis_sims) / len(axis_sims)) + 0.5 * min(axis_sims)
+            ts = max(float(np.percentile(gs, 84)), 10.0)
+            tt = max(float(np.percentile(gt, 84)), 10.0)
+            es = gs > ts
+            et = gt > tt
+            ns = int(es.sum())
+            nt = int(et.sum())
+            if ns == 0 and nt == 0:
+                e_f1 = 1.0
+            elif ns == 0 or nt == 0:
+                e_f1 = 0.0
+            else:
+                recall = float((es & _dilate_binary(et, dil_tol)).sum() / ns)
+                precision = float((et & _dilate_binary(es, dil_tol)).sum() / nt)
+                e_f1 = (2.0 * recall * precision / (recall + precision)) if (recall + precision) > 0 else 0.0
+
+        cos_vals.append(c_sim)
+        f1_vals.append(max(0.0, min(1.0, e_f1)))
+
+        if idx == len(scales) - 1:
+            sa = sl - float(np.mean(sl))
+            tb = tl - float(np.mean(tl))
+            nd = float(np.linalg.norm(sa) * np.linalg.norm(tb))
+            if nd <= 1e-6:
+                macro_corr = max(0.0, 1.0 - float(np.mean(np.abs(sl - tl)) / 255.0))
+            else:
+                macro_corr = max(0.0, min(1.0, float(np.sum(sa * tb) / nd)))
+
+    avg_cos = sum(cos_vals) / len(cos_vals)
+    avg_f1 = sum(f1_vals) / len(f1_vals)
+    score = round(min(1.0, max(0.0, 0.55 * avg_cos + 0.35 * avg_f1 + 0.10 * macro_corr)), 4)
+    return (
+        score,
+        f'multiscale_cos={avg_cos:.3f}, bidir_edge_f1={avg_f1:.3f}, macro_luma_corr={macro_corr:.3f}',
+    )
+
+
+def _material_cue_score(src_rgb: np.ndarray, tgt_rgb: np.ndarray) -> tuple[float, str]:
+    """Evaluate standalone material/surface cue quality (color coherence + texture contrast without collapse)."""
+    tgt_std = float(np.std(tgt_rgb))
+    if tgt_std < 3.0:
+        return 0.0, f'collapsed_std={tgt_std:.2f}'
+    tgt_luma = 0.299 * tgt_rgb[..., 0] + 0.587 * tgt_rgb[..., 1] + 0.114 * tgt_rgb[..., 2]
+    high_freq = float(np.mean(np.abs(tgt_luma - _box_blur_2d(tgt_luma, 2))))
+    # Healthy surface detail has noticeable but non-noisy high-frequency energy.
+    detail_score = min(1.0, high_freq / 4.0) if high_freq <= 32.0 else max(0.0, 1.0 - (high_freq - 32.0) / 48.0)
+    src_mean = src_rgb.mean(axis=(0, 1)) / 255.0
+    tgt_mean = tgt_rgb.mean(axis=(0, 1)) / 255.0
+    color_shift = float(np.linalg.norm(tgt_mean - src_mean) / np.sqrt(3.0))
+    chroma_score = max(0.0, 1.0 - max(0.0, color_shift - 0.15) * 1.6)
+    score = round(min(1.0, max(0.0, 0.55 * chroma_score + 0.45 * detail_score)), 4)
+    return score, f'chroma_score={chroma_score:.3f}, detail_hf={high_freq:.2f}'
 
 
 def _style_score(src_rgb: np.ndarray, tgt_rgb: np.ndarray) -> tuple[float, bool, str]:
@@ -202,6 +323,7 @@ def validate_reference(
     source_depth_path: Path | str | None = None,
     target_depth_path: Path | str | None = None,
     semantic_review: SemanticReviewInput | dict | None = None,
+    lookdev_frozen: bool = False,
 ) -> tuple[ReferenceValidationReport, AdmissionDecision]:
     """Validate a generated reference image honestly without fabricating missing geometric evidence."""
     src_p = Path(source_path)
@@ -228,12 +350,25 @@ def validate_reference(
     composition = CheckResult(
         status='verified',
         score=comp_val,
-        evidence_source='rgb_sobel_edges' + ('+source_mask_weight' if src_mask_arr is not None else ''),
+        evidence_source='rgb_multiscale_structure' + ('+source_mask_weight' if src_mask_arr is not None else ''),
         detail=comp_detail,
     )
 
     style_val, collapsed, style_detail = _style_score(src_rgb, tgt_rgb)
     style = CheckResult(
+        status='verified',
+        score=style_val,
+        evidence_source='rgb_exposure_color',
+        detail=style_detail,
+    )
+    mat_val, mat_detail = _material_cue_score(src_rgb, tgt_rgb)
+    material_check = CheckResult(
+        status='verified',
+        score=mat_val,
+        evidence_source='rgb_material_surface_cues',
+        detail=mat_detail,
+    )
+    lighting_check = CheckResult(
         status='verified',
         score=style_val,
         evidence_source='rgb_exposure_color',
@@ -294,8 +429,14 @@ def validate_reference(
         key_object_consistency=key_objects,
         depth_order_consistency=depth_order,
         style_consistency=style,
+        material_consistency=material_check,
+        lighting_consistency=lighting_check,
     )
-    decision = decide_admission(report, semantic_hallucination=bool(sem_input and sem_input.structural_hallucination))
+    decision = decide_admission(
+        report,
+        semantic_hallucination=bool(sem_input and sem_input.structural_hallucination),
+        lookdev_frozen=lookdev_frozen,
+    )
     return report, decision
 
 
@@ -303,6 +444,7 @@ def decide_admission(
     report: ReferenceValidationReport,
     *,
     semantic_hallucination: bool = False,
+    lookdev_frozen: bool = False,
 ) -> AdmissionDecision:
     """Map verified and unverified checks to one of the 5 admission tiers without over-claiming geometry."""
     reasons: list[str] = []
@@ -375,7 +517,12 @@ def decide_admission(
             reasons=[note],
         )
 
-    if comp >= 0.35 and style >= 0.45:
+    mat_score = (
+        report.material_consistency.score
+        if (report.material_consistency is not None and report.material_consistency.status == 'verified')
+        else style
+    )
+    if comp >= 0.32 and style >= 0.45:
         return AdmissionDecision(
             tier='Material Only',
             admitted=True,
@@ -385,6 +532,21 @@ def decide_admission(
             allowed_uses=['material', 'texture_cues', 'color_palette'],
             forbidden_uses=['geometry', 'silhouette', 'layout', 'changing_object_count'],
             reasons=[f'Moderate composition drift ({comp:.2f}); downgraded to Material Only.'],
+        )
+
+    if lookdev_frozen and style >= 0.45 and (mat_score is None or mat_score >= 0.45):
+        return AdmissionDecision(
+            tier='Material Only',
+            admitted=True,
+            geometry_authorized=False,
+            whitebox_has_priority=True,
+            fallback_mode='none',
+            allowed_uses=['material', 'texture_cues', 'color_palette'],
+            forbidden_uses=['geometry', 'silhouette', 'layout', 'lighting', 'changing_object_count'],
+            reasons=[
+                f'Composition drift ({comp:.2f}) with S4 Lookdev frozen; routed to Material Only '
+                f'(material_cues={mat_score:.2f}) to avoid Lighting Only deadlock.'
+            ],
         )
 
     return AdmissionDecision(

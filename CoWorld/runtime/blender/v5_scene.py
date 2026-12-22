@@ -47,10 +47,20 @@ def _apply_lookdev(scene, data):
         coord = nt.nodes.new('ShaderNodeTexCoord')
         sep = nt.nodes.new('ShaderNodeSeparateXYZ')
         ramp = nt.nodes.new('ShaderNodeValToRGB')
+        horiz = list(sky['horizon_rgba'])
+        zenith = list(color_rgba)
+        mid = [
+            0.45 * horiz[0] + 0.55 * zenith[0],
+            0.45 * horiz[1] + 0.55 * zenith[1],
+            0.45 * horiz[2] + 0.55 * zenith[2],
+            1.0,
+        ]
         ramp.color_ramp.elements[0].position = 0.0
-        ramp.color_ramp.elements[0].color = sky['horizon_rgba']
-        ramp.color_ramp.elements[1].position = 0.45
-        ramp.color_ramp.elements[1].color = color_rgba
+        ramp.color_ramp.elements[0].color = horiz
+        mid_el = ramp.color_ramp.elements.new(0.16)
+        mid_el.color = mid
+        ramp.color_ramp.elements[-1].position = 0.52
+        ramp.color_ramp.elements[-1].color = zenith
         nt.links.new(coord.outputs['Generated'], sep.inputs['Vector'])
         nt.links.new(sep.outputs['Z'], ramp.inputs['Fac'])
         nt.links.new(ramp.outputs['Color'], bg.inputs['Color'])
@@ -63,6 +73,8 @@ def _apply_lookdev(scene, data):
                     break
                 except (TypeError, ValueError):
                     continue
+            if hasattr(tex, 'sun_disc'):
+                tex.sun_disc = False
             if sky.get('sun_elevation_deg') is not None and hasattr(tex, 'sun_elevation'):
                 tex.sun_elevation = math.radians(float(sky['sun_elevation_deg']))
             if sky.get('sun_rotation_deg') is not None and hasattr(tex, 'sun_rotation'):
@@ -109,6 +121,243 @@ def _apply_lookdev(scene, data):
             scene.view_settings.gamma = float(cm['gamma'])
 
 
+def _scene_logical_bounds(data):
+    """Compute logical XZ footprint and lowest elevation across all declared instances."""
+    xs, ys, zs = [], [], []
+    for inst in data.get('instances') or []:
+        bounds = inst.get('bounds') or []
+        if bounds:
+            for vol in bounds:
+                if vol.get('kind') == 'void':
+                    continue
+                bx, by, bz = vol.get('base', [0.0, 0.0, 0.0])
+                sx, sy, sz = vol.get('size', [1.0, 1.0, 1.0])
+                half = 0.5 * math.hypot(sx, sz)
+                xs.extend((bx - half, bx + half))
+                ys.extend((by, by + sy))
+                zs.extend((bz - half, bz + half))
+        else:
+            bx, by, bz = inst.get('base', [0.0, 0.0, 0.0])
+            sx, sy, sz = inst.get('size', [1.0, 1.0, 1.0])
+            half = 0.5 * math.hypot(sx, sz)
+            xs.extend((bx - half, bx + half))
+            ys.extend((by, by + sy))
+            zs.extend((bz - half, bz + half))
+    if not xs:
+        return None
+    return min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)
+
+
+def _build_outdoor_horizon(scene, data):
+    """Add scene-agnostic distant horizon continuation and atmospheric fade for exterior scenes only.
+
+    Strictly skipped for interiors (`ir.interior == True`). All generated meshes carry
+    `coworld_backdrop = True` so BVH collision/envelope validators and instance masks ignore them,
+    and horizon ridges disable shadow casting so low grazing sunlight is never obstructed.
+    """
+    ir_meta = data.get('ir') or {}
+    if ir_meta.get('interior', False):
+        return
+    bounds = _scene_logical_bounds(data)
+    if bounds is None:
+        return
+    min_x, max_x, min_y, _max_y, min_z, max_z = bounds
+    cx = 0.5 * (min_x + max_x)
+    cz = 0.5 * (min_z + max_z)
+    span_x = max(max_x - min_x, 8.0)
+    span_z = max(max_z - min_z, 8.0)
+    span = max(span_x, span_z, 16.0)
+    half_r = 0.5 * math.hypot(span_x, span_z)
+
+    lookdev = data.get('lookdev') or {}
+    sky = lookdev.get('sky') or {}
+    atmo = lookdev.get('atmosphere') or {}
+    horiz_rgba = sky.get('horizon_rgba') or sky.get('color_rgba') or data.get('background', [0.78, 0.84, 0.92, 1.0])
+    haze_rgb = list(atmo.get('color_rgb') or horiz_rgba[:3])
+    haze_strength = float(atmo.get('horizon_haze', 0.45))
+
+    col = bpy.data.collections.new('CoWorld_HorizonBackdrop')
+    scene.collection.children.link(col)
+
+    # 1. Extended exterior ground plane placed slightly below scene min_y so foreground never z-fights
+    #    and camera sightlines never drop into blank sky below/beyond the scene boundary.
+    outer_r = max(240.0, span * 9.0)
+    ground_y = min_y - 0.08
+    rings = 32
+    g_verts = []
+    g_faces = []
+    # Inner ring (under/around scene) -> mid ring -> far outer horizon ring
+    radii = (
+        max(half_r * 0.5, 4.0),
+        max(half_r * 1.15, span * 0.65),
+        max(half_r * 2.5, span * 2.2),
+        outer_r,
+    )
+    # Center vertex under scene
+    g_verts.append(AXIS @ Vector((cx, ground_y - 0.04, cz)))
+    for ri, rad in enumerate(radii):
+        # Gentle vertical lift at the very outer rim to seal the visual horizon cleanly.
+        y_off = 0.0 if ri < 2 else (0.15 if ri == 2 else max(1.2, span * 0.03))
+        for si in range(rings):
+            ang = 2.0 * math.pi * si / rings
+            px = cx + rad * math.cos(ang)
+            pz = cz + rad * math.sin(ang)
+            g_verts.append(AXIS @ Vector((px, ground_y + y_off, pz)))
+    for si in range(rings):
+        nxt = (si + 1) % rings
+        g_faces.append((0, 1 + si, 1 + nxt))
+    for ri in range(len(radii) - 1):
+        b0 = 1 + ri * rings
+        b1 = 1 + (ri + 1) * rings
+        for si in range(rings):
+            nxt = (si + 1) % rings
+            g_faces.append((b0 + si, b1 + si, b1 + nxt, b0 + nxt))
+
+    g_mesh = bpy.data.meshes.new('CoWorld_HorizonGroundMesh')
+    g_mesh.from_pydata([tuple(v) for v in g_verts], [], g_faces)
+    g_mesh.update()
+    g_obj = bpy.data.objects.new('CoWorld_HorizonGround', g_mesh)
+    g_obj['coworld_backdrop'] = True
+    g_obj.visible_shadow = False
+    col.objects.link(g_obj)
+
+    g_mat = bpy.data.materials.new('CoWorld_HorizonGroundMat')
+    g_mat.use_nodes = True
+    gnt = g_mat.node_tree
+    bsdf = gnt.nodes.get('Principled BSDF')
+    if bsdf:
+        # Distance-faded matte ground transitioning smoothly into the atmospheric horizon tone.
+        geom = gnt.nodes.new('ShaderNodeNewGeometry')
+        vmath = gnt.nodes.new('ShaderNodeVectorMath')
+        vmath.operation = 'DISTANCE'
+        vmath.inputs[1].default_value = tuple(AXIS @ Vector((cx, ground_y, cz)))
+        mapr = gnt.nodes.new('ShaderNodeMapRange')
+        mapr.clamp = True
+        mapr.inputs['From Min'].default_value = max(half_r * 0.9, 6.0)
+        mapr.inputs['From Max'].default_value = max(outer_r * 0.55, span * 3.5)
+        mapr.inputs['To Min'].default_value = 0.0
+        mapr.inputs['To Max'].default_value = min(0.95, max(0.55, haze_strength + 0.35))
+        noise = gnt.nodes.new('ShaderNodeTexNoise')
+        noise.inputs['Scale'].default_value = 0.08
+        noise.inputs['Detail'].default_value = 4.0
+        def _rgba_sockets(mix_node):
+            color_in = [s for s in mix_node.inputs if s.type == 'RGBA']
+            color_out = [s for s in mix_node.outputs if s.type == 'RGBA']
+            return mix_node.inputs[0], color_in[0], color_in[1], color_out[0]
+
+        near_mix = gnt.nodes.new('ShaderNodeMix')
+        near_mix.data_type = 'RGBA'
+        n_fac, n_a, n_b, n_out = _rgba_sockets(near_mix)
+        n_a.default_value = (0.14, 0.15, 0.14, 1.0)
+        n_b.default_value = (0.24, 0.23, 0.21, 1.0)
+        far_mix = gnt.nodes.new('ShaderNodeMix')
+        far_mix.data_type = 'RGBA'
+        f_fac, f_a, f_b, f_out = _rgba_sockets(far_mix)
+        f_b.default_value = (
+            haze_rgb[0] * 0.65,
+            haze_rgb[1] * 0.65,
+            haze_rgb[2] * 0.65,
+            1.0,
+        )
+        gnt.links.new(geom.outputs['Position'], vmath.inputs[0])
+        gnt.links.new(vmath.outputs['Value'], mapr.inputs['Value'])
+        gnt.links.new(geom.outputs['Position'], noise.inputs['Vector'])
+        gnt.links.new(noise.outputs['Fac'], n_fac)
+        gnt.links.new(mapr.outputs['Result'], f_fac)
+        gnt.links.new(n_out, f_a)
+        gnt.links.new(f_out, bsdf.inputs['Base Color'])
+        if 'Roughness' in bsdf.inputs:
+            bsdf.inputs['Roughness'].default_value = 0.94
+        if 'Specular IOR Level' in bsdf.inputs:
+            bsdf.inputs['Specular IOR Level'].default_value = 0.08
+    g_obj.data.materials.append(g_mat)
+
+    # 2. Distant soft atmospheric horizon silhouette rim (shadow-invisible so grazing sun is never blocked).
+    ridge_r_in = max(120.0, span * 4.2)
+    ridge_r_out = ridge_r_in * 1.45
+    segs = 64
+    r_verts = []
+    r_faces = []
+    base_ridge_y = ground_y - 0.2
+    for si in range(segs):
+        ang = 2.0 * math.pi * si / segs
+        ca, sa = math.cos(ang), math.sin(ang)
+        # Gentle, deterministic rolling horizon profile (low subtle elevation: ~2% to ~5.5% of distance).
+        h_wave = 0.5 + 0.25 * math.sin(3.0 * ang + 0.4) + 0.15 * math.cos(7.0 * ang - 0.8) + 0.10 * math.sin(11.0 * ang)
+        crest_y = base_ridge_y + max(3.0, ridge_r_in * (0.025 + 0.032 * h_wave))
+        r_verts.append(AXIS @ Vector((cx + ridge_r_in * ca, base_ridge_y, cz + ridge_r_in * sa)))
+        r_verts.append(AXIS @ Vector((cx + (0.5 * (ridge_r_in + ridge_r_out)) * ca, crest_y, cz + (0.5 * (ridge_r_in + ridge_r_out)) * sa)))
+        r_verts.append(AXIS @ Vector((cx + ridge_r_out * ca, base_ridge_y, cz + ridge_r_out * sa)))
+    for si in range(segs):
+        nxt = (si + 1) % segs
+        a0, a1, a2 = 3 * si, 3 * si + 1, 3 * si + 2
+        b0, b1, b2 = 3 * nxt, 3 * nxt + 1, 3 * nxt + 2
+        r_faces.append((a0, a1, b1, b0))
+        r_faces.append((a1, a2, b2, b1))
+
+    r_mesh = bpy.data.meshes.new('CoWorld_HorizonRidgeMesh')
+    r_mesh.from_pydata([tuple(v) for v in r_verts], [], r_faces)
+    r_mesh.update()
+    r_obj = bpy.data.objects.new('CoWorld_HorizonRidge', r_mesh)
+    r_obj['coworld_backdrop'] = True
+    r_obj.visible_shadow = False
+    col.objects.link(r_obj)
+
+    r_mat = bpy.data.materials.new('CoWorld_HorizonRidgeMat')
+    r_mat.use_nodes = True
+    rnt = r_mat.node_tree
+    r_bsdf = rnt.nodes.get('Principled BSDF')
+    if r_bsdf:
+        blend = min(0.88, max(0.55, haze_strength + 0.25))
+        base_col = (
+            (1.0 - blend) * 0.16 + blend * haze_rgb[0] * 0.72,
+            (1.0 - blend) * 0.18 + blend * haze_rgb[1] * 0.72,
+            (1.0 - blend) * 0.19 + blend * haze_rgb[2] * 0.72,
+            1.0,
+        )
+        r_bsdf.inputs['Base Color'].default_value = base_col
+        if 'Roughness' in r_bsdf.inputs:
+            r_bsdf.inputs['Roughness'].default_value = 0.98
+        if 'Specular IOR Level' in r_bsdf.inputs:
+            r_bsdf.inputs['Specular IOR Level'].default_value = 0.0
+    r_obj.data.materials.append(r_mat)
+
+    # 3. Zero-overhead physical aerial perspective via ViewLayer Mist Pass + Compositor
+    #    (avoids Cycles CPU heterogeneous Volume Scatter ray-marching slowdown while never dimming SUN).
+    atmo_density = float(atmo.get('density', 0.0)) if atmo.get('enabled') else 0.0
+    if atmo_density > 0.0 and scene.world is not None:
+        try:
+            mist_strength = min(0.55, max(0.12, atmo_density * 140.0 + haze_strength * 0.25))
+            scene.world.mist_settings.start = max(half_r * 0.75, 10.0)
+            scene.world.mist_settings.depth = max(outer_r * 0.55, span * 4.5, 90.0)
+            scene.world.mist_settings.falloff = 'QUADRATIC'
+            for vl in scene.view_layers:
+                if hasattr(vl, 'use_pass_mist'):
+                    vl.use_pass_mist = True
+            if hasattr(scene, 'compositing_node_group'):
+                ng = bpy.data.node_groups.new('CoWorld_AtmoComp', 'CompositorNodeTree')
+                scene.compositing_node_group = ng
+                ng.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+                rl = ng.nodes.new('CompositorNodeRLayers')
+                mul = ng.nodes.new('ShaderNodeMath')
+                mul.operation = 'MULTIPLY'
+                mul.use_clamp = True
+                mul.inputs[1].default_value = mist_strength
+                mix = ng.nodes.new('ShaderNodeMix')
+                mix.data_type = 'RGBA'
+                m_color_in = [s for s in mix.inputs if s.type == 'RGBA']
+                m_color_out = [s for s in mix.outputs if s.type == 'RGBA']
+                m_color_in[1].default_value = (haze_rgb[0], haze_rgb[1], haze_rgb[2], 1.0)
+                out_n = ng.nodes.new('NodeGroupOutput')
+                ng.links.new(rl.outputs['Mist'], mul.inputs[0])
+                ng.links.new(mul.outputs['Value'], mix.inputs[0])
+                ng.links.new(rl.outputs['Image'], m_color_in[0])
+                ng.links.new(m_color_out[0], out_n.inputs['Image'])
+                scene.render.use_compositing = True
+        except Exception:
+            pass
+
+
 def build_scene(scene):
     root = Path(__file__).parent
     sys.path.insert(0, str(root))
@@ -117,6 +366,7 @@ def build_scene(scene):
     bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
     scene.render.engine = 'CYCLES'
     _apply_lookdev(scene, data)
+    _build_outdoor_horizon(scene, data)
     origin = bpy.data.objects.new('CoWorld_Y_Up', None)
     origin.matrix_world = AXIS
     scene.collection.objects.link(origin)

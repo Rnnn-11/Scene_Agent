@@ -210,18 +210,48 @@ def transact(
         left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
         permitted = {n.id for n in ir.nodes if f'assets/{n.prototype_id}.py' in changed}
 
-        def tracks(data):
-            return [
-                (
-                    s['frame'],
-                    [v['position'] for v in s['cameras'].values()],
-                    [round(v['displacement_m'], 4) for v in s['motion'].values()],
-                )
-                for s in data['samples']
-            ]
+        def _check_invariants(left_data, right_data) -> list[str]:
+            """Separate environment, camera-track, and motion-track invariant checks with physical tolerances."""
+            failures: list[str] = []
+            if left_data.get('environment') != right_data.get('environment'):
+                failures.append('environment_changed')
+            l_samples = left_data.get('samples') or []
+            r_samples = right_data.get('samples') or []
+            if len(l_samples) != len(r_samples):
+                failures.append(f'sample_frame_count_changed:{len(l_samples)}->{len(r_samples)}')
+                return failures
+            for ls, rs in zip(l_samples, r_samples):
+                frame = ls.get('frame')
+                if frame != rs.get('frame'):
+                    failures.append(f'sample_frame_mismatch:{frame}->{rs.get("frame")}')
+                    continue
+                l_cams = ls.get('cameras') or {}
+                r_cams = rs.get('cameras') or {}
+                if set(l_cams) != set(r_cams):
+                    failures.append(f'camera_set_changed@frame={frame}')
+                else:
+                    for cid in sorted(l_cams):
+                        lp = l_cams[cid].get('position') or []
+                        rp = r_cams[cid].get('position') or []
+                        if len(lp) != len(rp) or sum((a - b) ** 2 for a, b in zip(lp, rp)) ** 0.5 > 1e-4:
+                            failures.append(f'camera_changed:{cid}@frame={frame}')
+                l_mot = ls.get('motion') or {}
+                r_mot = rs.get('motion') or {}
+                if set(l_mot) != set(r_mot):
+                    failures.append(f'motion_set_changed@frame={frame}')
+                else:
+                    for nid in sorted(l_mot):
+                        ld = float(l_mot[nid].get('displacement_m', 0.0))
+                        rd = float(r_mot[nid].get('displacement_m', 0.0))
+                        # Match v5_runner.py's 0.005 m physical motion tolerance so float32 mesh centroid
+                        # changes when refining a motion_code prototype do not trigger false diffusion rollbacks.
+                        if abs(ld - rd) > 0.005:
+                            failures.append(f'motion_changed:{nid}@frame={frame}({ld:.5f}->{rd:.5f})')
+            return failures
 
-        if left['environment'] != right['environment'] or tracks(left) != tracks(right):
-            return finish('reverted_diffusion', ['lighting, cameras or motion changed'])
+        inv_failures = _check_invariants(left, right)
+        if inv_failures:
+            return finish('reverted_diffusion', inv_failures)
         diffs = {
             nid
             for frame, stamps in left['signatures'].items()
