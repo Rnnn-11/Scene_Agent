@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import contextlib
 import re
@@ -41,6 +42,34 @@ def output_schema(schema):
     clean = deepcopy(schema)
     visit(clean)
     return clean
+
+
+def _inspection_timed_out(log, key):
+    """Require an exact, terminated read-only call with no completed answer."""
+    if any((log / name).exists() for name in ("receipt.json", "result.json", "out.json")):
+        return False
+    try:
+        pending = read(log / "pending.json")
+        invocation = read(log / "invocation.json")
+        if not (
+            invocation.get("key") == pending.get("key") == key
+            and pending.get("status") == "pending"
+            and invocation.get("stage") == "v5_inspect"
+            and invocation.get("shell_tool") is False
+            and invocation.get("status") == "uncertain"
+            and invocation.get("error_type") == "TimeoutExpired"
+        ):
+            return False
+        with (log / "events.raw.jsonl").open() as events:
+            for line in events:
+                event = json.loads(line)
+                if event.get("type") == "turn.completed":
+                    return False
+                if (event.get("item") or {}).get("type") == "agent_message":
+                    return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
 
 
 class CodexAgent:
@@ -122,6 +151,21 @@ class CodexAgent:
             return read(log / "result.json")
         pending = log / "pending.json"
         if pending.exists():
+            # The original uncertain charge and evidence stay intact. A separate
+            # directory gives the explicitly requested retry its own ledger key.
+            retry = log / "timeout-retry"
+            if (
+                stage == "v5_inspect" and not edit and self.cfg.get("shell_tool") is False
+                and log.name != "timeout-retry"
+                and (os.environ.get("COWORLD_RETRY_INSPECT_KEY") == key or (retry / "receipt.json").is_file())
+                and _inspection_timed_out(log, key)
+            ):
+                config = dict(self.cfg, timeout_s=self.cfg["timeout_s"] * 2)
+                print(f"Inspection timeout recovery: {retry} (limit {config['timeout_s']}s)", flush=True)
+                return CodexAgent(dict(codex=config, budgets=self.limits), self.live).invoke(
+                    stage, root, retry, payload, images=images, schema=schema,
+                    target_id=target_id, role=role,
+                )
             raise Failure("reconcile_required", f"Unresolved model invocation: {pending}")
         version = subprocess.check_output(["codex", "--version"], text=True).strip()
         if ledger:
@@ -160,7 +204,7 @@ class CodexAgent:
             started = time.monotonic()
             invocation = dict(started_at=datetime.now(timezone.utc).isoformat(), stage=stage, model=self.cfg["model"],
                 effort=self.cfg["effort"], prompt_sha256=digest(prompt.encode()),
-                version=version, key=key,
+                version=version, key=key, timeout_s=self.cfg["timeout_s"],
                 images=[i.name for i in images], image_sha256=image_hashes,
                 status="running", actual_model="unverified", billing_receipt="not_obtained")
             if self.cfg.get("shell_tool") is False:
