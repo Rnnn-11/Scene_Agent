@@ -20,12 +20,16 @@ for base in "$@"; do
     snapshot=$(mktemp -d /tmp/cw-inspect.XXXXXXXX)
     git archive "$base" CoWorld/src CoWorld/runtime CoWorld/configs | tar -xC "$snapshot"
     ln -s "$PWD/CoWorld/vendor" "$snapshot/CoWorld/vendor"
-    for fix in "$image_fix" "$timeout_fix"; do
-        if ! git merge-base --is-ancestor "$fix" "$base"; then
-            git diff "$fix^" "$fix" -- CoWorld/src/coworld/v5/pipeline.py CoWorld/src/coworld/adapters/codex.py |
-                (cd "$snapshot" && git apply -)
-        fi
-    done
+    if ! git merge-base --is-ancestor "$image_fix" "$base"; then
+        git diff "$image_fix^" "$image_fix" -- CoWorld/src/coworld/v5/pipeline.py |
+            (cd "$snapshot" && git apply -)
+    fi
+    # Timeout recovery spans multiple commits. Pin the whole adapter while
+    # leaving the checkpoint's Blender workers and prompt templates untouched.
+    if ! git merge-base --is-ancestor "$timeout_fix" "$base"; then
+        adapter=CoWorld/src/coworld/adapters/codex.py
+        git show "$timeout_fix:$adapter" > "$snapshot/$adapter"
+    fi
     export PYTHONPATH="$snapshot/CoWorld/src"
     if ! (cd CoWorld && "$C3D_PYTHON" -m coworld.cli --config configs/v5-xiaomi.yaml generate \
         --v5 --backend blender --run "$run" --resume --prepare-only >/dev/null); then

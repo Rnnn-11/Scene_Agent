@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import subprocess
 import contextlib
 import re
@@ -46,9 +47,18 @@ def output_schema(schema):
 
 def _inspection_timed_out(log, key):
     """Require an exact, terminated read-only call with no completed answer."""
-    if any((log / name).exists() for name in ("receipt.json", "result.json", "out.json")):
+    if any((log / name).exists() for name in ("receipt.json", "result.json")):
         return False
     try:
+        # The CLI can create the output before receiving a response. Preserve
+        # the empty file as evidence, but never retry over even partial output.
+        try:
+            output = (log / "out.json").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(output.st_mode) or output.st_size != 0:
+                return False
         pending = read(log / "pending.json")
         invocation = read(log / "invocation.json")
         if not (

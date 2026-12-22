@@ -51,8 +51,14 @@ def timeout_case(tmp_path, monkeypatch):
     return inspect, log, calls, read(log / 'pending.json')['key']
 
 
-def test_exact_inspection_retry_and_replay(timeout_case, tmp_path, monkeypatch):
+@pytest.mark.parametrize('empty_output', [False, True])
+def test_exact_inspection_retry_and_replay(timeout_case, tmp_path, monkeypatch, empty_output):
     inspect, log, calls, key = timeout_case
+    if empty_output:
+        (log / 'out.json').touch()
+        (log / 'events.raw.jsonl').write_text(
+            '{"type":"thread.started"}\n{"type":"turn.started"}\n' + '{"type":"error"}\n' * 4
+        )
     before = {p: p.read_bytes() for p in log.iterdir()}
     for value in ('', 'different-key'):
         monkeypatch.setenv('COWORLD_RETRY_INSPECT_KEY', value)
@@ -75,12 +81,22 @@ def test_exact_inspection_retry_and_replay(timeout_case, tmp_path, monkeypatch):
     assert stats['total_tokens'] == 37
 
 
-@pytest.mark.parametrize('reason', ['output', 'completed', 'interrupted', 'mismatched', 'incomplete'])
+@pytest.mark.parametrize('reason', [
+    'output', 'partial', 'completed', 'message', 'interrupted', 'mismatched', 'incomplete', 'symlink',
+])
 def test_uncertain_calls_remain_blocked(timeout_case, monkeypatch, reason):
     inspect, log, calls, key = timeout_case
     monkeypatch.setenv('COWORLD_RETRY_INSPECT_KEY', key)
+    if reason != 'symlink':
+        (log / 'out.json').touch()
     if reason == 'output':
         write(log / 'out.json', {})
+    elif reason == 'partial':
+        (log / 'out.json').write_bytes(b'{')
+    elif reason == 'symlink':
+        (log / 'out.json').symlink_to('missing')
+    elif reason == 'message':
+        (log / 'events.raw.jsonl').write_text(json.dumps({'item': {'type': 'agent_message'}}))
     elif reason == 'completed':
         (log / 'events.raw.jsonl').write_text(json.dumps({'type': 'turn.completed'}))
     elif reason == 'incomplete':
