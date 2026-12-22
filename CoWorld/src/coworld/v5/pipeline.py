@@ -303,14 +303,25 @@ def _run_s4_lookdev_verification(
             view_checks[name] = chk.model_dump()
 
     # Optional Lookdev specialist revision hook based on real rendered coarse frames.
+    initial_hash = trial.lookdev_hash()
+    revised_by_hook = False
     if lookdev_fn is not None and not trial.frozen:
-        updated = lookdev_fn(ir, view_checks, trial, run)
+        sig = py_inspect.signature(lookdev_fn)
+        if 'coarse_views' in sig.parameters or any(
+            p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            updated = lookdev_fn(ir, view_checks, trial, run, coarse_views=dict(coarse.rgb_paths))
+        else:
+            updated = lookdev_fn(ir, view_checks, trial, run)
         if updated is not None:
-            trial = (
+            cand = (
                 updated
                 if isinstance(updated, LookdevSnapshot)
                 else LookdevSnapshot.model_validate(updated)
             )
+            if cand.lookdev_hash() != initial_hash:
+                trial = cand
+                revised_by_hook = True
 
     views_checked = sorted(view_checks.keys())
     unreadable_views = [
@@ -319,9 +330,13 @@ def _run_s4_lookdev_verification(
         if v.get('status') in ('scene_defect', 'capture_failure')
     ]
     all_readable = bool(view_checks) and not unreadable_views
-    if all_readable:
+    if all_readable and not revised_by_hook:
         result_ld = trial if trial.frozen else trial.freeze_at_s4(views_checked=views_checked)
         blocked_reason = None
+    elif revised_by_hook:
+        # Force rebuild + re-render + re-verify under the newly tuned Lookdev before freezing S4!
+        result_ld = trial.model_copy(update={'frozen': False, 'stage': 'S3_trial', 'lookdev_views_checked': views_checked})
+        blocked_reason = 'pending_reverify_after_lookdev_adjustment'
     else:
         # Never freeze Lookdev when real production views are black/unreadable/severely overexposed!
         result_ld = trial.model_copy(update={'frozen': False, 'stage': 'S3_trial', 'lookdev_views_checked': views_checked})
@@ -1628,16 +1643,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     s3_baseline_hash = s3_exp.s3_baseline_hash
 
                 # Real S3 -> S4 Lookdev verification over rendered coarse production views BEFORE freezing S4 Lookdev.
-                prev_ld_hash = _resolve_lookdev(ir).lookdev_hash()
-                was_frozen = _resolve_lookdev(ir).frozen
+                prev_trial = _resolve_lookdev(ir)
+                prev_ld_hash = prev_trial.lookdev_hash()
+                was_frozen = prev_trial.frozen
                 ir, lookdev_s4, s4_ver = _run_s4_lookdev_verification(
                     ir=ir,
                     coarse=coarse,
                     run=run,
                     lookdev_fn=drivers.lookdev_fn,
                 )
+                rerendered_for_s4 = False
                 if not lookdev_s4.frozen and lookdev_s4.lookdev_hash() != prev_ld_hash:
-                    # Lookdev specialist adjusted lights/exposure after detecting unreadable frame -> rebuild & re-verify!
+                    # Lookdev specialist adjusted lights/sky/exposure -> rebuild & re-verify rendered frames BEFORE freezing!
+                    prev_coarse = coarse
                     with tempfile.TemporaryDirectory(dir=run) as tmp:
                         ws_retry = Path(tmp) / 'scene'
                         shutil.copytree(Path(state.workspace), ws_retry)
@@ -1645,12 +1663,30 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     coarse = inspect_views(
                         backend, Path(state.workspace), run / 'stage2/coarse-capture-s4-retry', ir, coarse_cfg
                     )
+                    rerendered_for_s4 = True
                     ir, lookdev_s4, s4_ver = _run_s4_lookdev_verification(
                         ir=ir,
                         coarse=coarse,
                         run=run,
                         lookdev_fn=None,
                     )
+                    if not lookdev_s4.frozen:
+                        # Tuned lighting degraded readability -> safely roll back to prior readable S3 Lookdev.
+                        ir = ir.model_copy(
+                            update={'environment': {**dict(ir.environment or {}), 'lookdev': prev_trial.model_dump()}}
+                        )
+                        with tempfile.TemporaryDirectory(dir=run) as tmp:
+                            ws_rb = Path(tmp) / 'scene'
+                            shutil.copytree(Path(state.workspace), ws_rb)
+                            freeze(ws_rb)
+                        coarse = prev_coarse
+                        rerendered_for_s4 = False
+                        ir, lookdev_s4, s4_ver = _run_s4_lookdev_verification(
+                            ir=ir,
+                            coarse=coarse,
+                            run=run,
+                            lookdev_fn=None,
+                        )
                 if is_paired_arm and not lookdev_s4.frozen:
                     raise Failure(
                         'lookdev_s4_gate_failed',
@@ -1661,7 +1697,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         ws_ld = Path(tmp) / 'scene'
                         shutil.copytree(Path(state.workspace), ws_ld)
                         freeze(ws_ld)
-                    if lookdev_s4.lookdev_hash() != prev_ld_hash:
+                    if lookdev_s4.lookdev_hash() != prev_ld_hash and not rerendered_for_s4:
                         coarse = inspect_views(
                             backend, Path(state.workspace), run / 'stage2/coarse-capture-s4', ir, coarse_cfg
                         )
@@ -2033,6 +2069,40 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 ):
                     if drivers.active_query_fn is None:
                         return None
+                    used_img = sum(1 for r in router.receipts if r.backend_called and r.requested_modality == 'image')
+                    used_vid = sum(1 for r in router.receipts if r.backend_called and r.requested_modality == 'video')
+                    rem_img = (
+                        max(0, router.max_image_requests - used_img)
+                        if router.max_image_requests is not None
+                        else None
+                    )
+                    rem_vid = (
+                        max(0, router.max_video_requests - used_vid)
+                        if router.max_video_requests is not None
+                        else None
+                    )
+                    wm1_summary: dict[str, Any] = {'wm1_video_used': False, 'wm1_image_used': False}
+                    wm1_vid_plan = run / 'reference/global-anchor-video/trajectory-plan.json'
+                    if wm1_vid_plan.is_file():
+                        vp = read(wm1_vid_plan)
+                        sp = vp.get('spec') or {}
+                        wm1_summary['wm1_video_used'] = True
+                        wm1_summary['wm1_video_mode'] = sp.get('mode')
+                        wm1_summary['wm1_video_rationale'] = sp.get('rationale')
+                        wm1_summary['wm1_video_attach_node'] = sp.get('attach_node_id')
+                        wm1_summary['wm1_video_target_node'] = sp.get('target_node_id')
+                    wm1_img_plan = run / 'reference/global-anchor/image-camera-plan.json'
+                    if wm1_img_plan.is_file():
+                        ip = read(wm1_img_plan)
+                        sp = ip.get('spec') or {}
+                        wm1_summary['wm1_image_used'] = True
+                        wm1_summary['wm1_image_rationale'] = sp.get('rationale')
+                    q_entry = qm.entries.get(target_id) if qm else None
+                    if q_entry is not None:
+                        wm1_summary['target_evidence_coverage'] = round(float(q_entry.evidence_coverage), 4)
+                        wm1_summary['target_view_count'] = int(q_entry.view_count)
+                        wm1_summary['target_failed_repairs'] = int(q_entry.failed_repairs)
+
                     all_kwargs = dict(
                         ir=ir,
                         target_id=target_id,
@@ -2048,6 +2118,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         issues=issues,
                         score=score,
                         target_score=cfg.target_score,
+                        wm1_coverage_summary=wm1_summary,
+                        remaining_image_budget=rem_img,
+                        remaining_video_budget=rem_vid,
                     )
                     sig = py_inspect.signature(drivers.active_query_fn)
                     if any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):

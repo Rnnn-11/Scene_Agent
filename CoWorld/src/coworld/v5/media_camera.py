@@ -824,9 +824,10 @@ def build_media_camera_context(
         style_summary = {
             'lighting': getattr(ir.style_bible, 'lighting', None),
             'weather': getattr(ir.style_bible, 'weather', None),
-            'mood': getattr(ir.style_bible, 'mood', None),
-            'palette': getattr(ir.style_bible, 'palette', None),
-            'material_notes': getattr(ir.style_bible, 'material_notes', None),
+            'architecture_language': getattr(ir.style_bible, 'architecture_language', None),
+            'color_palette': getattr(ir.style_bible, 'color_palette', None),
+            'material_palette': getattr(ir.style_bible, 'material_palette', None),
+            'age_and_weathering': getattr(ir.style_bible, 'age_and_weathering', None),
         }
 
     ctx: dict[str, Any] = {

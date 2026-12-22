@@ -20,6 +20,14 @@ from ..world.style import StyleBible
 from .evidence import SceneV2Verdict, Verdict, validate_verdict
 from . import layout as procedural
 from . import path_patch
+from .agent_decisions import (
+    ActiveQueryDecision,
+    LookdevAdjustment,
+    apply_lookdev_adjustment,
+    build_active_query_context,
+    build_lookdev_context,
+    resolve_active_query_modality,
+)
 from .local_patch import PlanPatch, apply_patch, patch_context
 from .media_camera import (
     StillCameraReview,
@@ -751,6 +759,41 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             judge=True,
         ).model_dump()
 
+    def _has_live_author() -> bool:
+        acfg = (cfg.model_config_frozen or {}).get('author') or {}
+        return isinstance(acfg, dict) and all(k in acfg for k in ('model', 'effort', 'timeout_s'))
+
+    def lookdev(ir, view_checks, trial, run_dir, coarse_views=None):
+        """LLM-driven S4 Lookdev tuning inspecting actual S3 coarse renders before S4 freeze."""
+        if not _has_live_author():
+            return None
+        ctx, imgs = build_lookdev_context(
+            ir=ir,
+            trial=trial,
+            view_checks=view_checks,
+            coarse_views=coarse_views,
+        )
+        if imgs:
+            _record_visual_consumption(
+                run,
+                stage='v5_lookdev',
+                attachments=[{'role': f's3_coarse:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(imgs)],
+            )
+        adj = call('v5_lookdev', ctx, LookdevAdjustment, images=imgs, once=True)
+        updated = apply_lookdev_adjustment(trial, adj)
+        write(
+            Path(run_dir) / 'v531/s4-lookdev-decision.json',
+            {
+                'keep_current': adj.keep_current,
+                'rationale': adj.rationale,
+                'adjustment': adj.model_dump(),
+                'before_hash': trial.lookdev_hash(),
+                'after_hash': updated.lookdev_hash(),
+                'attached_views': ctx['attached_views'],
+            },
+        )
+        return None if adj.keep_current else updated
+
     def active_query(
         *,
         ir,
@@ -765,9 +808,12 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         issues=(),
         score=None,
         target_score=0.85,
+        wm1_coverage_summary=None,
+        remaining_image_budget=None,
+        remaining_video_budget=None,
         **_extra,
     ):
-        """Decision-driven active ReferenceRequest hook for live Q2/Q3 runs (routed strictly via ReferenceRouter)."""
+        """Decision-driven active ReferenceRequest hook for live Q2/Q3/E1-E3 runs (routed strictly via ReferenceRouter)."""
         from ..guidance import ProposedDesignDelta, ReferenceRequest
 
         needs_ref = bool(issues) or (score is not None and score < target_score)
@@ -776,8 +822,68 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         node = next((n for n in ir.nodes if n.prototype_id == target_id or n.id == target_id), None)
         if node is None:
             return None
-        modality = 'video' if (router.policy.allow_video and not router.policy.allow_image) else 'image'
+
         purpose = 'WM3' if stage == 'S10' else 'WM2'
+        default_modality = 'video' if (router.policy.allow_video and not router.policy.allow_image) else 'image'
+        question = f'Resolve visual & material defects on {target_id}: {", ".join(issues) or "below target quality"}'
+        unknowns = list(issues) or ['surface_craft', 'material_response']
+        req_views = ['hero_front']
+        modality: str | None = default_modality
+
+        if _has_live_author():
+            q_ctx, q_imgs = build_active_query_context(
+                ir=ir,
+                target_id=target_id,
+                stage=stage,
+                issues=list(issues),
+                score=score,
+                target_score=target_score,
+                allow_image=bool(router.policy.allow_image),
+                allow_video=bool(router.policy.allow_video),
+                remaining_image_budget=remaining_image_budget,
+                remaining_video_budget=remaining_video_budget,
+                wm1_coverage_summary=wm1_coverage_summary,
+                source_image_ref=source_image_ref,
+            )
+            if q_imgs:
+                _record_visual_consumption(
+                    run,
+                    stage='v5_active_query',
+                    attachments=[{'role': f'target_view:{target_id}', 'index': 0, 'path': q_imgs[0]}],
+                )
+            decision = call('v5_active_query', q_ctx, ActiveQueryDecision, images=q_imgs, once=True)
+            modality = resolve_active_query_modality(
+                decision,
+                allow_image=bool(router.policy.allow_image),
+                allow_video=bool(router.policy.allow_video),
+            )
+            log_path = run / 'v531/active-query-decisions.jsonl'
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open('a', encoding='utf-8') as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            'stage': stage,
+                            'target_id': target_id,
+                            'action': decision.action,
+                            'resolved_modality': modality,
+                            'rationale': decision.rationale,
+                            'question': decision.question,
+                            'unknowns': decision.unknowns,
+                            'wm1_coverage_summary': wm1_coverage_summary,
+                        }
+                    )
+                    + '\n'
+                )
+            if modality is None:
+                return None
+            if decision.question.strip():
+                question = decision.question.strip()
+            if decision.unknowns:
+                unknowns = list(decision.unknowns)
+            if decision.requested_views:
+                req_views = list(decision.requested_views)
+
         req = ReferenceRequest(
             request_id=f'rq-live-active-{stage.lower()}-{target_id}',
             task=node.id,
@@ -786,18 +892,23 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             stage=stage,
             purpose=purpose,
             trigger_kind='active',
-            question=f'Resolve visual & material defects on {target_id}: {", ".join(issues) or "below target quality"}',
+            question=question,
             known=['committed_whitebox', 'frozen_lookdev'],
-            unknown=list(issues) or ['surface_craft', 'material_response'],
+            unknown=unknowns,
             already_checked=['hero_front'],
             requested_modality=modality,
-            requested_views=['hero_front'],
+            requested_views=req_views,
             preserve=['whitebox_envelope', 'spatial_relations'],
             decision_if_useful=f'Update {target_id} geometry/material craft while preserving whitebox bounds',
             fallback='Continue code-only design refinement',
-            source_image_ref=source_image_ref,
+            source_image_ref=source_image_ref if modality == 'image' else None,
+            structure_video_ref=source_image_ref if modality == 'video' else None,
             concrete_defect=', '.join(issues) if (purpose == 'WM3' and issues) else ('below_target_score' if purpose == 'WM3' else None),
-            exported_conditions=['rgb'] if source_image_ref else [],
+            exported_conditions=(
+                ['structure_video', 'prompt']
+                if modality == 'video'
+                else (['rgb'] if source_image_ref else [])
+            ),
         )
         rcpt = router.request_design_reference(
             req,
@@ -1149,6 +1260,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         ab_judge_fn=compare,
         independent_judge_fn=final,
         active_query_fn=active_query,
+        lookdev_fn=lookdev,
         diagnose_fn=diagnose,
         joint_edit_fn=joint_edit,
         plan_video_trajectory_fn=plan_video_trajectory,
