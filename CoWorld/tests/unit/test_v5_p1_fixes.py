@@ -293,3 +293,150 @@ def test_multi_volume_floating_and_embedded_nodes_check_keel_not_superstructure(
     bad_errs = [e for e in ir_conflicts(bad_ir, plan) if e.get('kind') == 'invalid_immersion']
     assert len(bad_errs) == 1 and bad_errs[0]['volume'] == 'hull'
 
+
+def test_real_blender_float_cutout_keeps_moving_open_hull_interior_dry(tmp_path):
+    """Real Blender 5.2 test: floats_on dynamic Boolean cutout removes water inside a moving open boat hull."""
+    from coworld.world.ir import SpatialRelation
+    from PIL import Image
+    import numpy as np
+
+    blender_bin = _find_blender5()
+    if not blender_bin:
+        pytest.skip('Blender 4/5 not available')
+    sandbox = 'bwrap' if shutil.which('bwrap') else 'landlock'
+    backend = BlenderNativeBackend({'blender_binary': blender_bin, 'sandbox': sandbox, 'timeout_s': 120})
+
+    ld = lookdev_from_intent('Clear midday daylight', interior=False)
+    plan = ScenePlan(
+        intent_sha256='0' * 64,
+        regions=[
+            Region(
+                id='canal', zone='canal', center=[0.0, 0.0, 0.0], extents=[16.0, 8.0, 16.0],
+                editable_paths=['src/canal.py'], neighbors=[], shared_resources=[],
+            )
+        ],
+        spatial_relations=[],
+        capabilities=['blender'],
+        edit_granularity='prototype',
+        assumptions=[],
+        acceptance=[Acceptance(id='a0', text='dry boat interior', intent_ids=['i0'], method='visual', hard=True)],
+    )
+    ir = WorldIR(
+        style='realistic',
+        interior=False,
+        terrain=TerrainProfile(kind='flat', base_y=-1.0),
+        environment={'lookdev': ld.model_dump()},
+        style_bible=StyleBible(
+            architecture_language='watercraft',
+            geometry_vocabulary=['hull'],
+            material_palette=['wood', 'water'],
+            color_palette=['#8B5A2B', '#1E5B88'],
+            lighting=ld.lighting_intent,
+            weather='clear',
+            age_and_weathering='lightly weathered',
+            vegetation='none',
+        ),
+        prototypes=[
+            Prototype(
+                id='water_body', authoring_mode='parametric', category='water', brief='water', checks=['ok'],
+                parametric=ParametricStyle(material_family='stone', primary_color='#0A55FF'),
+            ),
+            Prototype(
+                id='open_skiff', authoring_mode='motion_code', category='boat', brief='open boat', checks=['ok'],
+            ),
+        ],
+        nodes=[
+            RecursiveNode(
+                id='canal_water', parent='canal', depth=1, region='canal', layer='core', accessible=True,
+                authoring_mode='parametric', prototype_id='water_body',
+                base=[0.0, -1.0, 0.0], size=[14.0, 1.0, 14.0], grounded=True, brief='water', checks=['ok'],
+            ),
+            RecursiveNode(
+                id='drifter', parent='canal', depth=1, region='canal', layer='core', accessible=True,
+                authoring_mode='motion_code', prototype_id='open_skiff',
+                base=[0.0, -0.22, -2.0], size=[1.6, 0.72, 3.6], grounded=False, brief='open boat', checks=['ok'],
+            ),
+        ],
+        spatial_relations=[
+            SpatialRelation(
+                id='drifter_floats', subject='drifter', relation='floats_on', target='canal_water',
+                allowed_immersion_m=[0.18, 0.26], tolerance_m=0.02,
+            )
+        ],
+        motion_graph=[
+            {'node_id': 'drifter', 'frames': [1, 25], 'points': [[0.0, -0.22, -2.0], [0.0, -0.22, 2.0]]}
+        ],
+        camera_graph=[
+            {'frames': [1, 25], 'points': [[0.0, 3.2, -2.0], [0.0, 3.2, 2.0]], 'target': [0.0, 0.0, 0.0], 'fov': 45},
+        ],
+    )
+
+    # Custom hollow open-top boat with bright warm red-orange wooden floorboard below waterline (y=-0.12)
+    boat_src = """import bmesh, bpy, math
+from mathutils import Vector
+
+def build(spec, collection, root_origin):
+    nid = spec['id']
+    anchor = bpy.data.objects.new(nid, None)
+    anchor.parent = root_origin
+    anchor.location = Vector((float(spec['base'][0]), float(spec['base'][1]), float(spec['base'][2])))
+    anchor.rotation_euler = (0.0, math.radians(float(spec.get('yaw') or 0.0)), 0.0)
+    anchor['coworld_id'] = nid
+    collection.objects.link(anchor)
+
+    mat = bpy.data.materials.new(nid + '_wood')
+    mat.use_nodes = True
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    bsdf.inputs['Base Color'].default_value = (0.85, 0.22, 0.05, 1.0)
+    bsdf.inputs['Roughness'].default_value = 0.7
+
+    mesh = bpy.data.meshes.new(nid + '_hull')
+    bm = bmesh.new()
+    def part(sz, ctr):
+        r = bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=Vector(sz), verts=r['verts'])
+        bmesh.ops.translate(bm, vec=Vector(ctr), verts=r['verts'])
+    part((1.6, 0.10, 3.6), (0.0, 0.05, 0.0))      # floor at y=-0.22..-0.12 (below waterline y=0!)
+    part((0.10, 0.72, 3.6), (-0.75, 0.36, 0.0))   # port wall
+    part((0.10, 0.72, 3.6), (0.75, 0.36, 0.0))    # starboard wall
+    part((1.6, 0.72, 0.10), (0.0, 0.36, -1.75))   # stern
+    part((1.6, 0.72, 0.10), (0.0, 0.36, 1.75))    # bow
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new(nid + '_mesh', mesh)
+    obj.parent = anchor
+    obj['coworld_id'] = nid
+    collection.objects.link(obj)
+    return anchor
+"""
+    ws = tmp_path / 'ws_float_cutout'
+    backend.assemble(ir, plan, ws, custom_sources={'open_skiff': boat_src})
+    gate = backend.validate_gates(ws, tmp_path / 'gates_float', ir=ir)
+    assert gate.passed, f'Float cutout broke validation: {gate.errors}'
+
+    # Render straight down into the moving open boat cockpit at BOTH frame 1 (z=-2) and frame 25 (z=+2)!
+    from coworld.backends.base import CameraSpec
+    cap = backend.capture_views_and_masks(
+        ws,
+        tmp_path / 'cap_float',
+        ir=ir,
+        cameras=[
+            CameraSpec(name='top_f1', position=[0.05, 5.5, -2.0], target=[0.0, -0.1, -2.0], fov=45.0, frame=1),
+            CameraSpec(name='top_f25', position=[0.05, 5.5, 2.0], target=[0.0, -0.1, 2.0], fov=45.0, frame=25),
+        ],
+        width=128,
+        height=128,
+        samples=4,
+    )
+    for cname in ('top_f1', 'top_f25'):
+        arr = np.asarray(Image.open(cap.rgb_paths[cname]).convert('RGB'), dtype=np.float32)
+        # Center patch looks straight into the open cockpit floor (below waterline y=0!):
+        # Must show warm wood (R >> B), NOT blue water (B > R)!
+        center = arr[58:70, 58:70].mean(axis=(0, 1))
+        assert center[0] > center[2] + 30.0, f'{cname} cockpit interior flooded with water! center RGB={center}'
+        # Outer border looks at the surrounding water -> must still be blue (B > R)!
+        outer = arr[4:16, 4:16].mean(axis=(0, 1))
+        assert outer[2] > outer[0] + 20.0, f'{cname} surrounding water missing! outer RGB={outer}'
+
+

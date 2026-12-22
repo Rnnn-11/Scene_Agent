@@ -93,11 +93,12 @@ from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, Walkthro
 
 CURRENT_RUNTIME_VERSIONS = {
     'v5_runner.py': '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8',
-    'v5_scene.py': '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24',
+    'v5_scene.py': '427f89159cbf8b9d17179eb2001b75b62465507744e4bd50252468f341c344b3',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
 }
 
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
+_FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA = '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24'
 _P1_PRIOR_V5_RUNNER_SHA = 'e842b8a171ac21d9daa6ff681a48ffe61ad05cf44b9b78bd99d649308698ba00'
 _P0_PRIOR_V5_RUNNER_SHA = '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5'
 _P0_PRIOR_V5_SCENE_SHA = '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf'
@@ -107,7 +108,10 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last scene builder before dynamic floats_on interior water cutout.
+    {'v5_scene.py': _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA},
     # Last runner before P1 authored-camera near-field occlusion precheck.
+    {'v5_runner.py': _P1_PRIOR_V5_RUNNER_SHA, 'v5_scene.py': _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA},
     {'v5_runner.py': _P1_PRIOR_V5_RUNNER_SHA},
     # Last manifest before P0 outdoor horizon backdrop + view_roles judge prompt update.
     {
@@ -924,7 +928,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             if (
                 state.fingerprint != current
                 and resume
-                and state.current_stage == 'stage2_coarse'
+                and state.current_stage in ('stage1_plan', 'stage2_coarse')
                 and 'stage2_coarse' not in state.completed_stages
                 and not state.deliverable
                 and stored == prompt

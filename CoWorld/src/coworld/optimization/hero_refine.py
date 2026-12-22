@@ -209,6 +209,15 @@ def transact(
             return finish('reverted_gate', gate.errors)
         left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
         permitted = {n.id for n in ir.nodes if f'assets/{n.prototype_id}.py' in changed}
+        # Refining a floating vessel legitimately updates dynamic CoWorld_FloatCut Boolean
+        # geometry on its declared floats_on fluid target (while source-file guards still
+        # guarantee the fluid target's own asset file was never modified).
+        derived_fluid_targets = {
+            rel.target
+            for rel in ir.spatial_relations
+            if rel.relation == 'floats_on' and rel.subject in permitted and rel.target in {n.id for n in ir.nodes}
+        }
+        permitted_signatures = permitted | derived_fluid_targets
 
         def _check_invariants(left_data, right_data) -> list[str]:
             """Separate environment, camera-track, and motion-track invariant checks with physical tolerances."""
@@ -258,8 +267,8 @@ def transact(
             for nid, value in stamps.items()
             if value != right['signatures'][frame].get(nid)
         }
-        if diffs - permitted:
-            return finish('reverted_diffusion', sorted(diffs - permitted))
+        if diffs - permitted_signatures:
+            return finish('reverted_diffusion', sorted(diffs - permitted_signatures))
         if not diffs:
             return finish('reverted_ab', ['no mesh or material change'])
         try:

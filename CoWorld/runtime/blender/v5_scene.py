@@ -6,6 +6,7 @@ import math
 import sys
 from pathlib import Path
 
+import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
@@ -358,6 +359,149 @@ def _build_outdoor_horizon(scene, data):
             pass
 
 
+def _apply_float_cutouts(scene, data, anchors):
+    """Carve water/fluid surfaces inside hollow `floats_on` vessels using dynamic anchor-parented Boolean cutters.
+
+    Completely general: driven solely by declared `floats_on` spatial relations. Each cutter is built
+    from the submerged/waterline hull band of the floating node, shrunk slightly inward on XZ so the
+    outer hull stays watertight against the fluid surface, and parented to the floating node's anchor
+    Empty so cutouts follow animated vessels across every frame.
+    """
+    relations = (data.get('ir') or {}).get('spatial_relations') or []
+    float_rels = [r for r in relations if r.get('relation') == 'floats_on']
+    if not float_rels:
+        return
+
+    by_id = {n['id']: n for n in data.get('instances') or []}
+    meshes_by_id = {}
+    for obj in scene.objects:
+        if obj.type == 'MESH' and not obj.get('coworld_backdrop'):
+            cid = obj.get('coworld_id')
+            if cid:
+                meshes_by_id.setdefault(str(cid), []).append(obj)
+
+    col = bpy.data.collections.get('CoWorld_FloatCutters')
+    if col is None:
+        col = bpy.data.collections.new('CoWorld_FloatCutters')
+        scene.collection.children.link(col)
+
+    axis_inv = AXIS.inverted()
+    bpy.context.view_layer.update()
+
+    for rel in float_rels:
+        subj_id = rel.get('subject')
+        tgt_id = rel.get('target')
+        anchor = anchors.get(subj_id)
+        subj_meshes = meshes_by_id.get(subj_id) or []
+        tgt_meshes = meshes_by_id.get(tgt_id) or []
+        if anchor is None or not subj_meshes or not tgt_meshes:
+            continue
+
+        # Compute fluid surface elevation in logical +Y-up coordinates.
+        tgt_node = by_id.get(tgt_id)
+        if tgt_node and tgt_node.get('bounds'):
+            surface_y = max(
+                float(v['base'][1]) + float(v['size'][1])
+                for v in tgt_node['bounds']
+                if v.get('kind') != 'void'
+            )
+        elif tgt_node:
+            surface_y = float(tgt_node['base'][1]) + float(tgt_node['size'][1])
+        else:
+            surface_y = 0.0
+
+        # Collect subject vertices in anchor-local logical (+Y-up) space.
+        anchor_inv = anchor.matrix_world.inverted()
+        local_pts = []
+        world_ys = []
+        for mobj in subj_meshes:
+            m_to_anchor = anchor_inv @ mobj.matrix_world
+            m_to_logical = axis_inv @ mobj.matrix_world
+            for v in mobj.data.vertices:
+                lp = m_to_anchor @ v.co
+                wy = (m_to_logical @ v.co).y
+                local_pts.append((lp, wy))
+                world_ys.append(wy)
+        if len(local_pts) < 4:
+            continue
+
+        min_wy = min(world_ys)
+        # Only carve when the vessel actually dips below the fluid surface.
+        if min_wy >= surface_y - 0.005:
+            continue
+
+        # Restrict cutter footprint to the submerged + lower-hull band (ignore high masts/oars/canopies).
+        hull_cap_wy = max(surface_y + 0.30, min_wy + 0.55)
+        band_pts = [lp for lp, wy in local_pts if wy <= hull_cap_wy]
+        if len(band_pts) < 4:
+            band_pts = [lp for lp, _ in local_pts]
+
+        xs = [p.x for p in band_pts]
+        ys = [p.y for p in band_pts]
+        zs = [p.z for p in band_pts]
+        cx = 0.5 * (min(xs) + max(xs))
+        cz = 0.5 * (min(zs) + max(zs))
+        span_x = max(1e-3, max(xs) - min(xs))
+        span_z = max(1e-3, max(zs) - min(zs))
+        # Shrink slightly inward toward hull centerline so outer hull keeps seamless contact with water.
+        inset_x = min(0.06, max(0.015, span_x * 0.05))
+        inset_z = min(0.06, max(0.015, span_z * 0.03))
+        scale_x = max(0.70, (span_x - 2.0 * inset_x) / span_x)
+        scale_z = max(0.75, (span_z - 2.0 * inset_z) / span_z)
+
+        # Anchor-local Y offset corresponding to fluid surface + clearance above & below keel.
+        y_shift = surface_y - min_wy
+        y_bot = min(ys) - 0.04
+        y_top = min(ys) + y_shift + 0.18
+
+        bm = bmesh.new()
+        for p in band_pts:
+            sx = cx + (p.x - cx) * scale_x
+            sz = cz + (p.z - cz) * scale_z
+            bm.verts.new(Vector((sx, y_bot, sz)))
+            bm.verts.new(Vector((sx, y_top, sz)))
+        bm.verts.ensure_lookup_table()
+        try:
+            res = bmesh.ops.convex_hull(bm, input=bm.verts[:])
+            keep = set(res['geom'])
+            for f in list(bm.faces):
+                if f not in keep:
+                    bm.faces.remove(f)
+            for e in list(bm.edges):
+                if e not in keep:
+                    bm.edges.remove(e)
+            for v in list(bm.verts):
+                if v not in keep:
+                    bm.verts.remove(v)
+            if len(bm.faces) < 4:
+                bm.free()
+                continue
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+            cmesh = bpy.data.meshes.new(f'CoWorld_FloatCutter_{subj_id}_Mesh')
+            bm.to_mesh(cmesh)
+            cmesh.update()
+        finally:
+            bm.free()
+
+        cobj = bpy.data.objects.new(f'CoWorld_FloatCutter_{subj_id}', cmesh)
+        cobj.parent = anchor
+        cobj['coworld_backdrop'] = True
+        cobj.hide_render = True
+        cobj.hide_viewport = True
+        col.objects.link(cobj)
+
+        for tobj in tgt_meshes:
+            mod = tobj.modifiers.new(f'CoWorld_FloatCut_{subj_id}', 'BOOLEAN')
+            mod.operation = 'DIFFERENCE'
+            mod.object = cobj
+            for solver in ('FLOAT', 'EXACT'):
+                try:
+                    mod.solver = solver
+                    break
+                except Exception:
+                    continue
+
+
 def build_scene(scene):
     root = Path(__file__).parent
     sys.path.insert(0, str(root))
@@ -388,6 +532,8 @@ def build_scene(scene):
         for frame, pt in zip(path['frames'], path['points']):
             anchor.location = Vector(pt)
             key(anchor, 'location', frame)
+    scene.frame_set(1)
+    _apply_float_cutouts(scene, data, anchors)
     for index, path in enumerate(data['cameras']):
         camera = bpy.data.objects.new('Shot', bpy.data.cameras.new('Lens'))
         camera['track'] = index
