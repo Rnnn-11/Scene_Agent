@@ -829,6 +829,17 @@ def _selected_reference(receipt: ReferenceReceipt | None) -> tuple[GuidanceResul
     try:
         path = Path(receipt.artifact_paths[0])
         if receipt.requested_modality == 'image':
+            # Image receipts retain rejected attempts for auditing. Only the selected
+            # bundle has both files bound by the receipt, including on cached replay.
+            if len(receipt.artifact_paths) > 1:
+                matches = [
+                    folder for folder in map(Path, receipt.artifact_paths)
+                    if str(folder / 'target.png') in receipt.artifact_hashes
+                    and str(folder / 'guidance-result.json') in receipt.artifact_hashes
+                ]
+                if len(matches) != 1:
+                    raise ValueError('missing or ambiguous image bundle binding')
+                path = matches[0]
             result = load_guidance_result(path)
             target = path / 'target.png'
             if (result is None or not result.admitted or Path(result.bundle_dir).resolve() != path.resolve()

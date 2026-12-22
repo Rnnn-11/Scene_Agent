@@ -28,9 +28,9 @@ from coworld.scene_records import Acceptance, Region, ScenePlan
 from coworld.v5.evidence import classify_judge_views, judge_final, verify_final_evidence
 from coworld.v5.inspector import verify_rendered_frame
 from coworld.v5.paired_q import policy_for_arm
-from coworld.v5.pipeline import _store
+from coworld.v5.pipeline import _selected_reference, _store
 from coworld.v5.protocol_align import SCENE_V2_WEIGHTS, load_scene_v2_defect_ids
-from coworld.workspace import digest, filehash, write
+from coworld.workspace import Failure, digest, filehash, write
 from coworld.world.ir import ParametricStyle, Prototype, RecursiveNode, TerrainProfile, WorldIR
 from coworld.world.lookdev import lookdev_from_intent
 from coworld.world.style import StyleBible
@@ -356,9 +356,9 @@ def test_p0_4_hero_refine_tolerates_float32_motion_noise_and_separates_causes(tm
     assert 'environment_changed' in bad_env.gate_errors
 
 
-def test_p0_5_router_internal_retry_accounting_and_judge_view_roles(tmp_path):
-    """P0-5: Internal visual_guide repairs reconcile in ReferenceRouter; judge_final separates authored vs inspection views."""
-    # 1. Internal repair execution accounting in ReferenceRouter
+@pytest.mark.parametrize('repairs', [1, 2])
+def test_p0_5_router_internal_retry_accounting_and_replay(tmp_path, repairs):
+    """Keep rejected attempts auditable but select only the admitted repair."""
     src = tmp_path / 'src.png'
     im = Image.new('RGB', (256, 192), (120, 150, 190))
     ImageDraw.Draw(im).rectangle([40, 40, 210, 160], fill=(170, 120, 90))
@@ -373,8 +373,8 @@ def test_p0_5_router_internal_retry_accounting_and_judge_view_roles(tmp_path):
 
         def edit(self, *, image, prompt, out, steps=None, seed=0, extra_images=()):
             daemon_calls['n'] += 1
-            if daemon_calls['n'] == 1:
-                # First call returns collapsed flat gray -> triggers internal repair!
+            if daemon_calls['n'] <= repairs:
+                # A collapsed image triggers an internal repair.
                 Image.new('RGB', (256, 192), (128, 128, 128)).save(out)
             else:
                 shutil.copyfile(image, out)
@@ -404,18 +404,49 @@ def test_p0_5_router_internal_retry_accounting_and_judge_view_roles(tmp_path):
             'backend_executions': g.generation_metrics['backend_executions'],
             'outcome': 'adopted' if g.admitted else 'rejected',
             'artifact_paths': g.generation_metrics['attempt_dirs'],
+            'artifact_hashes': {
+                str(path): filehash(path)
+                for path in (Path(g.bundle_dir) / 'target.png', Path(g.bundle_dir) / 'guidance-result.json')
+            },
         }
 
     rcpt = router.request_design_reference(req, readiness=readiness, image_executor=img_exec)
     tel = router.telemetry()
-    assert daemon_calls['n'] == 2
-    assert rcpt.backend_retries == 1 and rcpt.backend_executions == 2
+    assert daemon_calls['n'] == repairs + 1
+    assert rcpt.backend_retries == repairs and rcpt.backend_executions == repairs + 1
     assert tel['backend_calls'] == 1
-    assert tel['backend_retries'] == 1
-    assert tel['total_backend_executions'] == 2
-    assert len(rcpt.artifact_paths) == 2
+    assert tel['backend_retries'] == repairs
+    assert tel['total_backend_executions'] == repairs + 1
+    assert len(rcpt.artifact_paths) == repairs + 1
 
-    # 2. judge_final view_roles separation + verify_final_evidence round-trip
+    # Both initial use and replay must select the exact hash-bound repair.
+    chosen = tmp_path / f'ref_out-repair-{repairs}'
+    assert Path(_selected_reference(rcpt)[0].bundle_dir) == chosen
+    restarted = ReferenceRouter(run_dir=tmp_path / 'router', policy=policy_for_arm('Q3'))
+    replay = restarted.request_design_reference(
+        req, readiness=readiness, image_executor=lambda _: pytest.fail('unexpected regeneration')
+    )
+    assert replay == rcpt and len(restarted.receipts) == 1
+    reordered = [*replay.artifact_paths[1:], replay.artifact_paths[0]]
+    assert Path(_selected_reference(replay.model_copy(update={'artifact_paths': reordered}))[0].bundle_dir) == chosen
+    original = tmp_path / 'ref_out'
+    ambiguous = dict(replay.artifact_hashes)
+    for p in (original / 'target.png', original / 'guidance-result.json'):
+        ambiguous[str(p)] = filehash(p)
+    for hashes in ({}, ambiguous):
+        with pytest.raises(Failure, match='invalid reference'):
+            _selected_reference(replay.model_copy(update={'artifact_hashes': hashes}))
+    with (chosen / 'guidance-result.json').open('a') as stream:
+        stream.write(' ')
+    with pytest.raises(Failure, match='artifact checksum mismatch'):
+        _selected_reference(replay)
+    (chosen / 'target.png').unlink()
+    with pytest.raises(Failure, match='invalid reference'):
+        _selected_reference(replay)
+
+
+def test_p0_5_judge_view_roles(tmp_path):
+    """Separate authored and inspection views through the final evidence round-trip."""
     case = load_case('scn_easy_japanese_garden')
     run = tmp_path / 'judge_run'
     write(run / 'case.json', case)
