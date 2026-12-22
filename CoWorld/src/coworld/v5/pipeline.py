@@ -78,6 +78,7 @@ from .evidence import (
 )
 from .extensions import ResolvedExtensionConfig, resolve_extension_config
 from .inspector import verify_rendered_frame
+from .media_camera import plan_and_render_image_camera, plan_and_verify_video_trajectory
 from .paired_q import (
     PairedQLimits,
     audit_holdout_isolation,
@@ -92,11 +93,12 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': '58e4648f8d8cc1947961a99a25242cb12af98083eb418bcd1e485c890a40a5ed',
+    'v5_runner.py': 'dc2b90ca963f2f5a725b747add855054facef8560e7f3e8e379b7a5983a0ac9d',
     'v5_scene.py': '427f89159cbf8b9d17179eb2001b75b62465507744e4bd50252468f341c344b3',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
 }
 
+_MEDIA_CAM_PRIOR_V5_RUNNER_SHA = '58e4648f8d8cc1947961a99a25242cb12af98083eb418bcd1e485c890a40a5ed'
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
 _SIG_CANON_PRIOR_V5_RUNNER_SHA = '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8'
 _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA = '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24'
@@ -109,6 +111,8 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last runner before skip_masks/denoise/subframe capture upgrade.
+    {'v5_runner.py': _MEDIA_CAM_PRIOR_V5_RUNNER_SHA},
     # Last runner before canonical open-shell signature fix.
     {'v5_runner.py': _SIG_CANON_PRIOR_V5_RUNNER_SHA},
     # Last scene builder before dynamic floats_on interior water cutout.
@@ -344,10 +348,24 @@ def _render_and_encode_structure_video(
     ir: WorldIR,
     out_dir: Path,
     target_node_id: str | None = None,
+    target_region: str | None = None,
+    purpose: str = 'WM1',
+    prompt_text: str = '',
+    issues: list[str] | None = None,
+    existing_views: dict[str, str] | None = None,
+    locked_start_camera: dict[str, Any] | None = None,
+    plan: Any = None,
+    plan_fn: Callable | None = None,
+    review_fn: Callable | None = None,
     num_frames: int = 4,
     fps: int = 8,
+    width: int | None = None,
+    height: int | None = None,
+    samples: int | None = None,
+    denoise: bool = False,
+    crf: int = 16,
 ) -> tuple[Path, list[str], dict[str, Any]]:
-    """Render sequential Blender trajectory frames and encode a real H.264 MP4 validated by ffprobe."""
+    """Plan/verify trajectory, render mask-free denoised Blender frames, and encode ffprobe-verified H.264 MP4."""
     ffmpeg_bin = shutil.which('ffmpeg')
     ffprobe_bin = shutil.which('ffprobe')
     if not ffmpeg_bin or not ffprobe_bin:
@@ -355,46 +373,50 @@ def _render_and_encode_structure_video(
 
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    leaves = [n for n in ir.nodes if n.authoring_mode != 'group']
-    focus_node = next((n for n in leaves if n.id == target_node_id), None) if target_node_id else None
-    if focus_node is not None:
-        sz = focus_node.effective_size()
-        cx, cy, cz = focus_node.base[0], focus_node.base[1] + sz[1] * 0.5, focus_node.base[2]
-        radius = max(2.8, max(sz) * 2.2)
-    else:
-        xs = [n.base[0] for n in leaves] or [0.0]
-        ys = [n.base[1] + n.effective_size()[1] * 0.5 for n in leaves] or [1.2]
-        zs = [n.base[2] for n in leaves] or [0.0]
-        cx = 0.5 * (min(xs) + max(xs))
-        cy = max(1.0, sum(ys) / len(ys))
-        cz = 0.5 * (min(zs) + max(zs))
-        span = max(max(xs) - min(xs), max(zs) - min(zs), 4.0)
-        radius = max(5.5, span * 1.4)
+    eff_w = int(width) if width is not None else int(getattr(backend, 'cfg', {}).get('size', [256, 192])[0])
+    eff_h = int(height) if height is not None else int(getattr(backend, 'cfg', {}).get('size', [256, 192])[1])
+    traj_cams, subframes, traj_plan = plan_and_verify_video_trajectory(
+        backend=backend,
+        ws=ws,
+        ir=ir,
+        out_dir=out,
+        purpose=purpose,
+        prompt_text=prompt_text,
+        target_node_id=target_node_id,
+        target_region=target_region,
+        issues=issues,
+        existing_views=existing_views,
+        locked_start_camera=locked_start_camera,
+        plan=plan,
+        num_frames=num_frames,
+        fps=fps,
+        width=eff_w,
+        height=eff_h,
+        plan_fn=plan_fn,
+        review_fn=review_fn,
+        enable_visual_review=True,
+    )
 
-    traj_cams: list[CameraSpec] = []
-    for idx in range(num_frames):
-        ang = math.radians(-35.0 + (70.0 * idx / max(1, num_frames - 1)))
-        px = cx + math.sin(ang) * radius
-        pz = cz + math.cos(ang) * radius
-        py = cy + radius * 0.35
-        traj_cams.append(
-            CameraSpec(
-                name=f'traj_{idx:03d}',
-                position=[round(px, 4), round(py, 4), round(pz, 4)],
-                target=[round(cx, 4), round(cy, 4), round(cz, 4)],
-                fov=48.0,
-                frame=idx + 1,
-                role='hero_front' if target_node_id else 'overview',
-            )
-        )
-
-    # Bound Blender worker time and per-process RGB/mask memory for full H3 clips.
+    # Bound Blender worker time and per-process RGB memory for full H3 clips; skip unused ID mask pass.
     rgb_paths = {}
     for start in range(0, num_frames, 16):
         folder = out / 'structure-frames'
         if num_frames > 16:
             folder /= f'batch-{start:03d}'
-        cap = backend.capture_views_and_masks(ws, folder, ir=ir, cameras=traj_cams[start:start+16])
+        batch_cams = traj_cams[start : start + 16]
+        batch_subs = {c.name: subframes[c.name] for c in batch_cams if c.name in subframes}
+        cap = backend.capture_views_and_masks(
+            ws,
+            folder,
+            ir=ir,
+            cameras=batch_cams,
+            width=width,
+            height=height,
+            samples=samples,
+            skip_masks=True,
+            denoise=denoise,
+            subframes=batch_subs or None,
+        )
         rgb_paths.update(cap.rgb_paths)
     seq_dir = out / 'seq-frames'
     seq_dir.mkdir(parents=True, exist_ok=True)
@@ -414,9 +436,14 @@ def _render_and_encode_structure_video(
             str(fps),
             '-i',
             str(seq_dir / 'frame_%03d.png'),
-            '-frames:v', str(num_frames),
+            '-frames:v',
+            str(num_frames),
             '-c:v',
             'libx264',
+            '-preset',
+            'medium',
+            '-crf',
+            str(int(crf)),
             '-pix_fmt',
             'yuv420p',
             '-movflags',
@@ -457,25 +484,30 @@ def _render_and_encode_structure_video(
         raise Failure('video_verify_failed', 'no video stream in encoded mp4')
     st0 = streams[0]
     nb_frames = int(st0.get('nb_read_frames') or 0)
-    width = int(st0.get('width') or 0)
-    height = int(st0.get('height') or 0)
+    out_w = int(st0.get('width') or 0)
+    out_h = int(st0.get('height') or 0)
     duration_s = float(fmt.get('duration') or 0.0)
     fmt_name = str(fmt.get('format_name') or '')
-    if nb_frames != num_frames or width <= 0 or height <= 0 or duration_s <= 0.0 or 'mp4' not in fmt_name:
+    if nb_frames != num_frames or out_w <= 0 or out_h <= 0 or duration_s <= 0.0 or 'mp4' not in fmt_name:
         raise Failure(
             'video_verify_failed',
-            f'invalid encoded mp4: frames={nb_frames}/{num_frames}, {width}x{height}, dur={duration_s}, fmt={fmt_name}',
+            f'invalid encoded mp4: frames={nb_frames}/{num_frames}, {out_w}x{out_h}, dur={duration_s}, fmt={fmt_name}',
         )
     meta = {
         'mp4_path': str(mp4_path),
         'sha256': filehash(mp4_path),
         'nb_frames': nb_frames,
-        'width': width,
-        'height': height,
+        'width': out_w,
+        'height': out_h,
         'fps': fps,
         'duration_s': round(duration_s, 4),
         'codec_name': st0.get('codec_name'),
         'format_name': fmt_name,
+        'denoise': bool(denoise),
+        'skip_masks': True,
+        'crf': int(crf),
+        'trajectory_source': traj_plan.get('source'),
+        'trajectory_mode': (traj_plan.get('spec') or {}).get('mode'),
     }
     write(out / 'structure-video-meta.json', meta)
     return mp4_path, frame_paths, meta
@@ -628,6 +660,10 @@ class V5Drivers:
     lookdev_fn: Callable[..., Any] | None = None
     diagnose_fn: Callable[..., Any] | None = None
     joint_edit_fn: Callable[..., Any] | None = None
+    plan_video_trajectory_fn: Callable[..., Any] | None = None
+    review_video_trajectory_fn: Callable[..., Any] | None = None
+    plan_image_camera_fn: Callable[..., Any] | None = None
+    review_image_camera_fn: Callable[..., Any] | None = None
     video_adapter: Any = None
     world_model_guide: Any = None
     backend_cfg: dict | None = None
@@ -1743,6 +1779,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     visible_context: str,
                     refinement_focus: str,
                     seed: int,
+                    purpose: str = 'WM1',
+                    target_node_id: str | None = None,
+                    target_region: str | None = None,
+                    issues: list[str] | None = None,
+                    existing_views: dict[str, str] | None = None,
                 ):
                     def _exec(req: ReferenceRequest) -> dict[str, Any]:
                         if daemon is None:
@@ -1750,23 +1791,57 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         # P0-1: Always inject active diagnostic question, unknowns, and defects into generation focus,
                         # and isolate output dir & seed per request so active queries never collide with scheduled cache!
                         focus_parts = [refinement_focus.strip()]
+                        eff_issues = list(issues or [])
                         if req.trigger_kind == 'active' or req.concrete_defect:
                             if req.question:
                                 focus_parts.append(f'Active query: {req.question.strip()}')
                             if req.unknown:
                                 focus_parts.append(f'Target unknowns/defects: {", ".join(req.unknown)}')
+                                eff_issues.extend(u for u in req.unknown if u not in eff_issues)
                             if req.concrete_defect:
                                 focus_parts.append(f'Concrete defect to resolve: {req.concrete_defect.strip()}')
+                                if req.concrete_defect not in eff_issues:
+                                    eff_issues.append(req.concrete_defect)
                         effective_focus = ' '.join(p for p in focus_parts if p)
                         req_dest = dest_dir / req.request_id if req.trigger_kind == 'active' else dest_dir
                         req_seed = seed + (17 if req.trigger_kind == 'active' else 0)
+                        eff_src_img = source_image
+                        eff_src_mask = source_mask
+                        if drivers.plan_image_camera_fn is not None:
+                            real_qwen = not bool(getattr(daemon, 'mock', False))
+                            ctx_views = dict(existing_views or {})
+                            if source_image and 'default_view' not in ctx_views:
+                                ctx_views.setdefault('default_view', source_image)
+                            planned_rgb, planned_mask, _cam_rcpt = plan_and_render_image_camera(
+                                backend=backend,
+                                ws=Path(state.workspace),
+                                ir=ir,
+                                out_dir=req_dest,
+                                purpose=req.purpose or purpose,
+                                prompt_text=effective_focus,
+                                target_node_id=target_node_id,
+                                target_region=target_region,
+                                issues=eff_issues,
+                                existing_views=ctx_views,
+                                plan=plan,
+                                width=896 if real_qwen else 256,
+                                height=512 if real_qwen else 192,
+                                samples=12 if real_qwen else 4,
+                                denoise=real_qwen,
+                                plan_fn=drivers.plan_image_camera_fn,
+                                review_fn=drivers.review_image_camera_fn,
+                                enable_visual_review=True,
+                            )
+                            if planned_rgb:
+                                eff_src_img = planned_rgb
+                                eff_src_mask = planned_mask
                         g = run_visual_guidance(
                             daemon,
                             dest_dir=req_dest,
                             scope=scope,
                             target_id=target_id,
-                            source_image=source_image,
-                            source_mask=source_mask,
+                            source_image=eff_src_img,
+                            source_mask=eff_src_mask,
                             style_bible=ir.style_bible,
                             style_fallback=ir.style,
                             visible_context=visible_context,
@@ -1814,6 +1889,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     prompt_text: str,
                     first_frame: Path | None,
                     target_node_id: str | None = None,
+                    target_region: str | None = None,
+                    purpose: str = 'WM1',
+                    issues: list[str] | None = None,
+                    existing_views: dict[str, str] | None = None,
                 ):
                     def _exec(req: ReferenceRequest) -> dict[str, Any]:
                         if video_adapter is None:
@@ -1828,16 +1907,49 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                       and not video_adapter.cfg.mock)
                         if real_solar and exp_policy.group == 'E3' and first_frame is None:
                             raise Failure('missing_guidance', 'E3 requires an admitted first-frame anchor')
+                        use_ff = None if exp_policy.group == 'E2' else first_frame
+                        locked_start_cam = None
+                        if use_ff is not None:
+                            for cand in (
+                                Path(use_ff).parent / 'image-camera-plan.json',
+                                Path(use_ff).parent.parent / 'image-camera-plan.json',
+                            ):
+                                if cand.is_file():
+                                    cam_meta = read(cand)
+                                    if isinstance(cam_meta.get('camera'), dict):
+                                        locked_start_cam = cam_meta['camera']
+                                        break
+                        eff_issues = list(issues or [])
+                        if req.unknown:
+                            eff_issues.extend(u for u in req.unknown if u not in eff_issues)
+                        if req.concrete_defect and req.concrete_defect not in eff_issues:
+                            eff_issues.append(req.concrete_defect)
+                        ctx_views = dict(existing_views or {})
+                        if source_image and 'default_view' not in ctx_views:
+                            ctx_views.setdefault('default_view', source_image)
                         mp4_path, structure_frames, vid_meta = _render_and_encode_structure_video(
                             backend=backend,
                             ws=Path(state.workspace),
                             ir=ir,
                             out_dir=req_dest,
                             target_node_id=target_node_id,
+                            target_region=target_region,
+                            purpose=req.purpose or purpose,
+                            prompt_text=prompt_text,
+                            issues=eff_issues,
+                            existing_views=ctx_views,
+                            locked_start_camera=locked_start_cam,
+                            plan=plan,
+                            plan_fn=drivers.plan_video_trajectory_fn,
+                            review_fn=drivers.review_video_trajectory_fn,
                             num_frames=158 if real_solar else 4,
                             fps=24 if real_solar else 8,
+                            width=672 if real_solar else None,
+                            height=384 if real_solar else None,
+                            samples=8 if real_solar else None,
+                            denoise=real_solar,
+                            crf=16,
                         )
-                        use_ff = None if exp_policy.group == 'E2' else first_frame
                         effective_prompt = (
                             f'{prompt_text} Focus: {req.question}. Defects: {", ".join(req.unknown)}.'
                             if req.trigger_kind == 'active'
@@ -1974,6 +2086,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     visible_context='Full scene',
                                     refinement_focus=prompt,
                                     seed=0,
+                                    purpose='WM1',
+                                    existing_views=dict(coarse.rgb_paths),
                                 )
                                 if control.allow_image
                                 else None,
@@ -1982,6 +2096,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     source_image=coarse.rgb_paths[main],
                                     prompt_text=prompt,
                                     first_frame=None,
+                                    purpose='WM1',
+                                    existing_views=dict(coarse.rgb_paths),
                                 )
                                 if control.allow_video
                                 else None,
@@ -2033,6 +2149,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         source_image=coarse.rgb_paths[main],
                                         prompt_text=prompt,
                                         first_frame=Path(anchor_png) if anchor_png else None,
+                                        purpose='WM1',
+                                        existing_views=dict(coarse.rgb_paths),
                                     ),
                                 )
                                 _, wm1_vid_ref = _selected_reference(wm1_vid_rcpt)
@@ -2183,6 +2301,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
                             else None
                         )
+                        hero_entry = qm.entries.get(pid) if qm else None
+                        hero_issues = list(hero_entry.unresolved_issues) if hero_entry else []
+                        hero_ctx_views: dict[str, str] = {'hero_front': front_img}
+                        if 'coarse' in state.checkpoints:
+                            for k_v, v_p in list(checked_cap('coarse').rgb_paths.items())[:3]:
+                                hero_ctx_views.setdefault(k_v, v_p)
                         img_exec = (
                             _make_routed_image_executor(
                                 dest_dir=ref_dir,
@@ -2193,6 +2317,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 visible_context=f'Hero prototype {pid} ({proto.category}) rendered in scene context with neighbors.',
                                 refinement_focus=f'{proto.brief}. Checks: {", ".join(proto.checks)}.',
                                 seed=seed,
+                                purpose='WM2',
+                                target_node_id=first_node.id,
+                                issues=hero_issues,
+                                existing_views=hero_ctx_views,
                             )
                             if control.allow_image
                             else None
@@ -2204,6 +2332,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 prompt_text=f'{proto.brief}. Style: {ir.style_bible.lighting if ir.style_bible else prompt}',
                                 first_frame=anchor_first_frame,
                                 target_node_id=first_node.id,
+                                purpose='WM2',
+                                issues=hero_issues,
+                                existing_views=hero_ctx_views,
                             )
                             if control.allow_video
                             else None
@@ -2294,9 +2425,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     video_executor=vid_exec,
                                 )
                         # 2. Active queries run ONLY in active (Q2) or hybrid (Q3/E1/E2/E3) policies.
-                        # Avoid firing a redundant second 24-minute single-GPU video generation on the exact
+                        # Avoid firing a redundant second 24-minute live single-GPU video generation on the exact
                         # same primary hero immediately after its scheduled WM2 video already succeeded.
-                        skip_dup_video = chosen_rcpt is not None and modality == 'video'
+                        real_solar_video = (
+                            isinstance(video_adapter, SingleGPUVideoAdapter)
+                            and video_adapter.cfg.backend == 'solar_single_gpu'
+                            and not video_adapter.cfg.mock
+                        )
+                        skip_dup_video = chosen_rcpt is not None and modality == 'video' and real_solar_video
                         if exp_policy.query_policy in ('active', 'hybrid') and not skip_dup_video:
                             entry = qm.entries.get(pid) if qm else None
                             issues = list(entry.unresolved_issues) if entry else []
@@ -2461,6 +2597,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if (ir.style_bible and ir.style_bible.anchor_ref and Path(ir.style_bible.anchor_ref).is_file())
                             else None
                         )
+                        reg_ctx_views: dict[str, str] = {'region_view': main_img}
+                        if 'coarse' in state.checkpoints:
+                            for k_v, v_p in list(checked_cap('coarse').rgb_paths.items())[:3]:
+                                reg_ctx_views.setdefault(k_v, v_p)
                         img_exec = (
                             _make_routed_image_executor(
                                 dest_dir=ref_dir,
@@ -2471,6 +2611,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 visible_context=f'Region {rid} rendered in full scene lighting.',
                                 refinement_focus=f'Resolve concrete defects ({concrete_defect}) inside region {rid}.',
                                 seed=seed,
+                                purpose='WM3',
+                                target_region=rid,
+                                issues=issues,
+                                existing_views=reg_ctx_views,
                             )
                             if control.allow_image
                             else None
@@ -2481,6 +2625,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 source_image=main_img,
                                 prompt_text=f'Region {rid} polish: {concrete_defect}',
                                 first_frame=anchor_first_frame,
+                                target_region=rid,
+                                purpose='WM3',
+                                issues=issues,
+                                existing_views=reg_ctx_views,
                             )
                             if control.allow_video
                             else None

@@ -570,12 +570,21 @@ def capture(req):
     width = int(req.get('width', 256))
     height = int(req.get('height', 192))
     samples = int(req.get('samples', 8))
+    skip_masks = bool(req.get('skip_masks', False))
+    denoise = bool(req.get('denoise', False))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
     scene.cycles.samples = samples
+    if hasattr(scene.cycles, 'use_denoising'):
+        scene.cycles.use_denoising = denoise
+        if denoise and hasattr(scene.cycles, 'denoiser'):
+            try:
+                scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+            except Exception:
+                pass
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
@@ -592,7 +601,11 @@ def capture(req):
     tracks = {obj['track']: obj for obj in scene.objects if 'track' in obj}
 
     def select(cam):
-        scene.frame_set(cam['frame'])
+        subframe = float(cam.get('subframe', 0.0) or 0.0)
+        if subframe > 0.0:
+            scene.frame_set(int(cam['frame']), subframe=subframe)
+        else:
+            scene.frame_set(int(cam['frame']))
         if cam.get('track') is None:
             scene.camera = cam_obj
             _point_camera(cam_obj, cam['position'], cam['target'], cam['fov'])
@@ -610,6 +623,15 @@ def capture(req):
         scene.render.filepath = str(rgb_file)
         bpy.ops.render.render(write_still=True)
         rgb_paths[cam['name']] = str(rgb_file)
+
+    if skip_masks:
+        return dict(
+            rgb_paths=rgb_paths,
+            mask_paths={},
+            id_palette={},
+            owners={},
+            temporal=temporal,
+        )
 
     # Instance mask pass: flat emission ID colors with zero bounces & Raw color management.
     scene.render.use_compositing = False
@@ -797,9 +819,14 @@ def precheck(req):
 
     for cam in cameras_req:
         frame = int(cam.get('frame', 1))
-        if frame not in frame_cache:
+        subframe = float(cam.get('subframe', 0.0) or 0.0)
+        fkey = (frame, round(subframe, 4))
+        if fkey not in frame_cache:
             t0 = time.perf_counter()
-            scene.frame_set(frame)
+            if subframe > 0.0:
+                scene.frame_set(frame, subframe=subframe)
+            else:
+                scene.frame_set(frame)
             graph = bpy.context.evaluated_depsgraph_get()
             eval_ms += (time.perf_counter() - t0) * 1000.0
             t1 = time.perf_counter()
@@ -812,15 +839,18 @@ def precheck(req):
                         entries.append(rec)
                         by_nid.setdefault(nid, []).append(rec)
             bvh_ms += (time.perf_counter() - t1) * 1000.0
-            frame_cache[frame] = (entries, by_nid)
-        entries, by_nid = frame_cache[frame]
+            frame_cache[fkey] = (entries, by_nid)
+        entries, by_nid = frame_cache[fkey]
 
         tc0 = time.perf_counter()
         formal = bool(cam.get('formal')) or cam.get('track') is not None
         clip_start = float(cam.get('clip_start', req.get('clip_start', 0.10)))
         if cam.get('track') is not None and cam['track'] in tracks:
             cobj = tracks[cam['track']]
-            scene.frame_set(frame)
+            if subframe > 0.0:
+                scene.frame_set(frame, subframe=subframe)
+            else:
+                scene.frame_set(frame)
             pos_w = cobj.matrix_world.translation.copy()
             forward = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
             up_v = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 1.0, 0.0))).normalized()

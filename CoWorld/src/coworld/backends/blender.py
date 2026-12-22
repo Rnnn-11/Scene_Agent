@@ -352,7 +352,8 @@ class BlenderNativeBackend:
                     raise Failure('blender_failed', 'missing scene.blend')
                 shutil.copyfile(blend, ws / 'scene.blend')
             if action == 'capture':
-                for kind in ('rgb', 'mask'):
+                kinds = ('rgb',) if (request or {}).get('skip_masks') else ('rgb', 'mask')
+                for kind in kinds:
                     for cam in request['cameras']:
                         name = cam['name']
                         rel = f'{name}_{kind}.png'
@@ -571,6 +572,9 @@ class BlenderNativeBackend:
         height=None,
         samples=None,
         clip_start: float = 0.10,
+        skip_masks: bool = False,
+        denoise: bool = False,
+        subframes: dict[str, float] | None = None,
     ):
         ws, out = Path(workspace), Path(out_dir).resolve()
         self._require_blender()
@@ -600,12 +604,20 @@ class BlenderNativeBackend:
         if not cams or len({c.name for c in cams}) != len(cams):
             raise Failure('invalid_capture', 'empty or duplicate cameras')
         size = self.cfg.get('size', [256, 192])
+        cam_payload = []
+        for c in cams:
+            item = c.model_dump()
+            if subframes and c.name in subframes:
+                item['subframe'] = float(subframes[c.name])
+            cam_payload.append(item)
         req = dict(
-            cameras=[c.model_dump() for c in cams],
+            cameras=cam_payload,
             width=width or size[0],
             height=height or size[1],
             samples=samples or self.cfg.get('samples', 6),
             clip_start=float(clip_start),
+            skip_masks=bool(skip_masks),
+            denoise=bool(denoise),
         )
         write(out / 'capture-request.json', req)
         data = self._worker('capture', ws, out, req)
@@ -613,17 +625,22 @@ class BlenderNativeBackend:
             actual = data['temporal'][cam.name]
             if cam.track is not None:
                 cam.position = actual['position']
-        coverage = _compute_mask_coverage(data['mask_paths'], data['id_palette'], data['owners'])
-        if set(coverage) != set(meta['expected_nodes']) or not any(
-            c['pixels'] for c in coverage.values()
-        ):
-            raise Failure('invalid_capture', 'missing objects or entirely empty masks')
+        if skip_masks:
+            coverage = {}
+            mask_paths = {}
+        else:
+            coverage = _compute_mask_coverage(data['mask_paths'], data['id_palette'], data['owners'])
+            if set(coverage) != set(meta['expected_nodes']) or not any(
+                c['pixels'] for c in coverage.values()
+            ):
+                raise Failure('invalid_capture', 'missing objects or entirely empty masks')
+            mask_paths = data['mask_paths']
         bundle = CaptureBundle(
             backend='blender',
             capture_mode=mode,
             cameras=cams,
             rgb_paths=data['rgb_paths'],
-            mask_paths=data['mask_paths'],
+            mask_paths=mask_paths,
             coverage=coverage,
             temporal=data['temporal'],
             out_dir=str(out),
@@ -641,6 +658,9 @@ class BlenderNativeBackend:
         width: int = 256,
         height: int = 192,
         clip_start: float = 0.10,
+        check_near_occlusion: bool = False,
+        interior: bool = False,
+        near_occlusion_dist_m: float | None = None,
     ) -> dict:
         """Run deterministic 0-LLM BVH camera precheck in Blender BEFORE invoking Cycles."""
         ws, out = Path(workspace), Path(out_dir).resolve()
@@ -653,7 +673,11 @@ class BlenderNativeBackend:
             width=int(width),
             height=int(height),
             clip_start=float(clip_start),
+            check_near_occlusion=bool(check_near_occlusion),
+            interior=bool(interior),
         )
+        if near_occlusion_dist_m is not None:
+            req['near_occlusion_dist_m'] = float(near_occlusion_dist_m)
         write(out / 'precheck-request.json', req)
         return self._worker('precheck', ws, out, req)
 

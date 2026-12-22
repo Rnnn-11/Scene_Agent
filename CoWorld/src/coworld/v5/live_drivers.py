@@ -21,6 +21,12 @@ from .evidence import SceneV2Verdict, Verdict, validate_verdict
 from . import layout as procedural
 from . import path_patch
 from .local_patch import PlanPatch, apply_patch, patch_context
+from .media_camera import (
+    StillCameraReview,
+    StillCameraSpec,
+    VideoTrajectoryReview,
+    VideoTrajectorySpec,
+)
 from .pipeline import V5Drivers
 from .visual_calls import (
     SplitComparison,
@@ -1091,6 +1097,42 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             joint_verifier=_verify_four_distinct,
         )
 
+    def plan_video_trajectory(context: dict[str, Any], images: list[str]) -> VideoTrajectorySpec:
+        if images:
+            _record_visual_consumption(
+                run,
+                stage='v5_video_camera',
+                attachments=[{'role': f'scene_view:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(images)],
+            )
+        return call('v5_video_camera', context, VideoTrajectorySpec, images=images)
+
+    def review_video_trajectory(context: dict[str, Any], images: list[str]) -> VideoTrajectoryReview:
+        if images:
+            _record_visual_consumption(
+                run,
+                stage='v5_video_camera_review',
+                attachments=[{'role': f'traj_preview:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(images)],
+            )
+        return call('v5_video_camera_review', context, VideoTrajectoryReview, images=images, once=True)
+
+    def plan_image_camera(context: dict[str, Any], images: list[str]) -> StillCameraSpec:
+        if images:
+            _record_visual_consumption(
+                run,
+                stage='v5_image_camera',
+                attachments=[{'role': f'scene_view:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(images)],
+            )
+        return call('v5_image_camera', context, StillCameraSpec, images=images)
+
+    def review_image_camera(context: dict[str, Any], images: list[str]) -> StillCameraReview:
+        if images:
+            _record_visual_consumption(
+                run,
+                stage='v5_image_camera_review',
+                attachments=[{'role': f'still_preview:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(images)],
+            )
+        return call('v5_image_camera_review', context, StillCameraReview, images=images, once=True)
+
     return V5Drivers(
         intent_fn=intent,
         plan_fn=plan,
@@ -1109,4 +1151,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         active_query_fn=active_query,
         diagnose_fn=diagnose,
         joint_edit_fn=joint_edit,
+        plan_video_trajectory_fn=plan_video_trajectory,
+        review_video_trajectory_fn=review_video_trajectory,
+        plan_image_camera_fn=plan_image_camera,
+        review_image_camera_fn=review_image_camera,
     )
