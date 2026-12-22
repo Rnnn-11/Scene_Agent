@@ -42,6 +42,9 @@ class CameraPrecheckResult(Strict):
     transparent_ratio: float | None = None
     projected_px: list[float] | None = None
     human_scale_clearance_warning: bool = False
+    near_occlusion_ratio: float | None = None
+    near_occluders: list[str] = Field(default_factory=list)
+    foreground_occlusion_warning: bool = False
 
 
 class PostRenderCheck(Strict):

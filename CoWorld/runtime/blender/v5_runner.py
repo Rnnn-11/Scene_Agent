@@ -966,6 +966,49 @@ def precheck(req):
                 elif visible == 0:
                     reasons.append('target_occluded')
 
+        # 4. Near-field foreground occlusion probe for authored/formal cameras (detects posts/parapets blocking the lens).
+        near_occlusion_ratio = None
+        near_occluders = []
+        foreground_occlusion_warning = False
+        if (formal and target_nid is None) or req.get('check_near_occlusion'):
+            tan_half_x = math.tan(fov_rad * 0.5)
+            tan_half_y = tan_half_x / aspect
+            near_thresh = float(req.get('near_occlusion_dist_m', 0.65 if req.get('interior') else 1.8))
+            cam_floor_y = logical(pos_w).y - 1.2
+            occ_counts = {}
+            near_hits = 0
+            grid = (-0.70, -0.35, 0.0, 0.35, 0.70)
+            for sy_ndc in grid:
+                for sx_ndc in grid:
+                    rdir = (
+                        forward
+                        + right_v * (sx_ndc * tan_half_x)
+                        + up_v * (sy_ndc * tan_half_y)
+                    ).normalized()
+                    best_d = math.inf
+                    best_rec = None
+                    best_hit = None
+                    for rec in entries:
+                        if rec['transparent']:
+                            continue
+                        hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, near_thresh)
+                        if hloc is not None and hdist > clip_start and hdist < best_d:
+                            best_d = hdist
+                            best_rec = rec
+                            best_hit = hloc
+                    if best_rec is not None and best_hit is not None and logical(best_hit).y > cam_floor_y:
+                        near_hits += 1
+                        occ_counts[best_rec['nid']] = occ_counts.get(best_rec['nid'], 0) + 1
+            near_occlusion_ratio = round(near_hits / float(len(grid) * len(grid)), 4)
+            near_occluders = [
+                k for k, _ in sorted(occ_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            ]
+            if near_occlusion_ratio >= 0.32 and near_occluders:
+                foreground_occlusion_warning = True
+                uncertain_reasons.append(
+                    f'foreground_near_occlusion:{near_occluders[0]}({near_occlusion_ratio:.2f})'
+                )
+
         if reasons:
             status = 'invalid'
         elif uncertain_reasons:
@@ -990,6 +1033,9 @@ def precheck(req):
                 transparent_ratio=transparent_ratio,
                 projected_px=projected_px,
                 human_scale_clearance_warning=bool(math.isfinite(nearest_dist) and nearest_dist < 0.35),
+                near_occlusion_ratio=near_occlusion_ratio,
+                near_occluders=near_occluders,
+                foreground_occlusion_warning=foreground_occlusion_warning,
             )
         )
 

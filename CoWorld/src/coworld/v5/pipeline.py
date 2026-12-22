@@ -92,12 +92,13 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': 'e842b8a171ac21d9daa6ff681a48ffe61ad05cf44b9b78bd99d649308698ba00',
+    'v5_runner.py': '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8',
     'v5_scene.py': '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
 }
 
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
+_P1_PRIOR_V5_RUNNER_SHA = 'e842b8a171ac21d9daa6ff681a48ffe61ad05cf44b9b78bd99d649308698ba00'
 _P0_PRIOR_V5_RUNNER_SHA = '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5'
 _P0_PRIOR_V5_SCENE_SHA = '5024e02f450da7654d7cc730759647ea2da85d8436b79e180cd5a539883a7ccf'
 _P0_PRIOR_V5_FINAL_SHA = '7840fbd288a66bd95c67ad9ff591c5b024b32d2d3882981908fcac29b0f79663'
@@ -106,6 +107,8 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last runner before P1 authored-camera near-field occlusion precheck.
+    {'v5_runner.py': _P1_PRIOR_V5_RUNNER_SHA},
     # Last manifest before P0 outdoor horizon backdrop + view_roles judge prompt update.
     {
         'v5_runner.py': _P0_PRIOR_V5_RUNNER_SHA,
@@ -1041,6 +1044,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             run_dir=run,
             policy=exp_policy,
             scheduled_manifest=paired_limits.scheduled_manifest,
+            max_video_requests=paired_limits.max_video_requests,
             research_mode=True,
             allow_silent_backend_switch=False,
         )
@@ -1179,8 +1183,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             if is_paired_arm:
                 used_repairs = len(state.refinement_outcomes)
                 used_commits = sum(1 for o in state.refinement_outcomes if o.get('accepted'))
+                stage_reserve = paired_limits.reserved_repair_rounds_after(
+                    state.current_stage, is_adaptive=name.startswith('adaptive-')
+                )
+                effective_repair_limit = max(1, paired_limits.max_repair_rounds - stage_reserve)
                 if (
-                    used_repairs >= paired_limits.max_repair_rounds
+                    used_repairs >= effective_repair_limit
                     or used_commits >= paired_limits.max_candidate_commits
                 ):
                     return
@@ -1518,6 +1526,23 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     ),
                 )
                 coarse = coarse_holder['cap']
+                # P1-2: Run deterministic 0-LLM near-field foreground occlusion precheck on formal authored shots.
+                if hasattr(backend, 'precheck_cameras'):
+                    formal_specs = [
+                        dict(c.model_dump(), formal=True)
+                        for c in coarse.cameras
+                        if c.track is not None or c.name.startswith('shot_')
+                    ]
+                    if formal_specs:
+                        authored_pc = backend.precheck_cameras(
+                            Path(state.workspace),
+                            run / 'stage2/authored-camera-precheck',
+                            ir=ir,
+                            camera_specs=formal_specs,
+                            width=max(256, cfg.blender_capture_size[0]),
+                            height=max(192, cfg.blender_capture_size[1]),
+                        )
+                        write(run / 'v531/authored-camera-precheck.json', authored_pc)
                 # Separate S3 neutral baseline export from S4 Lookdev freeze (P1-4):
                 # Export neutral S3_trial baseline BEFORE S4 Lookdev verification & freeze so
                 # forked arms inherit neutral S3 whitebox & run their own S4 Lookdev gate cleanly.
@@ -2536,9 +2561,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
                 if state.current_stage == 'stage4_hero':
                     if control.use_hero_refine and drivers.author_hero_fn:
-                        ids = receipt(
-                            'heroes',
-                            lambda: sorted(
+                        def _select_hero_queue():
+                            primary_ids = sorted(
                                 [
                                     p.id
                                     for p in ir.prototypes
@@ -2548,8 +2572,28 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     )
                                 ],
                                 key=lambda pid: (-qm.entries[pid].priority_score(), pid),
-                            ),
-                        )
+                            )
+                            # P1-1: Also allow visible below-target parametric prototypes with concrete issues
+                            # to enter the hero queue behind primary/promoted heroes so architectural/furniture
+                            # families are reachable when stage budget permits.
+                            extra_parametric = sorted(
+                                [
+                                    p.id
+                                    for p in ir.prototypes
+                                    if p.id in qm.entries
+                                    and p.id not in primary_ids
+                                    and p.authoring_mode == 'parametric'
+                                    and qm.entries[p.id].is_verified(qm.min_coverage)
+                                    and (
+                                        bool(qm.entries[p.id].unresolved_issues)
+                                        or (qm.entries[p.id].overall_score(qm.min_coverage) or 1.0) < cfg.target_score
+                                    )
+                                ],
+                                key=lambda pid: (-qm.entries[pid].priority_score(), pid),
+                            )
+                            return primary_ids + extra_parametric
+
+                        ids = receipt('heroes', _select_hero_queue)
                         for idx, pid in enumerate(ids):
                             hero('hero-' + pid, pid, idx + 1, is_primary=(idx == 0))
                     finish('stage5_region')

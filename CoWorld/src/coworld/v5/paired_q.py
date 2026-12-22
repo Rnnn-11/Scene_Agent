@@ -28,12 +28,25 @@ class PairedQLimits(Strict):
 
     profile_name: str = 'paired_q'
     max_inspection_rounds: int = Field(default=6, ge=1, le=64)
-    max_repair_rounds: int = Field(default=6, ge=1, le=64)
+    max_repair_rounds: int = Field(default=12, ge=1, le=64)
     max_candidate_commits: int = Field(default=12, ge=1, le=128)
     max_adaptive_rounds: int = Field(default=6, ge=1, le=64)
     max_capture_attempts: int = Field(default=2, ge=1, le=10)
     max_failed_repairs: int = Field(default=2, ge=1, le=10)
+    max_video_requests: int | None = Field(default=5, ge=1, le=32)
     scheduled_manifest: list[ScheduledQuerySpec] = Field(default_factory=list)
+
+    def reserved_repair_rounds_after(self, stage: str, *, is_adaptive: bool = False) -> int:
+        """Reserve downstream region/adaptive repair rounds so early heroes cannot starve later stages."""
+        if self.max_repair_rounds < 10:
+            return 0
+        region_res = max(2, self.max_repair_rounds // 4)
+        adaptive_res = max(2, self.max_repair_rounds // 6)
+        if stage in ('stage3_anchor', 'stage4_hero'):
+            return region_res + adaptive_res
+        if stage == 'stage5_region' and not is_adaptive:
+            return adaptive_res
+        return 0
 
     def limits_hash(self) -> str:
         payload = self.model_dump(exclude={'scheduled_manifest'})

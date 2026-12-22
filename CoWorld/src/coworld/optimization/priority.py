@@ -127,11 +127,25 @@ def rebalance_heroes(
             motion_importance=1.0 if (proto.authoring_mode == 'motion_code' or entry.is_motion) else 0.0,
         )
         score = score_post_coarse_priority(cand, weights=weights)
+        has_issue_defect = bool(entry.unresolved_issues) and (
+            (entry.overall_score(quality_map.min_coverage) or 0.0) < quality_map.target_score
+        )
+        has_concrete_defect = (
+            entry.visual_defect() >= 0.12
+            or entry.spatial_undercoverage() >= 0.4
+            or has_issue_defect
+        )
+        # Static well-covered parametric prototypes have 0 motion_importance and 0 spatial_undercoverage
+        # (0.25 of the post-coarse weight pool), so allow explicit below-target inspection defects
+        # to promote with a slightly relaxed threshold while clean prototypes stay parametric.
+        effective_threshold = (
+            max(0.32, promote_threshold - 0.10) if has_issue_defect else promote_threshold
+        )
         should_promote = (
             proto.authoring_mode == 'parametric'
             and entry.is_verified(quality_map.min_coverage)
-            and score >= promote_threshold
-            and (entry.visual_defect() >= 0.25 or entry.spatial_undercoverage() >= 0.4)
+            and score >= effective_threshold
+            and has_concrete_defect
         )
         rankings.append({
             'prototype_id': proto.id,
