@@ -78,7 +78,11 @@ from .evidence import (
 )
 from .extensions import ResolvedExtensionConfig, resolve_extension_config
 from .inspector import verify_rendered_frame
-from .media_camera import plan_and_render_image_camera, plan_and_verify_video_trajectory
+from .media_camera import (
+    build_positive_render_prompt,
+    plan_and_render_image_camera,
+    plan_and_verify_video_trajectory,
+)
 from .paired_q import (
     PairedQLimits,
     audit_holdout_isolation,
@@ -508,6 +512,7 @@ def _render_and_encode_structure_video(
         'crf': int(crf),
         'trajectory_source': traj_plan.get('source'),
         'trajectory_mode': (traj_plan.get('spec') or {}).get('mode'),
+        'render_prompt': traj_plan.get('render_prompt'),
     }
     write(out / 'structure-video-meta.json', meta)
     return mp4_path, frame_paths, meta
@@ -1835,6 +1840,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if planned_rgb:
                                 eff_src_img = planned_rgb
                                 eff_src_mask = planned_mask
+                            if isinstance(_cam_rcpt, dict) and (_cam_rcpt.get('render_prompt') or '').strip():
+                                effective_focus = str(_cam_rcpt['render_prompt']).strip()
                         g = run_visual_guidance(
                             daemon,
                             dest_dir=req_dest,
@@ -1951,9 +1958,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             crf=16,
                         )
                         effective_prompt = (
-                            f'{prompt_text} Focus: {req.question}. Defects: {", ".join(req.unknown)}.'
-                            if req.trigger_kind == 'active'
-                            else prompt_text
+                            (vid_meta.get('render_prompt') or '').strip()
+                            or build_positive_render_prompt(
+                                ir,
+                                purpose=req.purpose or purpose,
+                                scene_prompt=prompt_text,
+                                target_node_id=target_node_id,
+                                target_region=target_region,
+                                modality='video',
+                            )
                         )
                         vrcpt = video_adapter.generate(
                             structure_video=mp4_path,
@@ -2329,7 +2342,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             _make_routed_video_executor(
                                 dest_dir=ref_dir,
                                 source_image=front_img,
-                                prompt_text=f'{proto.brief}. Style: {ir.style_bible.lighting if ir.style_bible else prompt}',
+                                prompt_text=proto.brief,
                                 first_frame=anchor_first_frame,
                                 target_node_id=first_node.id,
                                 purpose='WM2',
@@ -2623,7 +2636,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             _make_routed_video_executor(
                                 dest_dir=ref_dir,
                                 source_image=main_img,
-                                prompt_text=f'Region {rid} polish: {concrete_defect}',
+                                prompt_text=prompt,
                                 first_frame=anchor_first_frame,
                                 target_region=rid,
                                 purpose='WM3',

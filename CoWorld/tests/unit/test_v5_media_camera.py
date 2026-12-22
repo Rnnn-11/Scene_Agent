@@ -11,6 +11,7 @@ from coworld.v5.media_camera import (
     StillCameraSpec,
     VideoTrajectoryReview,
     VideoTrajectorySpec,
+    build_positive_render_prompt,
     compile_video_trajectory,
     plan_and_render_image_camera,
     plan_and_verify_video_trajectory,
@@ -229,6 +230,10 @@ def test_video_llm_bvh_repair_3frame_review_and_hd_mask_free_encode(tmp_path: Pa
             revised_spec=VideoTrajectorySpec(
                 mode='attach_node',
                 rationale='Slightly elevated carrier ride looking toward east facade.',
+                render_prompt=(
+                    'Smooth first-person ride along the stone corridor in warm low apricot sunlight, '
+                    'revealing weathered limestone ashlar blocks, recessed mortar joints, and soft grounded shadows.'
+                ),
                 attach_node_id='carrier_01',
                 offset_forward_m=0.0,
                 offset_up_m=1.8,
@@ -274,8 +279,33 @@ def test_video_llm_bvh_repair_3frame_review_and_hd_mask_free_encode(tmp_path: Pa
     assert vid_meta['crf'] == 16
     assert vid_meta['trajectory_source'] == 'llm_revised'
     assert vid_meta['trajectory_mode'] == 'attach_node'
+    assert 'weathered limestone ashlar blocks' in (vid_meta.get('render_prompt') or '')
+    assert 'Defects:' not in (vid_meta.get('render_prompt') or '')
     # Verify skip_masks truly skipped writing any mask PNGs!
     assert list((out_dir / 'structure-frames').rglob('*_mask.png')) == []
+
+
+def test_positive_fallback_render_prompt_uses_lookdev_without_jargon():
+    _, ir = _scene_plan_and_ir()
+    ir_with_ld = ir.model_copy(
+        update={
+            'environment': {
+                'lookdev': {
+                    'lighting_intent': 'Low apricot sun grazes the carved limestone facades while cool skylight lifts shadows.'
+                }
+            }
+        }
+    )
+    p = build_positive_render_prompt(
+        ir_with_ld,
+        purpose='WM2',
+        target_node_id='east_facade',
+        modality='video',
+    )
+    assert 'Low apricot sun grazes' in p
+    assert 'Stone building block' in p
+    for banned in ('Style: None', 'Defects:', 'region_score_below_target', 'polish:'):
+        assert banned not in p
 
 
 def test_image_llm_bvh_repair_1frame_review_hd_and_e3_lock(tmp_path: Path):

@@ -122,6 +122,7 @@ class VideoTrajectorySpec(Strict):
 
     mode: Literal['world', 'attach_node'] = 'world'
     rationale: str = Field(min_length=1, max_length=600)
+    render_prompt: str | None = Field(default=None, max_length=1400)
     fov: float = Field(default=50.0, ge=32.0, le=70.0)
     ease: Literal['smoothstep', 'linear'] = 'smoothstep'
 
@@ -183,6 +184,7 @@ class StillCameraSpec(Strict):
 
     mode: Literal['world', 'attach_node'] = 'world'
     rationale: str = Field(min_length=1, max_length=600)
+    render_prompt: str | None = Field(default=None, max_length=1400)
     fov: float = Field(default=50.0, ge=30.0, le=70.0)
     frame: int = Field(default=1, ge=1)
 
@@ -807,10 +809,32 @@ def build_media_camera_context(
                 attached_names.append(name)
                 attached_paths.append(str(path))
 
+    lookdev_raw = ir.environment.get('lookdev') if isinstance(ir.environment, dict) else None
+    lookdev_summary = None
+    if isinstance(lookdev_raw, dict):
+        lookdev_summary = {
+            'lighting_intent': lookdev_raw.get('lighting_intent'),
+            'sky': lookdev_raw.get('sky'),
+            'lights': lookdev_raw.get('lights'),
+            'atmosphere': lookdev_raw.get('atmosphere'),
+            'shared_state': lookdev_raw.get('shared_state'),
+        }
+    style_summary = None
+    if ir.style_bible is not None:
+        style_summary = {
+            'lighting': getattr(ir.style_bible, 'lighting', None),
+            'weather': getattr(ir.style_bible, 'weather', None),
+            'mood': getattr(ir.style_bible, 'mood', None),
+            'palette': getattr(ir.style_bible, 'palette', None),
+            'material_notes': getattr(ir.style_bible, 'material_notes', None),
+        }
+
     ctx: dict[str, Any] = {
         'modality': modality,
         'purpose': purpose,
         'scene_prompt': prompt_text[:500],
+        'style_summary': style_summary,
+        'lookdev': lookdev_summary,
         'interior': bool(ir.interior),
         'coordinate_system': 'right-handed metres, +Y up; +yaw rotates right in horizontal plane',
         'scene_bounds': bounds,
@@ -842,6 +866,67 @@ def build_media_camera_context(
         ctx['previous_attempt'] = previous_spec
         ctx['bvh_verification_errors'] = list(previous_errors)
     return ctx, attached_paths
+
+
+def build_positive_render_prompt(
+    ir: WorldIR,
+    *,
+    purpose: str = 'WM1',
+    scene_prompt: str = '',
+    target_node_id: str | None = None,
+    target_region: str | None = None,
+    spec: VideoTrajectorySpec | StillCameraSpec | None = None,
+    modality: Literal['video', 'image'] = 'video',
+) -> str:
+    """Build a clean, purely positive visual prompt from WorldIR + frozen S4 Lookdev (zero internal jargon)."""
+    parts: list[str] = []
+    if modality == 'video':
+        if isinstance(spec, VideoTrajectorySpec) and spec.mode == 'attach_node':
+            parts.append('Smooth embodied first-person cinematic camera gliding naturally through the scene.')
+        else:
+            parts.append('Smooth natural eye-level cinematic camera moving slowly with steady parallax.')
+    else:
+        parts.append('Photorealistic natural eye-level photograph with crisp architectural and material craft.')
+
+    leaves = [n for n in ir.nodes if n.authoring_mode != 'group']
+    protos = ir.prototype_map()
+    if target_node_id:
+        tn = next((n for n in leaves if n.id == target_node_id), None)
+        if tn is not None:
+            proto = protos.get(tn.prototype_id) if tn.prototype_id else None
+            desc = (proto.brief if proto else tn.brief).strip().rstrip('.')
+            if desc:
+                parts.append(f'Detailed close-up focus on {desc}, framed cleanly within its surrounding environment.')
+    elif target_region:
+        reg_briefs = []
+        for n in leaves:
+            if n.region == target_region and n.brief:
+                b = n.brief.strip().rstrip('.')
+                if b and b not in reg_briefs:
+                    reg_briefs.append(b)
+                if len(reg_briefs) >= 4:
+                    break
+        if reg_briefs:
+            parts.append(f'Rich regional architectural and surface detail featuring {"; ".join(reg_briefs)}.')
+    elif scene_prompt.strip():
+        parts.append(scene_prompt.strip().rstrip('.') + '.')
+
+    lookdev_raw = ir.environment.get('lookdev') if isinstance(ir.environment, dict) else None
+    lighting_text = None
+    if isinstance(lookdev_raw, dict) and isinstance(lookdev_raw.get('lighting_intent'), str) and lookdev_raw['lighting_intent'].strip():
+        lighting_text = lookdev_raw['lighting_intent'].strip().rstrip('.')
+    elif ir.style_bible and getattr(ir.style_bible, 'lighting', None):
+        lighting_text = str(ir.style_bible.lighting).strip().rstrip('.')
+    elif ir.style:
+        lighting_text = str(ir.style).strip().rstrip('.')
+    if lighting_text:
+        parts.append(f'Lighting and atmosphere: {lighting_text}.')
+
+    parts.append(
+        'Fine physical surface micro-detail, weathered natural materials, crisp recessed joints, '
+        'authentic specular and roughness variation, soft grounded contact shadows, natural depth perspective.'
+    )
+    return ' '.join(parts)
 
 
 def fallback_video_trajectory(
@@ -940,10 +1025,20 @@ def plan_and_verify_video_trajectory(
     if plan_fn is None:
         spec = fallback_video_trajectory(ir, target_node_id=target_node_id, num_frames=num_frames)
         cams, subframes = compile_video_trajectory(ir, spec, num_frames=num_frames, role=role)
+        eff_prompt = (spec.render_prompt or '').strip() or build_positive_render_prompt(
+            ir,
+            purpose=purpose,
+            scene_prompt=prompt_text,
+            target_node_id=target_node_id,
+            target_region=target_region,
+            spec=spec,
+            modality='video',
+        )
         receipt = {
             'source': 'fallback_no_director',
             'purpose': purpose,
             'spec': spec.model_dump(),
+            'render_prompt': eff_prompt,
             'bvh_attempts': [],
             'visual_review': None,
         }
@@ -1107,10 +1202,20 @@ def plan_and_verify_video_trajectory(
         except Exception as exc:
             visual_review_record = {'approved': True, 'error': str(exc), 'preview_paths': preview_paths}
 
+    eff_prompt = (verified_spec.render_prompt or '').strip() or build_positive_render_prompt(
+        ir,
+        purpose=purpose,
+        scene_prompt=prompt_text,
+        target_node_id=target_node_id,
+        target_region=target_region,
+        spec=verified_spec,
+        modality='video',
+    )
     receipt = {
         'source': source,
         'purpose': purpose,
         'spec': verified_spec.model_dump(),
+        'render_prompt': eff_prompt,
         'start_camera': verified_cams[0].model_dump() if verified_cams else None,
         'bvh_attempts': bvh_attempts,
         'visual_review': visual_review_record,
@@ -1294,10 +1399,20 @@ def plan_and_render_image_camera(
     )
     rgb_path = hd_cap.rgb_paths[verified_cam.name]
     mask_path = hd_cap.mask_paths.get(verified_cam.name)
+    eff_prompt = (verified_spec.render_prompt or '').strip() or build_positive_render_prompt(
+        ir,
+        purpose=purpose,
+        scene_prompt=prompt_text,
+        target_node_id=target_node_id,
+        target_region=target_region,
+        spec=verified_spec,
+        modality='image',
+    )
     receipt = {
         'source': source,
         'purpose': purpose,
         'spec': verified_spec.model_dump(),
+        'render_prompt': eff_prompt,
         'camera': verified_cam.model_dump(),
         'rgb_path': rgb_path,
         'mask_path': mask_path,
