@@ -440,3 +440,72 @@ def build(spec, collection, root_origin):
         assert outer[2] > outer[0] + 20.0, f'{cname} surrounding water missing! outer RGB={outer}'
 
 
+def test_open_shell_winding_flip_does_not_change_mesh_signature(tmp_path):
+    """Real Blender 5.2 test: canonical triangle triples keep open-shell signatures stable across winding flips."""
+    blender_bin = _find_blender5()
+    if not blender_bin:
+        pytest.skip('Blender 4/5 not available')
+    sandbox = 'bwrap' if shutil.which('bwrap') else 'landlock'
+    backend = BlenderNativeBackend({'blender_binary': blender_bin, 'sandbox': sandbox, 'timeout_s': 120})
+
+    plan = ScenePlan(
+        intent_sha256='0' * 64,
+        regions=[
+            Region(
+                id='main', zone='main', center=[0.0, 1.0, 0.0], extents=[8.0, 6.0, 8.0],
+                editable_paths=['src/main.py'], neighbors=[], shared_resources=[],
+            )
+        ],
+        spatial_relations=[],
+        capabilities=['blender'],
+        edit_granularity='prototype',
+        assumptions=[],
+        acceptance=[Acceptance(id='a0', text='shell', intent_ids=['i0'], method='visual', hard=True)],
+    )
+    ir = WorldIR(
+        style='realistic',
+        interior=True,
+        terrain=TerrainProfile(kind='flat', base_y=0.0),
+        prototypes=[Prototype(id='fender', authoring_mode='hero_code', category='prop', brief='fender', checks=['ok'])],
+        nodes=[
+            RecursiveNode(
+                id='cycle_0', parent='main', depth=1, region='main', layer='core', accessible=True,
+                authoring_mode='hero_code', prototype_id='fender',
+                base=[0.0, 0.0, 0.0], size=[1.0, 1.0, 1.0], grounded=True, brief='fender', checks=['ok'],
+            )
+        ],
+    )
+
+    def make_src(reverse_faces: bool) -> str:
+        face_expr = '(3, 2, 1, 0)' if reverse_faces else '(0, 1, 2, 3)'
+        return f"""import bpy, math
+from mathutils import Vector
+
+def build(spec, collection, root_origin):
+    nid = spec['id']
+    anchor = bpy.data.objects.new(nid, None)
+    anchor.parent = root_origin
+    anchor.location = Vector((0.0, 0.0, 0.0))
+    anchor['coworld_id'] = nid
+    collection.objects.link(anchor)
+    mesh = bpy.data.meshes.new(nid + '_shell')
+    verts = [(-0.4, 0.0, -0.4), (0.4, 0.0, -0.4), (0.4, 1.0, 0.4), (-0.4, 1.0, 0.4)]
+    mesh.from_pydata(verts, [], [{face_expr}])
+    mesh.update()
+    obj = bpy.data.objects.new(nid + '_obj', mesh)
+    obj.parent = anchor
+    obj['coworld_id'] = nid
+    collection.objects.link(obj)
+    return anchor
+"""
+
+    ws_a, ws_b = tmp_path / 'ws_a', tmp_path / 'ws_b'
+    backend.assemble(ir, plan, ws_a, custom_sources={'fender': make_src(False)})
+    backend.assemble(ir, plan, ws_b, custom_sources={'fender': make_src(True)})
+    ga = backend.validate_gates(ws_a, tmp_path / 'ga', ir=ir)
+    gb = backend.validate_gates(ws_b, tmp_path / 'gb', ir=ir)
+    assert ga.passed and gb.passed
+    assert ga.checks['blender_reopen_and_bvh']['signatures'] == gb.checks['blender_reopen_and_bvh']['signatures']
+
+
+

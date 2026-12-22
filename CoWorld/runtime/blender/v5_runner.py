@@ -76,12 +76,20 @@ def geometry(obj, graph):
             (signature(s.material), list(s.material.diffuse_color)) if s.material else None
             for s in obj.material_slots
         ]
-        uv = [[tuple(pt.uv) for pt in layer.data] for layer in mesh.uv_layers]
+        uv = [
+            [tuple(round(float(c), 5) for c in pt.uv) for pt in layer.data]
+            for layer in mesh.uv_layers
+        ]
+        # Round coordinates to 0.01 mm and canonicalize polygon vertex sets so Blender C++
+        # ASLR non-determinism in bmesh.ops.recalc_face_normals (winding flips and quad
+        # triangulation diagonal flips on open shells) cannot trigger false reverted_diffusion.
+        norm_points = [tuple(round(float(c), 5) for c in p) for p in points]
+        canon_polys = sorted(tuple(sorted(p.vertices)) for p in mesh.polygons)
         key = hashlib.sha256(
             repr(
                 (
-                    [tuple(p) for p in points],
-                    triangles,
+                    norm_points,
+                    canon_polys,
                     mats,
                     uv,
                     [p.material_index for p in mesh.polygons],

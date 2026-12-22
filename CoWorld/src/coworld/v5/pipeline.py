@@ -92,12 +92,13 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8',
+    'v5_runner.py': '58e4648f8d8cc1947961a99a25242cb12af98083eb418bcd1e485c890a40a5ed',
     'v5_scene.py': '427f89159cbf8b9d17179eb2001b75b62465507744e4bd50252468f341c344b3',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
 }
 
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
+_SIG_CANON_PRIOR_V5_RUNNER_SHA = '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8'
 _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA = '4167b5a9462be10d45ac254dfaf675bc5e071104d70e9f1f40b25ebe440b4a24'
 _P1_PRIOR_V5_RUNNER_SHA = 'e842b8a171ac21d9daa6ff681a48ffe61ad05cf44b9b78bd99d649308698ba00'
 _P0_PRIOR_V5_RUNNER_SHA = '95bfd2a8baa06215662b5109f37f56f4b1bbc95683d443f8614702012f1f52d5'
@@ -108,7 +109,10 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last runner before canonical open-shell signature fix.
+    {'v5_runner.py': _SIG_CANON_PRIOR_V5_RUNNER_SHA},
     # Last scene builder before dynamic floats_on interior water cutout.
+    {'v5_runner.py': _SIG_CANON_PRIOR_V5_RUNNER_SHA, 'v5_scene.py': _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA},
     {'v5_scene.py': _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA},
     # Last runner before P1 authored-camera near-field occlusion precheck.
     {'v5_runner.py': _P1_PRIOR_V5_RUNNER_SHA, 'v5_scene.py': _FLOAT_CUTOUT_PRIOR_V5_SCENE_SHA},
@@ -2290,7 +2294,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     video_executor=vid_exec,
                                 )
                         # 2. Active queries run ONLY in active (Q2) or hybrid (Q3/E1/E2/E3) policies.
-                        if exp_policy.query_policy in ('active', 'hybrid'):
+                        # Avoid firing a redundant second 24-minute single-GPU video generation on the exact
+                        # same primary hero immediately after its scheduled WM2 video already succeeded.
+                        skip_dup_video = chosen_rcpt is not None and modality == 'video'
+                        if exp_policy.query_policy in ('active', 'hybrid') and not skip_dup_video:
                             entry = qm.entries.get(pid) if qm else None
                             issues = list(entry.unresolved_issues) if entry else []
                             cur_score = entry.overall_score(qm.min_coverage) if (entry and qm) else None

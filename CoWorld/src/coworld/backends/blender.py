@@ -326,6 +326,7 @@ class BlenderNativeBackend:
                             'OMP_NUM_THREADS': '2',
                             'OPENBLAS_NUM_THREADS': '1',
                             'PYTHONDONTWRITEBYTECODE': '1',
+                            'PYTHONHASHSEED': '0',
                             'PYTHONUNBUFFERED': '1',
                         },
                         timeout=timeout,
