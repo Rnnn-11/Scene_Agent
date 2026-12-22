@@ -42,7 +42,7 @@ def parser():
     gen.add_argument("--live", action="store_true")
     gen.add_argument("--prepare-only", action="store_true")
     gen.add_argument("--complete", action="store_true", help="Review, repair and publish the best reopened scene.")
-    gen.add_argument("--backend", choices=("threejs","blender","both"), default="threejs")
+    gen.add_argument("--backend", choices=("auto", "blender"), default=None)
     export = sub.add_parser("export-blender", help="Export a complete native scene without API calls.")
     source3 = export.add_mutually_exclusive_group(required=True)
     source3.add_argument("--workspace", type=Path)
@@ -54,7 +54,21 @@ def parser():
     learn.add_argument("--run", required=True)
     versions = gen.add_mutually_exclusive_group()
     gen.add_argument("--specialists", action="store_true", help="Enable V4 district, building, environment and motion specialists.")
+    versions.add_argument("--v5", action="store_true", help="Run CoWorld V5 native Blender workflow (token-only accounting).")
     versions.add_argument("--v4", action="store_true", help="Run the complete layered workflow and independent judgment.")
+    gen.add_argument("--ablation", choices=("C", "D", "E", "F", "G", "Q0", "Q1", "Q2", "Q3", "E0", "E1", "E2", "E3"), default=None, help="V5/V5.3.1 experiment arm (Q0-Q3 paired main table, E0-E3 modality, or legacy C-G).")
+    gen.add_argument("--shared-s3-baseline", help="Path to frozen neutral S3 baseline directory shared across Q0-Q3.")
+    gen.add_argument("--video-backend", choices=("solar_single_gpu", "worldrender_single_gpu"), default=None, help="Single-GPU local video world model backend.")
+    gen.add_argument("--video-mock", action="store_true", help="Use explicit offline mock video adapter for unit tests.")
+    gen.add_argument("--extension", choices=("Q3_WM0", "W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7", "H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"), default=None, help="Tier-2 extension profile (strictly reported separately from Tier-1 main table).")
+    gen.add_argument("--enable-diagnosis", action="store_true", help="Enable Wave 3 gated counterfactual diagnosis (Tier-2 extension).")
+    gen.add_argument("--enable-joint-tx", action="store_true", help="Enable Wave 3 multi-object joint transactions (Tier-2 extension).")
+    gen.add_argument("--flux-weights", help="Path to local FLUX.1-dev checkpoint for Q3_WM0 extension.")
+    gen.add_argument("--flux-python", help="Path to CUDA Python for local FLUX.1-dev.")
+    gen.add_argument("--flux-mock", action="store_true", help="Use explicit offline mock FLUX.1-dev for Q3_WM0 unit tests.")
+    gen.add_argument("--qwen-weights", help="Path to local Qwen-Image-Edit weights (e.g. /dev/shm/Qwen-Image-Edit).")
+    gen.add_argument("--qwen-python", help="Path to CUDA Python for Qwen daemon worker.")
+    gen.add_argument("--qwen-mock", action="store_true", help="Use mock Qwen daemon for offline verification.")
     gen.add_argument("--max-calls", type=int, help="V4 total Codex call cap including the final judge.")
     status = sub.add_parser("status", help="Read lifecycle, generation, task and call progress.")
     status.add_argument("--run", required=True)
@@ -199,6 +213,43 @@ def execute(a):
         return {"path": str(out / "coverage.json"), "gallery": str(write_gallery(out, report)),
                 "regions": report["regions"]}
     if a.cmd == "generate":
+        if not (a.v3 or a.v4):
+            from .v5 import V5Config, run_v5
+            if a.max_calls is not None:
+                raise Failure("invalid_config", "V5 uses token-only accounting (track_only); --max-calls is not used")
+            from .v5.live_drivers import make_live_drivers, model_settings
+            if a.backend not in (None,"auto","blender"):
+                raise Failure("incompatible_backend","V5 supports Blender only")
+            run = runpath(a.run)
+            frozen = read(run/"v5-config.json") if a.resume and (run/"v5-config.json").is_file() else {}
+            case = load_case(a.case) if a.case else frozen.get("case")
+            v5_cfg = V5Config(
+                arm=a.ablation or frozen.get("arm","G"),case=case,
+                model_config_frozen=model_settings(cfg),
+                qwen_weights=a.qwen_weights or frozen.get("qwen_weights"),
+                qwen_python=a.qwen_python or frozen.get("qwen_python"),
+                qwen_mock=a.qwen_mock or frozen.get("qwen_mock",False),
+                shared_s3_baseline=a.shared_s3_baseline or frozen.get("shared_s3_baseline"),
+                video_backend=a.video_backend or frozen.get("video_backend"),
+                video_mock=a.video_mock or frozen.get("video_mock", False),
+                extension_profile=a.extension or frozen.get("extension_profile"),
+                enable_counterfactual_diagnosis=a.enable_diagnosis or frozen.get("enable_counterfactual_diagnosis", False),
+                enable_joint_transactions=a.enable_joint_tx or frozen.get("enable_joint_transactions", False),
+                flux_weights=a.flux_weights or frozen.get("flux_weights"),
+                flux_python=a.flux_python or frozen.get("flux_python"),
+                flux_mock=a.flux_mock or frozen.get("flux_mock", False),
+            )
+            prompt_text = a.prompt if a.prompt is not None else (case or {}).get("prompt")
+            if not a.prepare_only and not a.live:
+                raise Failure("live_required","V5 execution requires --live or --prepare-only")
+            drivers = make_live_drivers(run, v5_cfg)
+            if "blender_sandbox" in cfg:
+                drivers.backend_cfg = {"sandbox": cfg["blender_sandbox"]}
+            return run_v5(run, prompt_text, v5_cfg, drivers,
+                          resume=a.resume, prepare_only=a.prepare_only)
+        a.backend = a.backend or "threejs"
+        if a.backend == "auto":
+            raise Failure("invalid_config", "--backend auto requires --v5")
         if a.specialists and not a.v4:
             raise Failure("invalid_config", "--specialists requires --v4")
         if a.world_library:
@@ -429,7 +480,8 @@ def main():
         )
         sys.exit(1)
     finally:
-        if getattr(args, "run", None) and args.cmd not in ("status", "run-pairs", "eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
+        is_v5 = args.cmd=="generate" and not (args.v3 or args.v4)
+        if not is_v5 and getattr(args, "run", None) and args.cmd not in ("status", "run-pairs", "eval", "diagnose", "refine-region", "inspect-coverage", "export-blender", "learn-recipes"):
             from .audit import summarize
 
             if args.run.isidentifier() or all(

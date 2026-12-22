@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from ..adapters.codex import CodexAgent
 from ..contracts import Strict
+from ..ledger import is_track_only
 from ..scene_records import artifact, verify_artifact
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from .compiler import FACADES, SDK, SPECIALISTS, compile_modules
@@ -98,20 +99,25 @@ def schedule(run, plan, case, cfg, images):
     if cfg.get('specialists'):
         if not cfg.get('world4') or cfg['specialists'] != filehash(SPECIALISTS):
             raise Failure('stale_revision', 'Specialist runtime changed')
+        track_only = is_track_only(cfg.get('budgets', {}))
         context['delegation'] = (
             'Plan non-overlapping, fully contained house volumes. Districts may adjust local poses '
             'and decompose groups later. Use building for every suitable house, including rear rows. '
             'The environment team owns key and fill lights, motion authors own moving objects. '
-            'The assembler owns routes, sky and terrain. Keep custom and motion tasks within the call ceiling.')
+            'The assembler owns routes, sky and terrain.'
+            + ('' if track_only else ' Keep custom and motion tasks within the call ceiling.')
+        )
     if cfg.get('world4'):
         from .atlas import BRIEF, LayerWorld
         if cfg['facades_sha256'] != filehash(FACADES):
             raise Failure('stale_revision', 'Building geometry changed')
         context['spatial_contract'] = BRIEF
-        context['author_call_ceiling'] = max(0, cfg['budgets']['model_calls'] - 4
-                                             - int(bool(cfg['layout_proposals'])))
+        if not is_track_only(cfg.get('budgets', {})):
+            context['author_call_ceiling'] = max(0, cfg['budgets']['model_calls'] - 4
+                                                 - int(bool(cfg['layout_proposals'])))
+            if cfg.get('specialists'):
+                context['author_call_ceiling'] = max(0, context['author_call_ceiling'] - 2*len(plan.regions) - 2)
         if cfg.get('specialists'):
-            context['author_call_ceiling'] = max(0, context['author_call_ceiling'] - 2*len(plan.regions) - 2)
             layered, _ = _call(run, cfg, 'director', 'world_director', context, images, LayerWorld,
                                validate=lambda draft: draft.order(plan))
         else:

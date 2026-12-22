@@ -1,0 +1,406 @@
+"""Launch and monitor a single Blender V5 experiment from a Xiaomi checkout."""
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from local_blender import stage_blender
+
+ROOT = Path(__file__).resolve().parents[2] / 'CoWorld'
+CONFIG = ROOT / 'configs/v5-xiaomi.yaml'
+TOOLS = ROOT.parent / 'experiments/official-canal'
+LEGACY = ROOT.parent.parent / 'Agent_tryout'
+CLI = [sys.executable, '-u', '-m', 'coworld.cli', '--config', str(CONFIG)]
+
+
+def smoke(sandbox, tmp, *, return_scene=False):
+    """Exercise the actual build, reopen, BVH, motion, RGB and mask paths without a model."""
+    from coworld.backends import BlenderNativeBackend
+    from coworld.scene_records import ScenePlan
+    from coworld.world.ir import WorldIR
+
+    plan = ScenePlan(
+        intent_sha256='preflight',
+        capabilities=[],
+        assumptions=[],
+        spatial_relations=[],
+        edit_granularity='object',
+        regions=[
+            dict(
+                id='room',
+                zone='test',
+                center=[0, 2, 0],
+                extents=[12, 6, 12],
+                editable_paths=[],
+                neighbors=[],
+                shared_resources=[],
+            )
+        ],
+        acceptance=[
+            dict(id='open', text='reopen', intent_ids=[], method='native_reopen', hard=True)
+        ],
+    )
+    ir = WorldIR(
+        style='neutral',
+        prototypes=[
+            dict(
+                id='block',
+                authoring_mode='parametric',
+                category='prop',
+                brief='block',
+                checks=['solid'],
+                parametric=dict(archetype='prop_solid'),
+            )
+        ],
+        nodes=[
+            dict(
+                id='obj',
+                parent='room',
+                region='room',
+                depth=1,
+                layer='core',
+                accessible=True,
+                authoring_mode='parametric',
+                prototype_id='block',
+                base=[0, 0, 0],
+                size=[1, 1, 1],
+                brief='block',
+                checks=['solid'],
+            )
+        ],
+        motion_graph=[dict(node_id='obj', points=[[0, 0, 0], [1, 0, 0]], frames=[1, 9])],
+    )
+    backend = BlenderNativeBackend(dict(sandbox=sandbox, samples=1))
+    ws = tmp / 'scene'
+    print('Blender preflight: build', ws / 'build.log', flush=True)
+    backend.assemble(ir, plan, ws)
+    print('Blender preflight: reopen and validate', flush=True)
+    gate = backend.validate_gates(ws, tmp / 'gate', ir=ir)
+    if not gate.passed:
+        raise RuntimeError(gate.errors)
+    print('Blender preflight: render and measure', flush=True)
+    cap = backend.capture_views_and_masks(ws, tmp / 'views', ir=ir)
+    if cap.coverage['obj']['status'] != 'verified':
+        raise RuntimeError('Blender mask verification failed')
+    print('Blender ' + sandbox + ' build / reopen / motion / RGB / mask OK')
+    if return_scene:
+        return backend, ws, ir
+    return next(iter(cap.rgb_paths.values()))
+
+
+def environment():
+    env = os.environ.copy()
+    real = Path(env.get('MIFY_CODEX_BIN', LEGACY / 'Xiaomi-World/.bin/node/bin/codex')).absolute()
+    blender = Path(env.get('BLENDER_BIN', LEGACY / '3dcodeverse/.bin/blender52/blender')).absolute()
+    for path in (real, blender, TOOLS / 'serial/codex', TOOLS / 'bin/codex'):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise SystemExit(f'Missing executable {path}')
+    if real.resolve() in {(TOOLS / 'serial/codex').resolve(), (TOOLS / 'bin/codex').resolve()}:
+        raise SystemExit('MIFY_CODEX_BIN must point to the installed CLI')
+    if blender.is_relative_to('/mnt'):
+        blender = stage_blender(blender, Path(f'/tmp/coworld-v5-blender-{os.getuid()}'))
+    print('Blender executable', blender, flush=True)
+    env.update(
+        MIFY_CODEX_BIN=str(real),
+        MIFY_RESPONSES_BASE_URL='http://model.mify.ai.srv/v1',
+        PATH=os.pathsep.join(
+            [str(TOOLS / 'serial'), str(real.parent), str(blender.parent), env['PATH']]
+        ),
+    )
+    if Path(shutil.which('blender', path=env['PATH']) or '').resolve() != blender.resolve():
+        raise SystemExit('Set BLENDER_BIN to a Blender executable named blender')
+    if not env.get('XM_API_KEY', '').strip():
+        for base in (ROOT.parent, LEGACY):
+            key = base / 'Xiaomi-World/api/api_key.txt'
+            if key.is_file() and key.stat().st_size:
+                env['XM_API_KEY'] = key.read_text().strip()
+                break
+    if not env.get('XM_API_KEY', '').strip():
+        raise SystemExit('Missing XM_API_KEY or private Xiaomi credential file')
+    return env
+
+
+def check_solar(env):
+    """Verify the same local paths and interpreter used by the real Solar worker."""
+    from coworld.guidance import SingleGPUVideoConfig
+
+    cfg = SingleGPUVideoConfig(**SingleGPUVideoConfig.solar_paths())
+    root, h3 = Path(cfg.repo_dir), Path(cfg.h3_dir)
+    if not os.access(cfg.python_bin, os.X_OK):
+        raise SystemExit(f'Missing H3_PYTHON: {cfg.python_bin}. Use the Solar host or set H3_PYTHON.')
+    for path in (
+        h3 / 'modular_model_index.json', root / 'scripts/render.py',
+        root / 'weights/solarrenderer_control_lora.safetensors',
+        root / 'weights/solarrenderer_4step_lora.safetensors',
+    ):
+        if not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f'Missing Solar input: {path}')
+    for name in ('ffmpeg', 'ffprobe', 'nvidia-smi'):
+        if not shutil.which(name, path=env['PATH']):
+            raise SystemExit(f'Missing executable: {name}')
+    subprocess.run(
+        [cfg.python_bin, '-c',
+         'import accelerate, av, imageio, safetensors, torch; '
+         'from diffusers.modular_pipelines.minimax_h3 import encoders; '
+         'print("Solar H3 CUDA", torch.cuda.get_device_name(0))'],
+        env=dict(env, CUDA_VISIBLE_DEVICES='0'), check=True, timeout=300,
+    )
+    free = int(subprocess.check_output(
+        ['nvidia-smi', '-i', '0', '--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+        env=env, text=True, timeout=30,
+    ).strip())
+    if free < 80000:
+        raise SystemExit(f'Solar needs 80000 MiB free on GPU 0, found {free} MiB')
+    print('SolarRenderer ready', root, h3, 'free MiB', free, flush=True)
+
+
+def guidance(arm, frozen):
+    if arm == 'C':
+        return []
+    if arm == 'E2':
+        if frozen.get('video_mock') or frozen.get('video_backend') not in (None, 'solar_single_gpu'):
+            raise SystemExit('Expected a real SolarRenderer E2 run')
+        return ['--video-backend', 'solar_single_gpu']
+    python = Path(
+        frozen.get('qwen_python') or os.environ.get('QWEN_PYTHON', '/tmp/coworld-media/bin/python')
+    )
+    weights = frozen.get('qwen_weights') or os.environ.get('QWEN_WEIGHTS')
+    if not weights:
+        weights = '/dev/shm/Qwen-Image-Edit'
+        if not (Path(weights) / 'model_index.json').is_file():
+            weights = '/mnt/images-ks3-hd/models/lmm/Qwen-Image-Edit'
+    if not (Path(weights) / 'model_index.json').is_file() or not os.access(python, os.X_OK):
+        raise SystemExit('Check QWEN_PYTHON and QWEN_WEIGHTS')
+    return ['--qwen-python', str(python.absolute()), '--qwen-weights', str(Path(weights).resolve())]
+
+
+def launcher_active(run):
+    """The detached process inherits the exclusive launcher lock before publishing its state."""
+    try:
+        with (run.parent / f'.{run.name}.launcher.lock').open('r') as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def report(run):
+    active = launcher_active(run)
+    state_file = run / 'v5-state.json'
+    if not state_file.exists():
+        print(f'{run.name}  no checkpoint yet')
+        return
+    state = json.loads(state_file.read_text())
+    checkpoint = state['status']
+    status = 'starting' if active and checkpoint in ('blocked', 'prepared') else checkpoint
+    edits = state['refinement_outcomes']
+    checkpoints = state.get('checkpoints', {})
+    repair = run / 'optimization' / 'plan-repair.json'
+    summary = run / 'usage_summary.json'
+    usage = json.loads(summary.read_text())['overall'] if summary.exists() else {}
+    print(
+        json.dumps(
+            dict(
+                run=run.name,
+                status=status,
+                launcher_active=active,
+                checkpoint_status=checkpoint,
+                stage=state['current_stage'],
+                completed=state['completed_stages'],
+                elapsed_s=round(state['elapsed_s'], 1),
+                plan_repair=json.loads(repair.read_text()) if repair.is_file() else None,
+                coarse_repairs=sum(k.startswith('coarse-repair-') for k in checkpoints),
+                contact_repairs=sum(k.startswith('coarse-contact-') for k in checkpoints),
+                gate_retries=sum(e.get('gate_retries', 0) for e in edits),
+                edits=len(edits),
+                accepted=sum(bool(e['accepted']) for e in edits),
+                stop=(state.get('stop_decision') or {}).get('reason'),
+                calls=usage.get('calls'),
+                known_tokens=usage.get('total_tokens'),
+                unknown_usage=usage.get('unknown_usage_calls'),
+                error=state.get('error') if status != 'starting' else None,
+            ),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return status
+
+
+def main():
+    from coworld.case_import import load_case
+    from coworld.workspace import Failure, config, read, runpath
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        'action', choices=['check', 'check-qwen', 'check-coarse', 'start', 'status', 'watch', 'resume']
+    )
+    parser.add_argument('--run', default='v5-canal-g-01')
+    parser.add_argument('--case')
+    parser.add_argument('--arm', choices=[*'CDEFG', 'E2'])
+    parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
+    args = parser.parse_args()
+    run = runpath(args.run)
+    if args.action == 'check-coarse':
+        from coworld.v5.coarse_replay import replay_coarse
+
+        binary = Path(os.environ.get('BLENDER_BIN', LEGACY / '3dcodeverse/.bin/blender52/blender')).absolute()
+        if binary.is_relative_to('/mnt'):
+            binary = stage_blender(binary, Path(f'/tmp/coworld-v5-blender-{os.getuid()}'))
+        try:
+            replay_coarse(run, binary, config(CONFIG)['blender_sandbox'])
+        except Failure as exc:
+            raise SystemExit(f'{exc.code}: {exc}') from exc
+        return
+    if args.action in ('status', 'watch'):
+        while True:
+            status = report(run)
+            if args.action != 'watch' or status in ('blocked', 'scored', 'submitted'):
+                return
+            time.sleep(10)
+    resume = args.action == 'resume'
+    # Hold the lock across preparation and hand it to the detached CLI process.
+    if resume or args.action == 'start':
+        run.parent.mkdir(parents=True, exist_ok=True)
+        guard = (run.parent / f'.{run.name}.launcher.lock').open('a+')
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f'{run.name} is active. Use status or watch.') from None
+    if resume and not (run / 'v5-state.json').exists():
+        raise SystemExit('No V5 checkpoint for this run')
+    if args.action == 'start' and run.exists():
+        raise SystemExit('Run exists. Use resume or a fresh --run')
+    frozen = read(run / 'v5-config.json') if resume else {}
+    arm = frozen.get('arm', args.arm or 'G')
+    if frozen.get('qwen_mock') or args.arm and args.arm != arm:
+        raise SystemExit('Run configuration mismatch')
+    config_data = config(CONFIG)
+    case = frozen.get('case') or load_case(args.case or 'scn_hard_canal_town')
+    if args.case and args.case != case['case_id']:
+        raise SystemExit('Cannot change the case on resume')
+    if args.baseline_run and (arm != 'E2' or args.action not in ('start', 'check')):
+        raise SystemExit('--baseline-run is for E2 start/check only. Resume uses the frozen baseline.')
+    if arm == 'E2' and args.action == 'check-qwen':
+        raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
+    opts = guidance(arm, frozen)
+    if args.baseline_run:
+        from coworld.v5.paired_q import load_and_verify_shared_s3_baseline
+
+        baseline_dir = runpath(args.baseline_run) / 's3-baseline'
+        try:
+            baseline, *_ = load_and_verify_shared_s3_baseline(baseline_dir)
+        except (Failure, OSError, ValueError) as exc:
+            raise SystemExit(f'Invalid S3 baseline {baseline_dir}: {exc}') from exc
+        if baseline.case_id != case['case_id'] or baseline.prompt != case['prompt']:
+            raise SystemExit('S3 case or prompt mismatch')
+        opts.extend(['--shared-s3-baseline', str(baseline_dir)])
+        print('Verified neutral S3', baseline.s3_baseline_hash, flush=True)
+    print('Case', case['case_id'], 'requirements', len(case['must_have']), 'arm', arm)
+    print('Author', config_data['codex'], 'judge', config_data['independent_judge'])
+    env = environment()
+    os.environ['PATH'] = env['PATH']
+    public = {
+        k: v
+        for k, v in env.items()
+        if k
+        in (
+            'HOME',
+            'PATH',
+            'LANG',
+            'LD_LIBRARY_PATH',
+            'CUDA_VISIBLE_DEVICES',
+            'TMPDIR',
+            'MIFY_CODEX_BIN',
+        )
+    }
+    public.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    subprocess.run(['codex', '--version'], env=public, check=True, timeout=90)
+    if arm == 'E2':
+        check_solar(public)
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            image = smoke(config_data['blender_sandbox'], Path(folder))
+        except (Failure, RuntimeError, OSError) as exc:
+            run.parent.mkdir(parents=True, exist_ok=True)
+            path = run.parent / f'{run.name}.blender-check.log'
+            reason = getattr(exc, 'code', type(exc).__name__)
+            with path.open('w') as log:
+                for entry in ('scene/build.log', 'gate/validate.log', 'views/capture.log'):
+                    source = Path(folder) / entry
+                    if source.is_file():
+                        log.write(f'=== {entry} ===\n')
+                        with source.open(errors='replace') as stream:
+                            shutil.copyfileobj(stream, log)
+                log.write(f'\n{reason}: {exc}\n')
+            raise SystemExit(
+                f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
+                f'Blender diagnostics: {path}'
+            ) from exc
+        if opts and arm != 'E2':
+            subprocess.run(
+                [
+                    opts[1],
+                    '-c',
+                    'import torch; from diffusers import QwenImageEditPipeline; '
+                    'print("CUDA",torch.cuda.get_device_name(0))',
+                ],
+                env=public,
+                check=True,
+                timeout=300,
+            )
+        if args.action == 'check-qwen':
+            from coworld.guidance import QwenDaemonClient
+
+            if not opts:
+                raise SystemExit('Arm C has no Qwen guidance')
+            log = run.parent / f'{run.name}.qwen-check.log'
+            print('Local Qwen diagnostics', log)
+            with QwenDaemonClient(weights=opts[3], python_bin=opts[1], log_path=log) as daemon:
+                daemon.edit(
+                    image=image,
+                    prompt='Use a warm ochre material',
+                    out=Path(folder) / 'edited.png',
+                    steps=4,
+                )
+                print(daemon.telemetry)
+    if args.action.startswith('check'):
+        print('Offline preflight passed. No Mify calls.')
+        return
+    cmd = CLI + ['generate', '--v5', '--backend', 'blender', '--run', args.run]
+    prepare = ['--resume'] if resume else ['--case', case['case_id'], '--ablation', arm, *opts]
+    subprocess.run(
+        [*cmd, *prepare, '--prepare-only'], env=env, check=True, stdout=subprocess.DEVNULL
+    )
+    if read(run / 'v5-state.json')['current_stage'] == 'done':
+        report(run)
+        return
+    log = run / 'console.log'
+    with log.open('ab') as output:
+        process = subprocess.Popen(
+            [*cmd, '--resume', '--live'],
+            env=env,
+            start_new_session=True,
+            pass_fds=(guard.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    (run / 'launcher.pid').write_text(str(process.pid))
+    print('Started', process.pid, 'log', log)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

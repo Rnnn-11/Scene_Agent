@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import subprocess
 import contextlib
 import re
@@ -8,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from ..workspace import Failure, canonical, digest, write, read, filehash
-from ..ledger import Ledger
+from ..ledger import Ledger, extract_codex_usage
 
 
 def output_schema(schema):
@@ -43,13 +45,50 @@ def output_schema(schema):
     return clean
 
 
+def _inspection_timed_out(log, key):
+    """Require an exact, terminated read-only call with no completed answer."""
+    if any((log / name).exists() for name in ("receipt.json", "result.json")):
+        return False
+    try:
+        # The CLI can create the output before receiving a response. Preserve
+        # the empty file as evidence, but never retry over even partial output.
+        try:
+            output = (log / "out.json").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(output.st_mode) or output.st_size != 0:
+                return False
+        pending = read(log / "pending.json")
+        invocation = read(log / "invocation.json")
+        if not (
+            invocation.get("key") == pending.get("key") == key
+            and pending.get("status") == "pending"
+            and invocation.get("stage") == "v5_inspect"
+            and invocation.get("shell_tool") is False
+            and invocation.get("status") == "uncertain"
+            and invocation.get("error_type") == "TimeoutExpired"
+        ):
+            return False
+        with (log / "events.raw.jsonl").open() as events:
+            for line in events:
+                event = json.loads(line)
+                if event.get("type") == "turn.completed":
+                    return False
+                if (event.get("item") or {}).get("type") == "agent_message":
+                    return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
+
+
 class CodexAgent:
     def __init__(self, cfg, live):
         self.cfg = cfg["codex"]
         self.live = live
         self.limits = cfg["budgets"]
 
-    def invoke(self, stage, root, log, payload, *, images=(), schema=None, edit=False):
+    def invoke(self, stage, root, log, payload, *, images=(), schema=None, edit=False, target_id=None, role=None):
         if not self.live:
             raise Failure("live_required", stage)
         root = root.resolve()
@@ -59,10 +98,24 @@ class CodexAgent:
             + json.dumps(payload, ensure_ascii=False)
         )
         log.mkdir(parents=True, exist_ok=True)
-        scope_root = next(
-            (p for p in log.resolve().parents if (p / "case.json").exists()), None
+        resolved_log = log.resolve()
+        inferred_role = role or (
+            "independent_judge"
+            if (self.cfg.get("shell_tool") is False or "independent" in resolved_log.parts)
+            else "coworld"
         )
-        budget_root = next((p for p in log.resolve().parents if (p / ".shared-model-budget").is_file()), None)
+        inferred_target = target_id or resolved_log.name
+        meta = {
+            "role": inferred_role,
+            "stage": stage,
+            "target_id": inferred_target,
+            "model": self.cfg["model"],
+            "effort": self.cfg["effort"],
+        }
+        scope_root = next(
+            (p for p in resolved_log.parents if (p / "case.json").exists()), None
+        )
+        budget_root = next((p for p in resolved_log.parents if (p / ".shared-model-budget").is_file()), None)
         if budget_root is not None:
             scope_root = budget_root
         ledger = Ledger(scope_root / "ledger.sqlite") if scope_root else None
@@ -70,7 +123,7 @@ class CodexAgent:
         key = digest(
             canonical(
                 [
-                    str(log.resolve()),
+                    str(resolved_log),
                     prompt,
                     self.cfg,
                     image_hashes,
@@ -98,13 +151,35 @@ class CodexAgent:
                     "edited tree differs from completed Codex call",
                 )
             if ledger:
-                ledger.settle_agent(key, old["tokens"], "succeeded")
+                ledger.settle_agent(
+                    key,
+                    old["tokens"],
+                    "succeeded",
+                    usage=old.get("usage"),
+                    metadata={**meta, "elapsed_s": old.get("elapsed_s")},
+                )
             return read(log / "result.json")
         pending = log / "pending.json"
         if pending.exists():
+            # The original uncertain charge and evidence stay intact. A separate
+            # directory gives the explicitly requested retry its own ledger key.
+            retry = log / "timeout-retry"
+            if (
+                stage == "v5_inspect" and not edit and self.cfg.get("shell_tool") is False
+                and log.name != "timeout-retry"
+                and (os.environ.get("COWORLD_RETRY_INSPECT_KEY") == key or (retry / "receipt.json").is_file())
+                and _inspection_timed_out(log, key)
+            ):
+                config = dict(self.cfg, timeout_s=self.cfg["timeout_s"] * 2)
+                print(f"Inspection timeout recovery: {retry} (limit {config['timeout_s']}s)", flush=True)
+                return CodexAgent(dict(codex=config, budgets=self.limits), self.live).invoke(
+                    stage, root, retry, payload, images=images, schema=schema,
+                    target_id=target_id, role=role,
+                )
             raise Failure("reconcile_required", f"Unresolved model invocation: {pending}")
+        version = subprocess.check_output(["codex", "--version"], text=True).strip()
         if ledger:
-            ledger.reserve_agent(key, self.cfg.get("token_reserve", 32000), self.limits)
+            ledger.reserve_agent(key, self.cfg.get("token_reserve", 32000), self.limits, metadata=meta)
         argv = [
             "codex",
             "exec",
@@ -139,7 +214,7 @@ class CodexAgent:
             started = time.monotonic()
             invocation = dict(started_at=datetime.now(timezone.utc).isoformat(), stage=stage, model=self.cfg["model"],
                 effort=self.cfg["effort"], prompt_sha256=digest(prompt.encode()),
-                version=subprocess.check_output(["codex", "--version"], text=True).strip(),
+                version=version, key=key, timeout_s=self.cfg["timeout_s"],
                 images=[i.name for i in images], image_sha256=image_hashes,
                 status="running", actual_model="unverified", billing_receipt="not_obtained")
             if self.cfg.get("shell_tool") is False:
@@ -150,10 +225,12 @@ class CodexAgent:
                     p = subprocess.run(argv, input=prompt, text=True, stdout=stdout,
                                        stderr=stderr, timeout=self.cfg["timeout_s"])
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError) as exc:
-                write(log / "invocation.json", {**invocation, "status": "uncertain",
-                                               "error_type": type(exc).__name__, "elapsed_s": time.monotonic() - started})
+                elapsed = time.monotonic() - started
+                partial = extract_codex_usage((log / "events.raw.jsonl").read_text(errors="replace").splitlines())
+                write(log / "invocation.json", {**invocation, "status": "uncertain", "usage": partial,
+                                               "error_type": type(exc).__name__, "elapsed_s": elapsed})
                 if ledger:
-                    ledger.settle_agent(key, None, "uncertain")
+                    ledger.settle_agent(key, partial["total_tokens"], "uncertain", usage=partial, metadata={**meta, "elapsed_s": elapsed})
                 raise
             (log / "stderr.txt").write_text(re.sub(
                 r"(sk-[\w-]+|Bearer [^ ]+)", "[redacted]", (log / "stderr.txt").read_text()))
@@ -175,36 +252,50 @@ class CodexAgent:
             (log / "events.jsonl").write_text(
                 "".join(json.dumps(e) + "\n" for e in events)
             )
+            elapsed = time.monotonic() - started
+            usage_summary = extract_codex_usage(events)
+            tokens = usage_summary["total_tokens"]
             write(
                 log / "invocation.json",
-                {**invocation, "exit": p.returncode, "status": "returned", "elapsed_s": time.monotonic() - started},
-            )
-            usage = [
-                e["usage"]
-                for e in events
-                if e.get("type") == "turn.completed"
-                and isinstance(e.get("usage"), dict)
-            ]
-            tokens = (
-                sum(v.get("input_tokens", 0) + v.get("output_tokens", 0) for v in usage)
-                if usage
-                else None
+                {
+                    **invocation,
+                    "exit": p.returncode,
+                    "status": "failed",
+                    "elapsed_s": elapsed,
+                    "usage": {
+                        k: ("unknown" if v is None else v)
+                        for k, v in usage_summary.items()
+                    },
+                },
             )
             if [filehash(image) for image in images] != image_hashes:
                 if ledger:
-                    ledger.settle_agent(key, tokens, "failed")
+                    ledger.settle_agent(
+                        key, tokens, "failed", usage=usage_summary, metadata={**meta, "elapsed_s": elapsed}
+                    )
                 raise Failure(
                     "corrupt_artifact", "an attachment changed during the call"
                 )
-            if p.returncode or not out.exists():
+            if p.returncode or not out.exists() or any(e.get("type")=="turn.failed" for e in events):
                 if ledger:
                     ledger.settle_agent(
-                        key, tokens, "uncertain" if tokens is None else "failed"
+                        key,
+                        tokens,
+                        "failed",
+                        usage=usage_summary,
+                        metadata={**meta, "elapsed_s": elapsed},
                     )
                 raise Failure(
                     "blocked_live", f"Codex {stage} failed; see {log}/invocation.json"
                 )
-            result = json.loads(out.read_text()) if schema else out.read_text()
+            try:
+                result = json.loads(out.read_text()) if schema else out.read_text()
+                if not schema and not result.strip():
+                    raise ValueError("blank answer")
+            except (OSError, ValueError) as exc:
+                if ledger:
+                    ledger.settle_agent(key,tokens,"failed",usage=usage_summary,metadata={**meta,"elapsed_s":elapsed})
+                raise Failure("invalid_response",stage) from exc
             write(log / "result.json", result)
             edited = (
                 {
@@ -223,10 +314,15 @@ class CodexAgent:
                     "key": key,
                     "result_sha256": filehash(log / "result.json"),
                     "tokens": tokens,
+                    "usage": usage_summary,
+                    "elapsed_s": elapsed,
                     "edited_files": edited,
                 },
             )
             if ledger:
-                ledger.settle_agent(key, tokens, "succeeded")
+                ledger.settle_agent(
+                    key, tokens, "succeeded", usage=usage_summary, metadata={**meta, "elapsed_s": elapsed}
+                )
+            write(log / "invocation.json", {**read(log / "invocation.json"),"status":"succeeded"})
             pending.unlink(missing_ok=True)
             return result

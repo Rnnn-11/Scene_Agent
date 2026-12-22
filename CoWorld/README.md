@@ -1,5 +1,21 @@
 # Co-World
 
+## V5 原生 Blender
+
+默认的 `generate` 使用 Blender Python 建模并用 Cycles 渲染。交付目录包含可编辑的 `scene.blend` 和源码。运行需要 Python 3.13、Blender 和 Linux。默认使用 bubblewrap，[小米开发机与 GPT-6.2](docs/HARNESS-V5.md#小米开发机与-gpt-62) 使用 Landlock 和 seccomp。建模与渲染无需 Node 或 Chrome。
+
+```bash
+coworld generate --ablation C --prompt 'A furnished studio' --run studio-01 --prepare-only
+coworld status --run studio-01
+python -m pytest -q --import-mode=importlib -m 'not live' tests/unit/test_v5*.py
+```
+
+准备命令不会调用模型。默认 G 组在执行时需要本地 Qwen 权重。测试使用模拟模型并实际构建、重开和渲染场景。各组配置、恢复、计量和交付说明见 [V5 工作流](docs/HARNESS-V5.md)。
+
+2026-12-16 的[离线验收](docs/HARNESS-V5.md#离线验收记录)分批去重后 195 项通过，其中 V5 36 项。测试使用真实 Blender 和模拟模型，未进行线上评分。
+
+## 历史工作流与对照记录
+
 [CoWorld V4 整体方案、运行命令与验证范围](docs/HARNESS-V4.md) 覆盖分层规划、外围巡检、受控修复、Three.js 与 Blender 交付，以及官方运河题串行对照。使用 `generate --v4` 启用，历史运行保留原入口。
 
 Co-World 用 Python 驱动固定版本的 3DCodeVerse，用 Chrome 和 Three.js 采集对象级证据，并把图像或视频参考接入局部源码编辑。评测名称为「3DCodeVerse 历史场景题子集 × 当前 Scene Harness v2」。所有命令从本目录运行。
@@ -104,13 +120,13 @@ coworld --config configs/mvp.yaml eval run --experiment configs/experiment.yaml 
 
 本机通过的离线测试和两项 live 尝试的原始输出分别保存在[离线日志](runs/probes/pytest-release.log)和[live 日志](runs/probes/pytest-live.log)。上游历史题目出处和原始许可证在 [fixtures](tests/fixtures/upstream/) 中。Python 测试环境的精确依赖版本保存在[环境锁](configs/python313.lock.txt)。
 
-## 通用 Prompt 入口（开发分支，验收未完成）
+## 历史 V3 Prompt 入口
 
-`generate` 保存原文、原文定位的 SceneIntent、带假设的 ScenePlan、候选与验证交接、调用日志、快照和原生交付清单。配置与输入哈希在恢复时核对；未知状态的模型调用保留现场，不自动重发。Three.js 交付在独立副本重新构建之后发布；技术门禁通过不代表语义要求通过，未验项目在清单中保留。
+`generate --v3` 保存原文、原文定位的 SceneIntent、带假设的 ScenePlan、候选与验证交接、调用日志、快照和原生交付清单。配置与输入哈希在恢复时核对；未知状态的模型调用保留现场，不自动重发。Three.js 交付在独立副本重新构建之后发布；技术门禁通过不代表语义要求通过，未验项目在清单中保留。
 
 ```bash
-.venv/bin/coworld --config configs/prompt-scene.yaml generate --prompt '你的场景及用途' --run my-scene --prepare-only
-.venv/bin/coworld --config configs/prompt-scene.yaml generate --run my-scene --resume --live
+.venv/bin/coworld --config configs/prompt-scene.yaml generate --v3 --prompt '你的场景及用途' --run my-scene --prepare-only
+.venv/bin/coworld --config configs/prompt-scene.yaml generate --v3 --run my-scene --resume --live
 ```
 
 已使用 Codex CLI 0.174.0 调用指定的 `gpt-6.2-astra / high`。自拟山城的模型源码经接口和注册表修复后通过原生构建、采集和独立重开。FLUX 与 Wan VACE 分别产出真实图像和视频，独立候选将 FLUX 图与 VACE 关键帧交给源码编辑调用。正式运河题对照尚未启动。Blender 目前验证分区粗模 `.blend` 保存、重开与尺寸。庭园 fixture 用于编排回归。

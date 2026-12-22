@@ -1,4 +1,4 @@
-"""Read final canal-town submissions and compare the three preregistered pairs."""
+"""Read final submissions and compare preregistered pairs for any registered benchmark case."""
 
 import re
 from decimal import Decimal
@@ -37,8 +37,8 @@ def comparison_report(run, protocol):
         raise Failure('unfrozen_protocol', 'the official comparison requires a frozen protocol')
     groups = protocol['groups']
     pilot = protocol.get('scope') == 'preliminary'
-    if protocol['case']['id'] != 'scn_hard_canal_town' or groups != (1 if pilot else 3):
-        raise Failure('invalid_protocol', 'expected the registered canal-town pair count')
+    if groups != (1 if pilot else 3):
+        raise Failure('invalid_protocol', 'expected 1 pair for preliminary or 3 pairs for formal comparison')
     case = load_case(protocol['case']['id'])
     if protocol['case']['content_sha256'] != case['content_sha256']:
         raise Failure('invalid_protocol', 'official case hash disagrees with the upstream original')
@@ -50,8 +50,9 @@ def comparison_report(run, protocol):
     cells = {}
     scores = {}
     count = protocol['case']['must_have_count']
-    if count != 12:
-        raise Failure('invalid_protocol', 'expected the 12 official must-have items')
+    expected_count = len(case['must_have'])
+    if count != expected_count:
+        raise Failure('invalid_protocol', f'expected the {expected_count} official must-have items')
     required = [f'must{i}' for i in range(1, count + 1)]
     temporal = set(protocol['required_temporal_evidence'])
     for item in rows:

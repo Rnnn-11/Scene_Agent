@@ -64,6 +64,7 @@ class CodexCLITransport:
                     "model": self.model,
                     "effort": effort,
                     "billing_receipt": "not_obtained",
+                    "status": "running",
                     "stage": request.label,
                     "version": subprocess.check_output(
                         ["codex", "--version"], text=True
@@ -117,6 +118,12 @@ class CodexCLITransport:
                     ]
                 )
             started = time.monotonic()
+            def finish(status,code=None):
+                path = log / "invocation.json"
+                data = json.loads(path.read_text())
+                data.update(status=status,exit=code,elapsed_s=time.monotonic()-started)
+                path.write_text(json.dumps(data)+"\n")
+
             with (
                 (log / "events.jsonl").open("w") as stdout,
                 (log / "stderr.log").open("w") as stderr,
@@ -133,9 +140,11 @@ class CodexCLITransport:
                         ),
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
+                    finish("uncertain")
                     raise ModelError(
                         f"Codex CLI transport failed; see {log}: {exc}", attempts=1
                     ) from exc
+            finish("failed",proc.returncode)
             events = parse_codex_jsonl((log / "events.jsonl").read_text())
             usage = events.usage(self.model)
             usage.latency_ms = round((time.monotonic() - started) * 1000)
@@ -157,6 +166,9 @@ class CodexCLITransport:
                         usage=usage,
                         attempts=1,
                     ) from exc
+            if not result:
+                raise ModelError("empty response",usage=usage,attempts=1)
+            finish("succeeded",proc.returncode)
             return ChatResponse(
                 text=result,
                 parsed=parsed,

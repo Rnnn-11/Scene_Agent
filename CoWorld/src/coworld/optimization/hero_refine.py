@@ -1,0 +1,478 @@
+"""Stage 4 Multi-View Hero Prototype Refinement with anti-diffusion, L4 gates, and real-3D blind A/B."""
+
+import secrets
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Callable, Literal
+
+from PIL import Image
+from pydantic import Field
+
+from ..contracts import Strict
+from ..guidance import GuidanceResult, run_visual_guidance
+from ..workspace import Failure, filehash, read, write
+from ..world.ir import WorldIR
+
+
+class BlindABVerdict(Strict):
+    """Real 3D render-only blind A/B decision (Qwen target images are never passed to the judge)."""
+
+    winner: Literal['A', 'B', 'tie']
+    accepted: bool
+    gain: float = Field(default=0.0, ge=-1.0, le=1.0)
+    geometry: float | None = Field(default=None, ge=0.0, le=1.0)
+    material: float | None = Field(default=None, ge=0.0, le=1.0)
+    spatial: float | None = Field(default=None, ge=0.0, le=1.0)
+    motion: float | None = Field(default=None, ge=0.0, le=1.0)
+    remaining_issues: list[str] = Field(default_factory=list)
+    reason: str = ''
+    regression: bool = False
+
+
+class RefinementOutcome(Strict):
+    stage: Literal['global_refine', 'hero_refine', 'region_refine', 'boundary_refine']
+    target_id: str
+    accepted: bool
+    reverted: bool
+    status: Literal['accepted', 'reverted_diffusion', 'reverted_gate', 'reverted_ab']
+    guidance_tier: str = 'code_only'
+    changed_files: list[str] = Field(default_factory=list)
+    unauthorized_files: list[str] = Field(default_factory=list)
+    gate_errors: list[str] = Field(default_factory=list)
+    ab_verdict: BlindABVerdict | None = None
+
+
+def snapshot_source_hashes(workspace):
+    return {
+        str(p.relative_to(workspace)): filehash(p)
+        for p in workspace.rglob('*')
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def anonymous_views(paths, directory, label):
+    """Strip PNG metadata, including Blender frame, file and timing fields."""
+    result = {}
+    for i, path in enumerate(paths.values()):
+        name = f'view_{i:03d}'
+        dest = directory / f'{label}_{name}.png'
+        with Image.open(path) as image:
+            clean = image.convert('RGB')
+            clean.info.clear()
+            clean.save(dest)
+        result[name] = str(dest)
+    return result
+
+
+def _blind(before, after, judge, wd):
+    names = [c.name for c in before.cameras]
+    if (
+        not names
+        or list(before.rgb_paths) != names
+        or list(after.rgb_paths) != names
+        or before.cameras != after.cameras
+        or before.temporal != after.temporal
+    ):
+        raise Failure('invalid_capture', 'camera mismatch')
+    order = wd / 'private-order.json'
+    if not order.exists():
+        write(order, {'candidate': secrets.choice(('A', 'B'))})
+    candidate = read(order)['candidate']
+    a, b = (after, before) if candidate == 'A' else (before, after)
+    with tempfile.TemporaryDirectory() as tmp:
+        left = anonymous_views(a.rgb_paths, Path(tmp), 'A')
+        right = anonymous_views(b.rgb_paths, Path(tmp), 'B')
+        for key, path in left.items():
+            with Image.open(path) as first, Image.open(right[key]) as second:
+                if first.size != second.size:
+                    raise Failure('invalid_capture', 'resolution mismatch')
+        if all(filehash(path) == filehash(right[key]) for key, path in left.items()):
+            return None, False
+        verdict = BlindABVerdict.model_validate(judge(left, right, {}))
+        write(wd / 'ab-verdict.json', verdict.model_dump())
+        return (
+            verdict,
+            verdict.winner == candidate
+            and verdict.accepted
+            and not verdict.regression
+            and verdict.gain > 0,
+        )
+
+
+def transact(
+    *,
+    ir,
+    plan,
+    backend,
+    ws,
+    wd,
+    packet,
+    allowed,
+    author,
+    judge,
+    before,
+    stage,
+    target,
+    qm,
+    tier='code_only',
+    max_repairs=0,
+):
+    """Author and rebuild a disposable copy. Only a verified winner replaces the parent."""
+    wd.mkdir(parents=True, exist_ok=True)
+    changed = []
+
+    def finish(status, errors=(), unauthorized=(), verdict=None):
+        ok = status == 'accepted'
+        if qm and target in qm.entries:
+            scores = (
+                {k: getattr(verdict, k) for k in ('geometry', 'material', 'spatial', 'motion')}
+                if ok
+                else {}
+            )
+            qm.record_repair_outcome(
+                target,
+                accepted=ok,
+                gain=verdict.gain if ok else 0.0,
+                remaining_issues=verdict.remaining_issues if ok else None,
+                **scores,
+            )
+        return RefinementOutcome(
+            stage=stage,
+            target_id=target,
+            accepted=ok,
+            reverted=not ok,
+            status=status,
+            guidance_tier=tier,
+            changed_files=changed,
+            unauthorized_files=list(unauthorized),
+            gate_errors=list(errors),
+            ab_verdict=verdict,
+        )
+
+    paths = {f'assets/{p.id}.py' for p in ir.prototypes}
+    protected = {f'assets/{n.prototype_id}.py' for n in ir.nodes if not n.editable}
+    if not allowed or not allowed <= paths or allowed & protected:
+        return finish('reverted_diffusion', unauthorized=sorted(allowed - paths | allowed & protected))
+    parent = backend.validate_gates(ws, wd / 'parent-gates', ir=ir)
+    if not parent.passed:
+        raise Failure('invalid_parent', str(parent.errors))
+    with tempfile.TemporaryDirectory(dir=ws.parent) as tmp:
+        candidate = Path(tmp) / 'candidate'
+        shutil.copytree(ws, candidate)
+        original = snapshot_source_hashes(ws)
+        packet['allowed_paths'] = sorted(allowed)
+        packet['constraints'] = [r.model_dump() for r in ir.spatial_relations]
+        packet['instances'] = [
+            n.model_dump() for n in ir.nodes if f'assets/{n.prototype_id}.py' in allowed
+        ]
+        if qm and target in qm.entries:
+            entry = qm.entries[target]
+            packet['inspection'] = {
+                'issues': entry.unresolved_issues,
+                'prior_attempts': entry.repair_attempts,
+                'verified_views': entry.view_count,
+            }
+        author(packet, candidate)
+        links = [
+            str(p.relative_to(candidate))
+            for p in candidate.rglob('*')
+            if p.is_symlink() or (not p.is_dir() and (not p.is_file() or p.stat().st_nlink != 1))
+        ]
+        if links:
+            return finish('reverted_diffusion', unauthorized=links)
+        current = snapshot_source_hashes(candidate)
+        changed = sorted(
+            k for k in original.keys() | current.keys() if original.get(k) != current.get(k)
+        )
+        unauthorized = sorted(set(changed) - allowed)
+        if unauthorized:
+            return finish('reverted_diffusion', unauthorized=unauthorized)
+        if not changed:
+            return finish('reverted_ab', ['no edits'])
+        gate = backend.validate_gates(candidate, wd / 'after-gates', ir=ir)
+        if not gate.passed:
+            if max_repairs and all((candidate / path).is_file() for path in changed):
+                # Only checked in-scope sources enter the repair request. Start again from parent.
+                feedback = {
+                    'gate_errors': gate.errors,
+                    'failed_sources': {path: (candidate / path).read_text() for path in changed},
+                    'instruction': 'Fix the failed candidate in scope. The workspace is the original parent.',
+                }
+                write(wd / 'rejected-edit.json', feedback)
+                return transact(
+                    ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'repair',
+                    packet=dict(packet, repair=feedback), allowed=allowed, author=author,
+                    judge=judge, before=before, stage=stage, target=target, qm=qm, tier=tier,
+                    max_repairs=max_repairs - 1,
+                )
+            return finish('reverted_gate', gate.errors)
+        left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
+        permitted = {n.id for n in ir.nodes if f'assets/{n.prototype_id}.py' in changed}
+        # Refining a floating vessel legitimately updates dynamic CoWorld_FloatCut Boolean
+        # geometry on its declared floats_on fluid target (while source-file guards still
+        # guarantee the fluid target's own asset file was never modified).
+        derived_fluid_targets = {
+            rel.target
+            for rel in ir.spatial_relations
+            if rel.relation == 'floats_on' and rel.subject in permitted and rel.target in {n.id for n in ir.nodes}
+        }
+        permitted_signatures = permitted | derived_fluid_targets
+
+        def _check_invariants(left_data, right_data) -> list[str]:
+            """Separate environment, camera-track, and motion-track invariant checks with physical tolerances."""
+            failures: list[str] = []
+            if left_data.get('environment') != right_data.get('environment'):
+                failures.append('environment_changed')
+            l_samples = left_data.get('samples') or []
+            r_samples = right_data.get('samples') or []
+            if len(l_samples) != len(r_samples):
+                failures.append(f'sample_frame_count_changed:{len(l_samples)}->{len(r_samples)}')
+                return failures
+            for ls, rs in zip(l_samples, r_samples):
+                frame = ls.get('frame')
+                if frame != rs.get('frame'):
+                    failures.append(f'sample_frame_mismatch:{frame}->{rs.get("frame")}')
+                    continue
+                l_cams = ls.get('cameras') or {}
+                r_cams = rs.get('cameras') or {}
+                if set(l_cams) != set(r_cams):
+                    failures.append(f'camera_set_changed@frame={frame}')
+                else:
+                    for cid in sorted(l_cams):
+                        lp = l_cams[cid].get('position') or []
+                        rp = r_cams[cid].get('position') or []
+                        if len(lp) != len(rp) or sum((a - b) ** 2 for a, b in zip(lp, rp)) ** 0.5 > 1e-4:
+                            failures.append(f'camera_changed:{cid}@frame={frame}')
+                l_mot = ls.get('motion') or {}
+                r_mot = rs.get('motion') or {}
+                if set(l_mot) != set(r_mot):
+                    failures.append(f'motion_set_changed@frame={frame}')
+                else:
+                    for nid in sorted(l_mot):
+                        ld = float(l_mot[nid].get('displacement_m', 0.0))
+                        rd = float(r_mot[nid].get('displacement_m', 0.0))
+                        # Match v5_runner.py's 0.005 m physical motion tolerance so float32 mesh centroid
+                        # changes when refining a motion_code prototype do not trigger false diffusion rollbacks.
+                        if abs(ld - rd) > 0.005:
+                            failures.append(f'motion_changed:{nid}@frame={frame}({ld:.5f}->{rd:.5f})')
+            return failures
+
+        inv_failures = _check_invariants(left, right)
+        if inv_failures:
+            return finish('reverted_diffusion', inv_failures)
+        diffs = {
+            nid
+            for frame, stamps in left['signatures'].items()
+            for nid, value in stamps.items()
+            if value != right['signatures'][frame].get(nid)
+        }
+        if diffs - permitted_signatures:
+            return finish('reverted_diffusion', sorted(diffs - permitted_signatures))
+        if not diffs:
+            return finish('reverted_ab', ['no mesh or material change'])
+        try:
+            after = backend.capture_views_and_masks(
+                candidate, wd / 'after-views', ir=ir, cameras=before.cameras
+            )
+        except Failure as exc:
+            return finish('reverted_gate', [str(exc)])
+        if not any(after.coverage[n]['pixels'] for n in diffs):
+            return finish('reverted_ab', ['changed geometry invisible'])
+        if any(
+            not after.coverage[n]['pixels'] and before.coverage[n]['pixels'] for n in before.coverage
+        ):
+            return finish('reverted_gate', ['lost visibility'])
+        verdict, ok = _blind(before, after, judge, wd)
+        if ok and qm and target in qm.entries:
+            for name in ('geometry', 'material', 'spatial', 'motion'):
+                old = getattr(qm.entries[target], name)
+                score = getattr(verdict, name)
+                if old and old.score is not None and score is not None and score < old.score:
+                    ok = False
+        if not ok:
+            return finish('reverted_ab', verdict=verdict)
+        backup = Path(tmp) / 'previous'
+        ws.rename(backup)
+        try:
+            candidate.rename(ws)
+        except BaseException:
+            backup.rename(ws)
+            raise
+        return finish('accepted', verdict=verdict)
+
+
+def build_hero_refinement_packet(
+    *,
+    ir: WorldIR,
+    prototype_id: str,
+    source_ref: str,
+    source_code: str,
+    real_views: dict[str, str],
+    guidance: GuidanceResult | None,
+    video_reference: dict | None = None,
+    material_previews: dict | None = None,
+    grounded_design_delta: dict | None = None,
+    design_synthesis_enabled: bool = True,
+    edit_grounding_enabled: bool = True,
+) -> dict:
+    """Assemble the full multi-view Hero Refinement Input: source + whitebox + StyleBible + neighbors + 4 real views + visual target."""
+    proto = ir.prototype_map()[prototype_id]
+    instances = [n for n in ir.nodes if n.prototype_id == prototype_id]
+    regions = {n.region for n in instances}
+    neighbors = [
+        {'id': n.id, 'region': n.region, 'base': n.base, 'size': n.size, 'yaw': n.yaw}
+        for n in ir.nodes
+        if n.region in regions and n.prototype_id != prototype_id and n.authoring_mode != 'group'
+    ]
+    whitebox_constraints = [
+        {
+            'node_id': n.id,
+            'region': n.region,
+            'base': n.base,
+            'size': n.size,
+            'yaw': n.yaw,
+            'volumes': [v.model_dump() for v in n.effective_volumes()],
+        }
+        for n in instances
+    ]
+    relations = [
+        r.model_dump()
+        for r in ir.spatial_relations
+        if r.subject in {n.id for n in instances} or r.target in {n.id for n in instances}
+    ]
+    qwen_block = None
+    if guidance is not None and guidance.admitted:
+        qwen_block = {
+            'target_image': str(Path(guidance.bundle_dir) / 'target.png'),
+            'admission_tier': guidance.admission.tier,
+            'whitebox_has_priority': True,
+            'allowed_uses': guidance.admission.allowed_uses,
+            'forbidden_uses': guidance.admission.forbidden_uses,
+        }
+    has_visual = bool(qwen_block or video_reference)
+    pkt = {
+        'prototype_id': prototype_id,
+        'source_ref': source_ref,
+        'current_source': source_code,
+        'prototype': proto.model_dump(),
+        'whitebox_constraints': whitebox_constraints,
+        'spatial_relations': relations,
+        'style_bible': ir.style_bible.model_dump() if ir.style_bible else None,
+        'neighbors': neighbors,
+        'real_views': dict(real_views),  # front / back / side / top real 3D renders
+        'qwen_reference': qwen_block,
+        'video_reference': video_reference,
+        'material_previews': material_previews,
+        'grounded_design_delta': grounded_design_delta if (design_synthesis_enabled and edit_grounding_enabled) else None,
+        'design_synthesis_enabled': design_synthesis_enabled,
+        'edit_grounding_enabled': edit_grounding_enabled,
+        'visual_advice_mode': (
+            'grounded_design_delta'
+            if (has_visual and design_synthesis_enabled and edit_grounding_enabled and grounded_design_delta)
+            else 'raw_reference_direct'
+            if (has_visual and not design_synthesis_enabled)
+            else 'ungrounded_visual_advice'
+            if (has_visual and not edit_grounding_enabled)
+            else 'code_only'
+        ),
+        'mode': 'render_to_edit' if has_visual else 'code_only',
+    }
+    return pkt
+
+
+def refine_hero_prototype(
+    *,
+    ir: WorldIR,
+    plan,
+    backend,
+    workspace: Path,
+    work_dir: Path,
+    prototype_id: str,
+    source_ref: str,
+    author_fn: Callable[[dict, Path], None],
+    ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
+    daemon=None,
+    guidance_executor: Callable[[str, str | None, Path], dict | None] | None = None,
+    material_previews: dict | None = None,
+    design_synthesis_enabled: bool = True,
+    edit_grounding_enabled: bool = True,
+    quality_map=None,
+    max_repairs=0,
+    seed: int = 0,
+) -> RefinementOutcome:
+    """Execute Stage 4 Hero multi-view refinement with anti-diffusion, L4 gate check and real-3D blind A/B."""
+    ws = Path(workspace)
+    wd = Path(work_dir)
+    wd.mkdir(parents=True, exist_ok=True)
+    if source_ref != f'assets/{prototype_id}.py' or prototype_id not in ir.prototype_map():
+        raise Failure('invalid_path', source_ref)
+    target_file = ws / source_ref
+    if not target_file.is_file():
+        raise Failure('missing_source', f'Hero prototype source not found: {target_file}')
+
+    # 1. Capture real 4-view (front/back/side/top) renders + masks BEFORE editing.
+    focus = next(n.id for n in ir.nodes if n.prototype_id == prototype_id)
+    before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, hero_target=focus)
+
+    # 2. Optional visual guidance (routed strictly through ReferenceRouter when guidance_executor is provided).
+    guidance: GuidanceResult | None = None
+    video_reference: dict | None = None
+    grounded_delta: dict | None = None
+    front_img = before_cap.rgb_paths.get('hero_front') or next(iter(before_cap.rgb_paths.values()), None)
+    front_mask = before_cap.mask_paths.get('hero_front')
+    if guidance_executor is not None and front_img and Path(front_img).is_file():
+        routed = guidance_executor(front_img, front_mask, wd / 'reference')
+        if routed:
+            guidance = routed.get('guidance')
+            video_reference = routed.get('video_reference')
+            grounded_delta = routed.get('grounded_design_delta')
+    elif daemon is not None and front_img and Path(front_img).is_file():
+        proto = ir.prototype_map()[prototype_id]
+        guidance = run_visual_guidance(
+            daemon,
+            dest_dir=wd / 'reference',
+            scope='hero_prototype',
+            target_id=prototype_id,
+            source_image=front_img,
+            source_mask=front_mask,
+            style_bible=ir.style_bible,
+            style_fallback=ir.style,
+            visible_context=f'Hero prototype {prototype_id} ({proto.category}) rendered in scene context with neighbors.',
+            refinement_focus=f'{proto.brief}. Checks: {", ".join(proto.checks)}.',
+            seed=seed,
+            max_repairs=max_repairs,
+        )
+
+    packet = build_hero_refinement_packet(
+        ir=ir,
+        prototype_id=prototype_id,
+        source_ref=source_ref,
+        source_code=target_file.read_text(encoding='utf-8'),
+        real_views=before_cap.rgb_paths,
+        guidance=guidance,
+        video_reference=video_reference,
+        material_previews=material_previews,
+        grounded_design_delta=grounded_delta,
+        design_synthesis_enabled=design_synthesis_enabled,
+        edit_grounding_enabled=edit_grounding_enabled,
+    )
+    write(wd / 'hero-packet.json', {k: v for k, v in packet.items() if k != 'current_source'})
+
+    return transact(
+        ir=ir,
+        plan=plan,
+        backend=backend,
+        ws=ws,
+        wd=wd,
+        packet=packet,
+        allowed={source_ref},
+        author=author_fn,
+        judge=ab_judge_fn,
+        before=before_cap,
+        stage='hero_refine',
+        target=prototype_id,
+        qm=quality_map,
+        max_repairs=max_repairs,
+        tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
+    )

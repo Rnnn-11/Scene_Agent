@@ -1,0 +1,770 @@
+"""Blender-only assembly, isolated compilation and measured Cycles evidence."""
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from ..scene_records import ScenePlan
+from ..workspace import Failure, canonical, digest, filehash, read, write
+from ..world.ir import WorldIR
+from ..world.lookdev import LookdevSnapshot
+from ..world.spatial import passage_role
+from ..world.massing import _support_elevation, ir_conflicts, save_ir_whitebox
+from .base import (
+    AssembleResult,
+    CameraSpec,
+    CaptureBundle,
+    CompileResult,
+    DeliverableManifest,
+    GateResult,
+    build_inspection_cameras,
+)
+
+RUNTIME = Path(__file__).resolve().parents[3] / 'runtime/blender'
+BLENDER_RUNNER = RUNTIME / 'v5_runner.py'
+PARAMETRIC_KIT_PY = (RUNTIME / 'v5_kit.py').read_text()
+
+
+def _compute_mask_coverage(mask_paths, id_palette, owners=None):
+    """Each mesh gets a distinct code. Sum disjoint pixels per logical instance."""
+    owners = owners or {key: key for key in id_palette}
+    codes = {r * 65536 + g * 256 + b: key for key, (r, g, b) in id_palette.items()}
+    if not codes or 0 in codes or len(codes) != len(id_palette):
+        raise Failure('invalid_capture', 'ambiguous mask palette')
+    counts = {key: {} for key in id_palette}
+    total = 0
+    for name, path in mask_paths.items():
+        with Image.open(path) as image:
+            arr = np.asarray(image.convert('RGB'), dtype=np.uint32)
+        vals, pixels = np.unique(
+            arr @ np.array([65536, 256, 1], dtype=np.uint32), return_counts=True
+        )
+        hist = dict(zip(vals.tolist(), pixels.tolist()))
+        total += arr.shape[0] * arr.shape[1]
+        for code, key in codes.items():
+            counts[key][name] = hist.get(code, 0)
+
+    def summarize(row, threshold):
+        return dict(
+            per_view=row,
+            pixels=sum(row.values()),
+            views=sum(p > 0 for p in row.values()),
+            coverage_ratio=round(sum(row.values()) / total, 7),
+            verified_views=sum(p >= threshold for p in row.values()),
+            status='verified' if max(row.values()) >= threshold else 'unverified',
+        )
+
+    stats = {}
+    for nid in sorted(set(owners.values())):
+        components = {k: summarize(counts[k], 64) for k, v in owners.items() if v == nid}
+        row = {cam: sum(v['per_view'][cam] for v in components.values()) for cam in mask_paths}
+        stats[nid] = dict(summarize(row, 512), components=components)
+    return stats
+
+
+def _mesh_feedback(conflicts, scene):
+    """Show different failure kinds before repeated instances and frames."""
+    counts = Counter(e['kind'] for e in conflicts)
+    prototypes = {n.id: n.prototype_id for n in scene.nodes}
+    first, more, seen = {}, [], set()
+    for e in conflicts:
+        kind = e['kind']
+        key = (kind, tuple(prototypes.get(i, i) for i in e.get('ids', [])))
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind not in first:
+            first[kind] = e
+        elif len(more) < 12:
+            more.append(e)
+    examples = list(first.values()) + more[:max(0, 12 - len(first))]
+    return dict(counts=dict(counts), examples=examples)
+
+
+def _metadata(ir, plan):
+    ordered = ir.validate_tree(plan)
+    bound = {t['node_id'] for t in ir.motion_graph}
+    if any(n.authoring_mode == 'motion_code' and n.id not in bound for n in ordered):
+        raise Failure('invalid_ir', 'motion prototype requires an explicit track')
+    if ir.style_bible and ir.style_bible.anchor_sha256:
+        style = ir.style_bible.model_copy(
+            update={'anchor_ref': 'sha256/' + ir.style_bible.anchor_sha256}
+        )
+        ir = ir.model_copy(update={'style_bible': style})
+    zones = {r.id: r.zone for r in plan.regions}
+    by_id = {n.id: n for n in ir.nodes}
+    contact = {
+        r.subject
+        for r in ir.spatial_relations
+        if r.relation in ('attached_to', 'floats_on', 'embedded_in', 'supported_by')
+    }
+
+    attached = {(r.subject, r.target) for r in ir.spatial_relations if r.relation == 'attached_to'}
+    supported = {r.subject for r in ir.spatial_relations if r.relation == 'supported_by'}
+
+    def volume_spec(node, v):
+        expected = None
+        if (
+            v.grounded
+            and node.grounded
+            and v.kind == 'solid'
+            and node.id not in contact
+            and node.support not in by_id
+        ):
+            expected = _support_elevation(node, by_id, ir.terrain, v.base[0], v.base[2])
+        # A lateral attachment may coexist with a grounded base. Only use terrain
+        # when it independently corroborates the declared base elevation.
+        if (node.grounded and v.grounded and v.kind == 'solid' and node.id not in supported
+                and (node.id, node.support) in attached):
+            terrain = _support_elevation(node, by_id, ir.terrain, v.base[0], v.base[2])
+            if abs(terrain - v.base[1]) <= 0.015:
+                expected = terrain
+        spec = dict(v.model_dump(), ground_y=expected)
+        if v.kind == 'void':
+            spec['passage'] = passage_role(v.role)
+        return spec
+
+    instances = [
+        dict(
+            n.model_dump(),
+            zone=zones[n.region],
+            materials=ir.materials,
+            size=n.effective_size(),
+            scale=[1.0, 1.0, 1.0],
+            bounds=[volume_spec(n, v) for v in n.effective_volumes()],
+        )
+        for n in ordered
+        if n.authoring_mode != 'group'
+    ]
+
+    def track(t):
+        return dict(t, frames=t.get('frames', [1 + 24 * i for i in range(len(t['points']))]))
+
+    motion = list(map(track, ir.motion_graph))
+    cameras = list(map(track, ir.camera_graph))
+    keys = sorted({1, *(f for t in motion + cameras for f in t['frames'])})
+    frames = sorted(set(keys + [(a + b) // 2 for a, b in zip(keys, keys[1:])]))
+    meta = dict(
+        ir_sha256=ir.fingerprint(),
+        ir=ir.model_dump(),
+        plan=plan.model_dump(),
+        instances=instances,
+        expected_nodes=[n['id'] for n in instances],
+        background=[0.35, 0.34, 0.33, 1] if ir.interior else [0.52, 0.65, 0.84, 1],
+        cameras=cameras,
+        motion=motion,
+        frames=frames,
+        default_view=build_inspection_cameras(ir)[1][0].model_dump(),
+    )
+    if isinstance(ir.environment, dict) and 'lookdev' in ir.environment and ir.environment['lookdev']:
+        snap = LookdevSnapshot.model_validate(ir.environment['lookdev'])
+        meta['lookdev'] = snap.to_blender_payload()
+    return meta
+
+
+def _parametric_source(proto):
+    spec = proto.model_dump(exclude={'source_ref', 'source_sha256'})
+    return (
+        'from assets.parametric_kit import build_parametric\n'
+        f'PROTOTYPE_SPEC = {spec!r}\n\n'
+        'def build(instance_spec, collection, root_origin):\n'
+        '    return build_parametric(instance_spec, PROTOTYPE_SPEC, collection, root_origin)\n'
+    )
+
+
+def source_hashes(ws):
+    paths = [ws / 'scene_main.py', ws / 'world-ir-meta.json', *sorted((ws / 'assets').glob('*.py'))]
+    if any(p.is_symlink() for p in ws.rglob('*')):
+        raise Failure('invalid_workspace', 'symlinks not allowed')
+    return {str(p.relative_to(ws)): filehash(p) for p in paths}
+
+
+class BlenderNativeBackend:
+    backend = 'blender'
+
+    def __init__(self, cfg=None):
+        self.cfg = cfg or {}
+        self.blender_bin = shutil.which(self.cfg.get('blender_binary', 'blender'))
+
+    def _require_blender(self):
+        if not self.blender_bin:
+            raise Failure('missing_backend', 'Blender executable not found')
+        mode = self.cfg.get('sandbox', 'bwrap')
+        if mode not in ('bwrap', 'landlock'):
+            raise Failure('missing_sandbox', 'unknown Blender sandbox')
+        if mode == 'bwrap' and not shutil.which('bwrap'):
+            raise Failure('missing_sandbox', 'bubblewrap required')
+        return str(Path(self.blender_bin).resolve())
+
+    def _worker(self, action, ws, out, request=None):
+        """Stage the required inputs only and run the worker under the configured sandbox."""
+        blender = self._require_blender()
+        out.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
+            inputs.mkdir()
+            outputs.mkdir()
+            if action == 'build':
+                paths = source_hashes(ws)
+            elif action == 'preview' and (request or {}).get('kind') == 'material_dual_light':
+                paths = []
+            else:
+                paths = ['scene.blend', 'world-ir-meta.json']
+            for rel in paths:
+                (inputs / rel).parent.mkdir(exist_ok=True)
+                shutil.copyfile(ws / rel, inputs / rel)
+            write(inputs / 'request.json', request or {})
+            resources = [
+                Path(p) for p in ('/usr/share', '/usr/lib', '/lib', '/lib64') if Path(p).is_dir()
+            ]
+            binary = Path(blender)
+            # Preserve the portable Blender distribution's relative resource layout.
+            bundled = []
+            if binary.parent != Path('/usr/bin'):
+                bundled = [
+                    d
+                    for d in binary.parent.iterdir()
+                    if d.is_dir() and (d.name == 'lib' or re.fullmatch(r'\d+\.\d+', d.name))
+                ]
+            home = '/tmp'
+            if self.cfg.get('sandbox') == 'landlock':
+                scratch = Path(tmp) / 'scratch'
+                scratch.mkdir()
+                home = str(scratch)
+                cmd = [
+                    sys.executable,
+                    '-I',
+                    '-S',
+                    str(RUNTIME / 'v5_landlock.py'),
+                    blender,
+                    str(BLENDER_RUNNER),
+                    str(inputs),
+                    str(outputs),
+                    home,
+                    action,
+                    *map(str, resources + bundled),
+                ]
+            else:
+                cmd = [
+                    shutil.which('bwrap'),
+                    '--unshare-all',
+                    '--die-with-parent',
+                    '--new-session',
+                    '--cap-drop',
+                    'ALL',
+                    '--dev',
+                    '/dev',
+                    '--proc',
+                    '/proc',
+                    '--tmpfs',
+                    '/tmp',
+                ]
+                for path in [
+                    *map(str, resources),
+                    '/usr/bin',
+                    '/etc/alternatives',
+                    '/etc/ld.so.cache',
+                ]:
+                    if Path(path).exists():
+                        cmd += ['--ro-bind', path, path]
+                if binary.parent != Path('/usr/bin'):
+                    cmd += ['--ro-bind', blender, '/runtime/blender']
+                    for folder in bundled:
+                        cmd += ['--ro-bind', str(folder), '/runtime/' + folder.name]
+                    blender = '/runtime/blender'
+                cmd += [
+                    '--ro-bind',
+                    str(inputs),
+                    '/work',
+                    '--ro-bind',
+                    str(BLENDER_RUNNER),
+                    '/worker.py',
+                    '--bind',
+                    str(outputs),
+                    '/out',
+                    '--chdir',
+                    '/work',
+                    blender,
+                    '-b',
+                    '-noaudio',
+                    '-t',
+                    '2',
+                    '--factory-startup',
+                    '--disable-autoexec',
+                    '--python-exit-code',
+                    '1',
+                    '--python',
+                    '/worker.py',
+                    '--',
+                    '/work',
+                    '/out',
+                    action,
+                ]
+            log = out / (action + '.log')
+            timeout = self.cfg.get('timeout_s', 300)
+            with log.open('w') as fh:
+                print(f'[V5] {action} launch, timeout={timeout}s', file=fh, flush=True)
+                try:
+                    result = subprocess.run(
+                        cmd,
+                        check=False,
+                        stdout=fh,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env={
+                            'PATH': '/usr/bin:/bin',
+                            'HOME': home,
+                            'TMPDIR': home,
+                            'LANG': 'C.UTF-8',
+                            'OMP_NUM_THREADS': '2',
+                            'OPENBLAS_NUM_THREADS': '1',
+                            'PYTHONDONTWRITEBYTECODE': '1',
+                            'PYTHONHASHSEED': '0',
+                            'PYTHONUNBUFFERED': '1',
+                        },
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    with log.open('rb') as stream:
+                        stream.seek(max(0, log.stat().st_size - 1200))
+                        tail = stream.read(1200).decode(errors='replace').strip()
+                    raise Failure(
+                        'blender_timeout', f'{action} timed out after {timeout}s. Log tail: {tail}'
+                    ) from exc
+            if result.returncode or any(
+                not f.is_file() or f.is_symlink() for f in outputs.iterdir()
+            ):
+                raise Failure('blender_failed', log.read_text(errors='replace')[-1200:])
+            report = outputs / 'report.json'
+            if not report.is_file():
+                raise Failure('blender_failed', 'missing worker report')
+            data = read(report)
+            if action == 'build':
+                blend = outputs / 'scene.blend'
+                if not blend.is_file() or blend.stat().st_size == 0:
+                    raise Failure('blender_failed', 'missing scene.blend')
+                shutil.copyfile(blend, ws / 'scene.blend')
+            if action == 'capture':
+                kinds = ('rgb',) if (request or {}).get('skip_masks') else ('rgb', 'mask')
+                for kind in kinds:
+                    for cam in request['cameras']:
+                        name = cam['name']
+                        rel = f'{name}_{kind}.png'
+                        with Image.open(outputs / rel) as img:
+                            if img.size != (request['width'], request['height']):
+                                raise Failure('invalid_capture', 'wrong resolution')
+                            img.verify()
+                        shutil.copyfile(outputs / rel, out / rel)
+                        data[kind + '_paths'][name] = str(out / rel)
+            elif action == 'preview':
+                if (request or {}).get('kind') == 'material_dual_light':
+                    for key, rel in (('primary_rgb', 'material_primary.png'), ('secondary_rgb', 'material_secondary.png')):
+                        src_img = outputs / rel
+                        with Image.open(src_img) as img:
+                            img.verify()
+                        shutil.copyfile(src_img, out / rel)
+                        data[key] = str(out / rel)
+                else:
+                    copied = {}
+                    for name, src_path in (data.get('image_paths') or {}).items():
+                        rel = Path(src_path).name
+                        src_img = outputs / rel
+                        with Image.open(src_img) as img:
+                            img.verify()
+                        shutil.copyfile(src_img, out / rel)
+                        copied[name] = str(out / rel)
+                    data['image_paths'] = copied
+            write(out / f'blender-{action}.json', data)
+            return data
+
+    def _ensure(self, ws, ir=None, log_dir: Path | None = None):
+        self._require_blender()
+        hashes = source_hashes(ws)
+        meta = read(ws / 'world-ir-meta.json')
+        plan = ScenePlan.model_validate(meta['plan'])
+        stored = WorldIR.model_validate(meta['ir'])
+        if meta != _metadata(stored, plan):
+            raise Failure('stale_revision', 'inconsistent scene metadata')
+        scene = ir or stored
+        originals = stored.prototype_map()
+        if scene.prototype_map().keys() != originals.keys():
+            raise Failure('stale_revision', 'changed prototype registry requires new sources')
+        for pid, proto in scene.prototype_map().items():
+            old = originals[pid]
+            if old.authoring_mode != proto.authoring_mode:
+                raise Failure('stale_revision', 'authoring mode change requires new sources')
+            if proto.authoring_mode == 'parametric' and _parametric_source(
+                old
+            ) != _parametric_source(proto):
+                module = ws / 'assets' / f'{pid}.py'
+                if module.read_text() != _parametric_source(old):
+                    raise Failure('stale_revision', 'cannot overwrite a customized prototype')
+                module.write_text(_parametric_source(proto))
+                hashes[f'assets/{pid}.py'] = filehash(module)
+        expected = {'assets/' + p.id + '.py' for p in scene.prototypes}
+        unexpected = (
+            set(hashes)
+            - expected
+            - {
+                'assets/parametric_kit.py',
+                'assets/__init__.py',
+                'scene_main.py',
+                'world-ir-meta.json',
+            }
+        )
+        if unexpected:
+            raise Failure('invalid_workspace', 'unbound source module')
+        bound = []
+        for proto in scene.prototypes:
+            rel = f'assets/{proto.id}.py'
+            if rel not in hashes:
+                raise Failure('missing_source', rel)
+            bound.append(proto.model_copy(update=dict(source_ref=rel, source_sha256=hashes[rel])))
+        requested = _metadata(scene.model_copy(update=dict(prototypes=bound)), plan)
+        if meta != requested:
+            meta = requested
+            write(ws / 'world-ir-meta.json', meta)
+            hashes = source_hashes(ws)
+        stamp = ws / 'build.json'
+        blend = ws / 'scene.blend'
+        key = digest(canonical([hashes, filehash(BLENDER_RUNNER)]))
+        if stamp.exists() and blend.is_file():
+            old = read(stamp)
+            if old.get('key') == key and old.get('blend') == filehash(blend):
+                return meta
+        stamp.unlink(missing_ok=True)
+        blend.unlink(missing_ok=True)
+        # Keep worker logs and diagnostics strictly outside the scene workspace so
+        # source/artifact transactions never observe extraneous build logs as edits.
+        build_log_dir = Path(log_dir) if log_dir is not None else ws.parent / f'.{ws.name}-build-logs'
+        self._worker('build', ws, build_log_dir)
+        write(
+            stamp, dict(key=key, blend=filehash(blend), sources=hashes, ir_sha256=meta['ir_sha256'])
+        )
+        return meta
+
+    def render_proxy(self, ir: WorldIR, plan, out_dir: Path, *, cameras=None) -> dict:
+        out_dir = Path(out_dir)
+        files = save_ir_whitebox(out_dir, ir, plan, cameras=cameras)
+        return {
+            'backend': self.backend,
+            'obj': str(files[0]),
+            'review': str(files[1]),
+            'summary': read(files[1]),
+        }
+
+    def compile_parametric(self, ir: WorldIR, plan, workspace: Path) -> CompileResult:
+        ws = Path(workspace)
+        assets_dir = ws / 'assets'
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / '__init__.py').write_text('', encoding='utf-8')
+        kit_path = assets_dir / 'parametric_kit.py'
+        kit_path.write_text(PARAMETRIC_KIT_PY, encoding='utf-8')
+
+        compiled: dict[str, str] = {}
+        hashes: dict[str, str] = {}
+        for proto in ir.prototypes:
+            if proto.authoring_mode != 'parametric':
+                continue
+            rel = f'assets/{proto.id}.py'
+            target = ws / rel
+            code = _parametric_source(proto)
+            target.write_text(code, encoding='utf-8')
+            compiled[proto.id] = rel
+            hashes[proto.id] = filehash(target)
+
+        return CompileResult(
+            backend=self.backend,
+            compiled_prototypes=compiled,
+            source_hashes=hashes,
+            shared_library='assets/parametric_kit.py',
+        )
+
+    def assemble(
+        self,
+        ir: WorldIR,
+        plan,
+        workspace: Path,
+        custom_sources: dict[str, str] | None = None,
+    ) -> AssembleResult:
+        ws = Path(workspace)
+        ws.mkdir(parents=True, exist_ok=True)
+        self._require_blender()
+        if any(p.is_symlink() for p in ws.rglob('*')):
+            raise Failure('invalid_workspace', 'symlinks not allowed')
+        meta = _metadata(ir, plan)
+        custom = custom_sources or {}
+        comp = self.compile_parametric(ir, plan, ws)
+
+        proto_refs: dict[str, dict[str, str]] = {}
+        for pid, rel in comp.compiled_prototypes.items():
+            proto_refs[pid] = {'source_ref': rel, 'source_sha256': comp.source_hashes[pid]}
+
+        for proto in ir.prototypes:
+            if proto.authoring_mode == 'parametric':
+                continue
+            rel = f'assets/{proto.id}.py'
+            target = ws / rel
+            if not custom.get(proto.id, '').strip():
+                raise Failure('missing_source', proto.id)
+            target.write_text(custom[proto.id])
+            proto_refs[proto.id] = dict(source_ref=rel, source_sha256=filehash(target))
+        shutil.copyfile(RUNTIME / 'v5_scene.py', ws / 'scene_main.py')
+        write(ws / 'world-ir-meta.json', meta)
+        self._ensure(ws, ir)
+        return AssembleResult(
+            backend='blender',
+            workspace=str(ws),
+            entrypoint='scene_main.py',
+            mounted_nodes=meta['expected_nodes'],
+            prototype_refs=proto_refs,
+            ir_sha256=ir.fingerprint(),
+        )
+
+    def validate_gates(self, workspace, out_dir, *, ir=None):
+        ws, out = Path(workspace), Path(out_dir)
+        errors, checks = [], {}
+        l4 = dict(status='unverified', conflicts=[])
+        try:
+            for rel in source_hashes(ws):
+                if rel.endswith('.py'):
+                    compile((ws / rel).read_text(), rel, 'exec')
+            checks['py_syntax'] = {'status': 'pass'}
+            meta = self._ensure(ws, ir)
+            scene = WorldIR.model_validate(meta['ir'])
+            conflicts = ir_conflicts(
+                scene, ScenePlan.model_validate(meta['plan']), cameras=scene.camera_graph
+            )
+            checks['whitebox'] = dict(conflicts=conflicts, status='fail' if conflicts else 'pass')
+            if conflicts:
+                errors.append(str(conflicts[:5]))
+            data = self._worker('validate', ws, out)
+            checks['blender_reopen_and_bvh'] = data
+            l4 = data['l4_mesh_check']
+            if data['status'] != 'pass' or l4['status'] != 'verified':
+                errors.append(str(dict(missing=data['missing_nodes'], **_mesh_feedback(l4['conflicts'], scene))))
+        except (Failure, OSError, ValueError, SyntaxError) as exc:
+            checks.setdefault('py_syntax', {'status': 'fail'})
+            errors.append(str(exc))
+        report = GateResult(
+            backend='blender', passed=not errors, checks=checks, l4_mesh_check=l4, errors=errors
+        )
+        write(out / 'v5-gates.json', report.model_dump())
+        return report
+
+    def capture_views_and_masks(
+        self,
+        workspace,
+        out_dir,
+        *,
+        ir=None,
+        cameras=None,
+        interior=False,
+        hero_target=None,
+        width=None,
+        height=None,
+        samples=None,
+        clip_start: float = 0.10,
+        skip_masks: bool = False,
+        denoise: bool = False,
+        subframes: dict[str, float] | None = None,
+    ):
+        ws, out = Path(workspace), Path(out_dir).resolve()
+        self._require_blender()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        meta = self._ensure(ws, ir)
+        ir = ir or WorldIR.model_validate(meta['ir'])
+        mode, default = build_inspection_cameras(ir, interior=interior, hero_target=hero_target)
+        cams = list(default if cameras is None else cameras)
+        if cameras is None and not hero_target:
+            for idx, t in enumerate(meta['cameras'] or ([{}] if meta['motion'] else [])):
+                for frame in meta['frames']:
+                    cams.append(
+                        CameraSpec(
+                            name=f'shot_{idx}_{frame}',
+                            frame=frame,
+                            track=idx if t else None,
+                            position=t['points'][0] if t else default[0].position,
+                            target=t.get('target', default[0].target),
+                            fov=t.get('fov', default[0].fov),
+                        )
+                    )
+        if hero_target and not any(
+            hero_target in (n.id, n.prototype_id) for n in ir.nodes if n.prototype_id
+        ):
+            raise Failure('invalid_capture', 'unknown hero')
+        if not cams or len({c.name for c in cams}) != len(cams):
+            raise Failure('invalid_capture', 'empty or duplicate cameras')
+        size = self.cfg.get('size', [256, 192])
+        cam_payload = []
+        for c in cams:
+            item = c.model_dump()
+            if subframes and c.name in subframes:
+                item['subframe'] = float(subframes[c.name])
+            cam_payload.append(item)
+        req = dict(
+            cameras=cam_payload,
+            width=width or size[0],
+            height=height or size[1],
+            samples=samples or self.cfg.get('samples', 6),
+            clip_start=float(clip_start),
+            skip_masks=bool(skip_masks),
+            denoise=bool(denoise),
+        )
+        write(out / 'capture-request.json', req)
+        data = self._worker('capture', ws, out, req)
+        for cam in cams:
+            actual = data['temporal'][cam.name]
+            if cam.track is not None:
+                cam.position = actual['position']
+        if skip_masks:
+            coverage = {}
+            mask_paths = {}
+        else:
+            coverage = _compute_mask_coverage(data['mask_paths'], data['id_palette'], data['owners'])
+            if set(coverage) != set(meta['expected_nodes']) or not any(
+                c['pixels'] for c in coverage.values()
+            ):
+                raise Failure('invalid_capture', 'missing objects or entirely empty masks')
+            mask_paths = data['mask_paths']
+        bundle = CaptureBundle(
+            backend='blender',
+            capture_mode=mode,
+            cameras=cams,
+            rgb_paths=data['rgb_paths'],
+            mask_paths=mask_paths,
+            coverage=coverage,
+            temporal=data['temporal'],
+            out_dir=str(out),
+        )
+        write(out / 'capture-bundle.json', bundle.model_dump())
+        return bundle
+
+    def precheck_cameras(
+        self,
+        workspace,
+        out_dir,
+        *,
+        ir=None,
+        camera_specs: list[dict],
+        width: int = 256,
+        height: int = 192,
+        clip_start: float = 0.10,
+        check_near_occlusion: bool = False,
+        interior: bool = False,
+        near_occlusion_dist_m: float | None = None,
+    ) -> dict:
+        """Run deterministic 0-LLM BVH camera precheck in Blender BEFORE invoking Cycles."""
+        ws, out = Path(workspace), Path(out_dir).resolve()
+        self._require_blender()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        self._ensure(ws, ir)
+        req = dict(
+            cameras=camera_specs,
+            width=int(width),
+            height=int(height),
+            clip_start=float(clip_start),
+            check_near_occlusion=bool(check_near_occlusion),
+            interior=bool(interior),
+        )
+        if near_occlusion_dist_m is not None:
+            req['near_occlusion_dist_m'] = float(near_occlusion_dist_m)
+        write(out / 'precheck-request.json', req)
+        return self._worker('precheck', ws, out, req)
+
+    def render_geometry_preview(
+        self,
+        workspace,
+        out_dir,
+        *,
+        ir=None,
+        cameras: list[CameraSpec],
+        engine: str = 'BLENDER_WORKBENCH',
+        width: int = 256,
+        height: int = 192,
+    ) -> dict:
+        """Render S6 clay preview via Workbench/EEVEE with deterministic headless software fallback."""
+        ws, out = Path(workspace), Path(out_dir).resolve()
+        self._require_blender()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        self._ensure(ws, ir)
+        req = dict(
+            kind='clay',
+            engine=engine,
+            cameras=[c.model_dump() for c in cameras],
+            width=int(width),
+            height=int(height),
+        )
+        try:
+            return self._worker('preview', ws, out, req)
+        except Failure as exc:
+            if exc.code != 'blender_failed' or engine == 'software_silhouette':
+                raise
+            # Process-level OpenGL/EGL exit in headless Linux -> deterministic software silhouette fallback.
+            fallback_req = dict(req, engine='software_silhouette', fallback_reason=str(exc)[-240:])
+            res = self._worker('preview', ws, out, fallback_req)
+            res['engine_requested'] = engine
+            res['fallback_used'] = True
+            return res
+
+    def render_material_preview(
+        self,
+        out_dir,
+        *,
+        material_spec: dict,
+        lookdev: dict | None = None,
+        long_edge_px: int = 512,
+        samples: int = 6,
+    ) -> dict:
+        """Render isolated 512px dual-light Cycles preview for a material family (never mutates S4 Lookdev)."""
+        out = Path(out_dir).resolve()
+        self._require_blender()
+        req = dict(
+            kind='material_dual_light',
+            material_spec=material_spec,
+            lookdev=lookdev or {},
+            long_edge_px=int(long_edge_px),
+            samples=int(samples),
+        )
+        return self._worker('preview', out, out, req)
+
+    def export_deliverable(self, workspace, out_dir):
+        ws, dest = Path(workspace), Path(out_dir).resolve()
+        if not (ws / 'scene.blend').is_file():
+            raise Failure('missing_deliverable', 'scene.blend')
+        self._ensure(ws)
+        if dest.exists() and any(dest.iterdir()):
+            raise Failure('delivery_exists', str(dest))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp) / 'delivery'
+            for rel in [*source_hashes(ws), 'scene.blend', 'build.json']:
+                (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ws / rel, stage / rel)
+            gate = self.validate_gates(stage, Path(tmp) / 'check')
+            if not gate.passed:
+                raise Failure('deliverable_reopen_failed', str(gate.errors))
+            hashes = {
+                str(p.relative_to(stage)): filehash(p) for p in stage.rglob('*') if p.is_file()
+            }
+            manifest = DeliverableManifest(
+                backend='blender',
+                status='reopened',
+                deliverable_dir=str(dest),
+                primary_file='scene.blend',
+                artifacts=sorted(hashes),
+                hashes=hashes,
+            )
+            write(stage / 'manifest.json', manifest.model_dump())
+            stage.replace(dest)
+            return manifest

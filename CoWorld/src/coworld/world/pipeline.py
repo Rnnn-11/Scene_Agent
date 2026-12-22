@@ -8,6 +8,7 @@ from typing import Literal
 from ..contracts import Strict
 from ..evaluate import native_unrounded_score
 from ..generation import generate_scene
+from ..ledger import is_track_only
 from ..scene_adapter import BlenderSceneAdapter
 from ..scene_completion import complete_scene, score_revision
 from ..scene_records import Artifact, artifact, verify_artifact
@@ -28,14 +29,19 @@ class Progress(Strict):
     passed: bool | None = None
 
 
-def settings(base, *, backend='threejs', max_calls=None, external=False, specialists=False):
+def settings(base, *, backend='threejs', max_calls=None, external=False, specialists=False, track_only=False):
     cfg = configure(deepcopy(base))
-    total = cfg['budgets'].get('model_calls', 20) if max_calls is None else max_calls
-    reserve = cfg['codex'].get('token_reserve', 32000)
-    judge_reserve = cfg.get('independent_judge', cfg['codex']).get('token_reserve', 32000)
-    if type(total) is not int or total < 8 or cfg['budgets']['tokens'] < reserve + judge_reserve:
-        raise Failure('invalid_config', 'V4 needs at least 8 call slots and two token reservations')
-    cfg['budgets']['model_calls'] = total
+    track = track_only or is_track_only(cfg.get('budgets', {}))
+    if track:
+        cfg['budgets']['mode'] = 'track_only'
+        cfg['budgets']['track_only'] = True
+    else:
+        total = cfg['budgets'].get('model_calls', 20) if max_calls is None else max_calls
+        reserve = cfg['codex'].get('token_reserve', 32000)
+        judge_reserve = cfg.get('independent_judge', cfg['codex']).get('token_reserve', 32000)
+        if type(total) is not int or total < 8 or cfg['budgets']['tokens'] < reserve + judge_reserve:
+            raise Failure('invalid_config', 'V4 needs at least 8 call slots and two token reservations')
+        cfg['budgets']['model_calls'] = total
     cfg.update(world4=True, facades_sha256=filehash(FACADES), delivery_backend=backend, external_final=external,
                canal_evidence='canal-v2', local_judge=True)
     if specialists:
@@ -46,6 +52,8 @@ def settings(base, *, backend='threejs', max_calls=None, external=False, special
 
 
 def limits(cfg, stage):
+    if is_track_only(cfg.get('budgets', {})):
+        return deepcopy(cfg)
     # One final judge. Leave two blockout observations and one score for selection.
     remaining = {'generation': 4, 'selection': 1, 'independent': 0}[stage]
     budget = dict(cfg['budgets'])
@@ -57,6 +65,13 @@ def limits(cfg, stage):
 
 def status(run):
     run = Path(run).resolve()
+    if (run / 'v5-state.json').is_file():
+        res = dict(version='v5', state=read(run / 'v5-state.json'))
+        if (run / 'usage_summary.json').is_file():
+            res['usage_summary'] = read(run / 'usage_summary.json')
+        if (run / 'experiment-report.json').is_file():
+            res['experiment_report'] = read(run / 'experiment-report.json')
+        return res
     if (run / 'frozen.json').is_file():
         protocol = read(run / 'frozen.json')
         cells = []
@@ -84,6 +99,9 @@ def status(run):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_calls'").fetchone():
                 result['calls'] = dict(db.execute('SELECT status, COUNT(*) FROM agent_calls GROUP BY status'))
                 result['recorded_tokens'] = db.execute('SELECT SUM(tokens) FROM agent_calls').fetchone()[0]
+    usage_summary = run / 'usage_summary.json'
+    if usage_summary.is_file():
+        result['usage_summary'] = read(usage_summary)
     return result
 
 
