@@ -219,3 +219,77 @@ def test_p1_2_and_p1_3_real_blender_camera_occlusion_and_instance_variation(tmp_
     assert by_name['shot_clear'].foreground_occlusion_warning is False
     assert by_name['shot_clear'].near_occlusion_ratio == 0.0
     assert by_name['shot_clear'].status == 'valid'
+
+
+def test_multi_volume_floating_and_embedded_nodes_check_keel_not_superstructure():
+    """ir_conflicts checks floats_on/embedded_in against the node's lowest solid volume, not upper rigging/decks."""
+    from coworld.world.ir import SpatialRelation, Volume
+    from coworld.world.massing import ir_conflicts
+
+    plan = ScenePlan(
+        intent_sha256='0' * 64,
+        regions=[
+            Region(
+                id='water', zone='water', center=[0.0, 0.0, 0.0], extents=[20.0, 10.0, 20.0],
+                editable_paths=['src/water.py'], neighbors=[], shared_resources=[],
+            )
+        ],
+        spatial_relations=[],
+        capabilities=['blender'],
+        edit_granularity='prototype',
+        assumptions=[],
+        acceptance=[Acceptance(id='a0', text='boat floats', intent_ids=['i0'], method='visual', hard=True)],
+    )
+    ir = WorldIR(
+        style='realistic',
+        terrain=TerrainProfile(kind='flat', base_y=-1.0),
+        prototypes=[
+            Prototype(id='channel', authoring_mode='parametric', category='water', brief='water', checks=['ok']),
+            Prototype(id='launch', authoring_mode='hero_code', category='boat', brief='boat', checks=['ok']),
+        ],
+        nodes=[
+            RecursiveNode(
+                id='water_reach', parent='water', depth=1, region='water', layer='core', accessible=True,
+                authoring_mode='parametric', prototype_id='channel',
+                base=[0.0, -1.0, 0.0], size=[16.0, 1.0, 16.0], grounded=True, brief='water', checks=['ok'],
+            ),
+            RecursiveNode(
+                id='west_launch', parent='water', depth=1, region='water', layer='core', accessible=True,
+                authoring_mode='hero_code', prototype_id='launch',
+                base=[0.0, -0.22, 0.0], size=[1.4, 1.2, 4.0], grounded=False, brief='boat', checks=['ok'],
+                volumes=[
+                    Volume(id='hull', kind='solid', role='structure', base=[0.0, -0.22, 0.0], size=[1.4, 0.65, 4.0], grounded=False),
+                    Volume(id='w_lines', kind='solid', role='structure', base=[0.0, 0.54, 0.0], size=[1.1, 0.45, 3.2], grounded=False),
+                ],
+            ),
+        ],
+        spatial_relations=[
+            SpatialRelation(
+                id='boat_floats', subject='west_launch', relation='floats_on', target='water_reach',
+                allowed_immersion_m=[0.21, 0.23], tolerance_m=0.01,
+            )
+        ],
+    )
+    # Valid keel draft (0.0 - (-0.22) = 0.22 in [0.21, 0.23]) with upper volume at +0.54 MUST pass!
+    errs = [e for e in ir_conflicts(ir, plan) if e.get('kind') == 'invalid_immersion']
+    assert errs == []
+
+    # Floating keel above waterline (+0.10 -> draft=-0.10) MUST STILL fail!
+    bad_ir = ir.model_copy(
+        update={
+            'nodes': [
+                ir.nodes[0],
+                ir.nodes[1].model_copy(
+                    update={
+                        'volumes': [
+                            Volume(id='hull', kind='solid', role='structure', base=[0.0, 0.10, 0.0], size=[1.4, 0.65, 4.0], grounded=False),
+                            Volume(id='w_lines', kind='solid', role='structure', base=[0.0, 0.80, 0.0], size=[1.1, 0.45, 3.2], grounded=False),
+                        ]
+                    }
+                ),
+            ]
+        }
+    )
+    bad_errs = [e for e in ir_conflicts(bad_ir, plan) if e.get('kind') == 'invalid_immersion']
+    assert len(bad_errs) == 1 and bad_errs[0]['volume'] == 'hull'
+

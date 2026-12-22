@@ -367,6 +367,8 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
                 voids.append((node, vol))
 
     errors = []
+    checked_float: set[str] = set()
+    checked_embed: set[str] = set()
     # 1. Region bounds & parent containment + 4. Terrain/support/immersion/embed elevation
     for node, vol in solids:
         node_rels = rels_by_subject.get(node.id, [])
@@ -408,32 +410,43 @@ def ir_conflicts(ir, plan, regions=None, *, cameras=(), support_tol=0.15):
             None,
         )
         if float_rel is not None:
-            target_node = by_id.get(float_rel.target)
-            surface_y = _node_top_y(target_node) if target_node is not None else ir.terrain.elevation(
-                vol.base[0], vol.base[2], region=node.region
-            )
-            draft = surface_y - vol.base[1]
-            lo, hi = float_rel.allowed_immersion_m or [0.05, 0.5]
-            if draft < lo - float_rel.tolerance_m or draft > hi + float_rel.tolerance_m:
-                errors.append(dict(
-                    kind='invalid_immersion',
-                    ids=[node.id, float_rel.target],
-                    volume=vol.id,
-                    immersion_m=round(draft, 4),
-                    allowed_immersion_m=[lo, hi],
-                ))
+            # Immersion/draft applies to the floating node's keel (lowest solid volume),
+            # matching v5_runner.py's mesh gate rather than demanding upper decks/rigging be submerged.
+            if node.id not in checked_float:
+                keel = min(solids_by_node[node.id], key=lambda v: v.base[1])
+                if vol is keel:
+                    checked_float.add(node.id)
+                    target_node = by_id.get(float_rel.target)
+                    surface_y = _node_top_y(target_node) if target_node is not None else ir.terrain.elevation(
+                        keel.base[0], keel.base[2], region=node.region
+                    )
+                    draft = surface_y - keel.base[1]
+                    lo, hi = float_rel.allowed_immersion_m or [0.05, 0.5]
+                    if draft < lo - float_rel.tolerance_m or draft > hi + float_rel.tolerance_m:
+                        errors.append(dict(
+                            kind='invalid_immersion',
+                            ids=[node.id, float_rel.target],
+                            volume=keel.id,
+                            immersion_m=round(draft, 4),
+                            allowed_immersion_m=[lo, hi],
+                        ))
         elif embed_ground_rel is not None:
-            ground_y = _support_elevation(node, by_id, ir.terrain, vol.base[0], vol.base[2])
-            depth = ground_y - vol.base[1]
-            lo, hi = embed_ground_rel.allowed_immersion_m or [0.0, 1.5]
-            if depth < lo - embed_ground_rel.tolerance_m or depth > hi + embed_ground_rel.tolerance_m:
-                errors.append(dict(
-                    kind='invalid_embed_depth',
-                    ids=[node.id],
-                    volume=vol.id,
-                    embed_depth_m=round(depth, 4),
-                    allowed_immersion_m=[lo, hi],
-                ))
+            # Ground embed depth likewise applies to the node's lowest footing solid volume.
+            if node.id not in checked_embed:
+                footing = min(solids_by_node[node.id], key=lambda v: v.base[1])
+                if vol is footing:
+                    checked_embed.add(node.id)
+                    ground_y = _support_elevation(node, by_id, ir.terrain, footing.base[0], footing.base[2])
+                    depth = ground_y - footing.base[1]
+                    lo, hi = embed_ground_rel.allowed_immersion_m or [0.0, 1.5]
+                    if depth < lo - embed_ground_rel.tolerance_m or depth > hi + embed_ground_rel.tolerance_m:
+                        errors.append(dict(
+                            kind='invalid_embed_depth',
+                            ids=[node.id],
+                            volume=footing.id,
+                            embed_depth_m=round(depth, 4),
+                            allowed_immersion_m=[lo, hi],
+                        ))
         elif attach_rel is not None:
             # Surface-attached fixtures (wall lamps, shutters, canopies) do not require ground contact.
             pass
