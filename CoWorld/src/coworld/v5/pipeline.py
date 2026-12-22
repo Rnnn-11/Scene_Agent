@@ -47,6 +47,7 @@ from ..optimization import (
     refine_region,
 )
 from ..optimization.hero_refine import transact
+from ..optimization.region_refine import region_exclusive_sources
 from ..optimization.transaction import SingleCandidateTransaction
 from ..scene_records import SceneIntent, ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, lock, read, write
@@ -97,9 +98,13 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': 'dc2b90ca963f2f5a725b747add855054facef8560e7f3e8e379b7a5983a0ac9d',
-    'v5_scene.py': '427f89159cbf8b9d17179eb2001b75b62465507744e4bd50252468f341c344b3',
+    'v5_runner.py': '95b362c8cc133a644f9dfb01166f2348f5fccf1d7ebad9e8899bba5cfe427b00',
+    'v5_scene.py': '2b0a4ecff4a436bc1ff87903a0fa1c5840a1d90e6f709b6a8ccd1ebcedfb53bd',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
+    'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
+    'v5_compare.md': 'bec3ec5d6b3bd3050c5d4620037658a0cf00c0f5561eb0deda3520023c4aa863',
+    'v5_lookdev.md': 'f8d4e4924c4fb14f169ec70812c89353d8da0eb0f739ddb80d8cb5c4091acfbd',
+    'v5_plan.md': '336624129fd0c6930b6017596b5b64d0155974f1c68429d522c4f11ff4c5ef40',
 }
 
 _MEDIA_CAM_PRIOR_V5_RUNNER_SHA = '58e4648f8d8cc1947961a99a25242cb12af98083eb418bcd1e485c890a40a5ed'
@@ -115,6 +120,15 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last release before envelope-aware parametric assets and paired scoring.
+    {
+        'v5_runner.py': 'dc2b90ca963f2f5a725b747add855054facef8560e7f3e8e379b7a5983a0ac9d',
+        'v5_scene.py': '427f89159cbf8b9d17179eb2001b75b62465507744e4bd50252468f341c344b3',
+        'v5_kit.py': 'fc4d59a0ed88a9453f9a9b851d7a24954d1628e016c63efec217839ee4df24fa',
+        'v5_compare.md': '7cdb2279cfbfd9a562aaed15fd304db1802213d20d984038ea8910b68f606b57',
+        'v5_lookdev.md': '4e7624755419ad346e3273b9f395261b83c66d29ff38057496d9899c0bee3e40',
+        'v5_plan.md': 'af5128125f50cfd6aa98aada5b7a48fee9e39c6bb6ab2860cc1b92b0d5af1c4e',
+    },
     # Last runner before skip_masks/denoise/subframe capture upgrade.
     {'v5_runner.py': _MEDIA_CAM_PRIOR_V5_RUNNER_SHA},
     # Last runner before canonical open-shell signature fix.
@@ -173,6 +187,22 @@ KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
 )
 
 
+def _hero_queue(ir, qm, promoted):
+    # Shared prototypes are edited exactly once per queue, with every instance
+    # in scope. No region receives write access to another region's source.
+    eligible = []
+    for proto in ir.prototypes:
+        entry = qm.entries.get(proto.id)
+        if entry is None or not entry.editable:
+            continue
+        if proto.authoring_mode == 'parametric' and proto.id not in promoted:
+            score = entry.overall_score(qm.min_coverage)
+            if score is None or (not entry.unresolved_issues and score >= qm.target_score):
+                continue
+        eligible.append(proto.id)
+    return sorted(eligible, key=lambda pid: (-qm.entries[pid].priority_score(qm.min_coverage), pid))
+
+
 def _resolve_lookdev(ir: WorldIR) -> LookdevSnapshot:
     raw = ir.environment.get('lookdev') if isinstance(ir.environment, dict) else None
     if raw:
@@ -187,7 +217,7 @@ def _resolve_lookdev(ir: WorldIR) -> LookdevSnapshot:
         if (ir.style_bible and getattr(ir.style_bible, 'weather', None))
         else None
     )
-    return lookdev_from_intent(intent, weather=weather, interior=ir.interior)
+    return lookdev_from_intent(intent, weather=weather, interior=ir.interior, sun=ir.environment.get('sun'))
 
 
 def _rep_geometry_for_category(category: str) -> str:
@@ -1261,6 +1291,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 stage_reserve = paired_limits.reserved_repair_rounds_after(
                     state.current_stage, is_adaptive=name.startswith('adaptive-')
                 )
+                if state.current_stage == 'stage4_hero' and stage_reserve:
+                    adaptive = paired_limits.reserved_repair_rounds_after('stage5_region')
+                    regions = sum(e.editable and e.target_kind == 'region' for e in qm.entries.values())
+                    stage_reserve = min(stage_reserve, adaptive + regions)
                 effective_repair_limit = max(1, paired_limits.max_repair_rounds - stage_reserve)
                 if (
                     used_repairs >= effective_repair_limit
@@ -1555,7 +1589,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     # S4 freeze occurs ONLY after coarse whitebox renders are verified!
                     if is_paired_arm and not (isinstance(ir.environment, dict) and ir.environment.get('lookdev')):
                         trial_ld = lookdev_from_intent(
-                            style.lighting, weather=style.weather, interior=ir.interior
+                            style.lighting, weather=style.weather, interior=ir.interior, sun=ir.environment.get('sun')
                         )
                         ir = ir.model_copy(
                             update={
@@ -1931,6 +1965,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                                              Path(g.bundle_dir) / 'guidance-result.json')
                             },
                             'artifact_paths': attempt_dirs,
+                            'admission_attempts': g.generation_metrics.get('admission_attempts', []),
+                            'reason': ' | '.join(g.admission.reasons) or g.tier,
                             'external_api_used': False,
                         }
 
@@ -2358,7 +2394,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         state.promoted_heroes = []
                     finish('stage4_hero')
 
+                # Recompute on resume too. Old quality snapshots predate editability.
+                if state.current_stage in ('stage4_hero', 'stage5_region'):
+                    for tid, entry in qm.entries.items():
+                        if entry.target_kind == 'region':
+                            entry.editable = bool(region_exclusive_sources(ir, tid.split('/', 1)[1], state.prototype_refs))
+                        elif entry.target_kind == 'prototype':
+                            entry.editable = tid in state.prototype_refs and all(
+                                n.editable for n in ir.nodes if n.prototype_id == tid
+                            )
+
                 def hero(key, pid, seed, *, is_primary: bool = False):
+                    if not qm.entries[pid].editable:
+                        return
                     trace_holder: dict[str, Any] = {}
                     mat_previews = _proto_material_previews(pid)
 
@@ -2645,6 +2693,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     )
 
                 def region(key, rid, seed):
+                    if not qm.entries['region/' + rid].editable:
+                        write(run / 'optimization' / key / 'scope-skip.json', {
+                            'region': rid, 'reason': 'no_exclusive_editable_source',
+                            'shared_prototypes': sorted({
+                                n.prototype_id for n in ir.nodes if n.region == rid and n.prototype_id
+                                and qm.entries[n.prototype_id].editable
+                            }),
+                        })
+                        return
                     trace_holder: dict[str, Any] = {}
                     mat_previews = _region_material_previews(rid)
                     if not is_paired_arm:
@@ -2817,39 +2874,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
                 if state.current_stage == 'stage4_hero':
                     if control.use_hero_refine and drivers.author_hero_fn:
-                        def _select_hero_queue():
-                            primary_ids = sorted(
-                                [
-                                    p.id
-                                    for p in ir.prototypes
-                                    if p.id in qm.entries
-                                    and (
-                                        p.authoring_mode != 'parametric' or p.id in state.promoted_heroes
-                                    )
-                                ],
-                                key=lambda pid: (-qm.entries[pid].priority_score(), pid),
-                            )
-                            # P1-1: Also allow visible below-target parametric prototypes with concrete issues
-                            # to enter the hero queue behind primary/promoted heroes so architectural/furniture
-                            # families are reachable when stage budget permits.
-                            extra_parametric = sorted(
-                                [
-                                    p.id
-                                    for p in ir.prototypes
-                                    if p.id in qm.entries
-                                    and p.id not in primary_ids
-                                    and p.authoring_mode == 'parametric'
-                                    and qm.entries[p.id].is_verified(qm.min_coverage)
-                                    and (
-                                        bool(qm.entries[p.id].unresolved_issues)
-                                        or (qm.entries[p.id].overall_score(qm.min_coverage) or 1.0) < cfg.target_score
-                                    )
-                                ],
-                                key=lambda pid: (-qm.entries[pid].priority_score(), pid),
-                            )
-                            return primary_ids + extra_parametric
-
-                        ids = receipt('heroes', _select_hero_queue)
+                        ids = receipt('heroes', lambda: _hero_queue(ir, qm, state.promoted_heroes))
                         for idx, pid in enumerate(ids):
                             hero('hero-' + pid, pid, idx + 1, is_primary=(idx == 0))
                     finish('stage5_region')
@@ -3060,6 +3085,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     ir, plan, state, qm, usage, state.telemetry, previous + time.monotonic() - started
                 )
                 r_tel = router.telemetry()
+                traces = ledger.list_reference_traces()
+                r_tel['retained_reference_edits'] = sum(bool(t.get('retained_in_committed')) for t in traces)
+                r_tel['reverted_reference_edits'] = sum(t.get('status') == 'reverted_after_check' for t in traces)
                 write(run / 'v531/reference-router-summary.json', r_tel)
                 holdout_audit = audit_holdout_isolation(run)
                 write(run / 'v531/holdout-audit.json', holdout_audit)

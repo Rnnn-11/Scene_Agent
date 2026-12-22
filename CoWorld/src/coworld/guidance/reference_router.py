@@ -18,6 +18,7 @@ Implements CoWorld V5.3.1 Sections 3.1-3.4, 10.1, 11.2, and 11.5:
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
@@ -131,6 +132,7 @@ class ReferenceReceipt(Strict):
     accepted: list[str] = Field(default_factory=list)
     consumption_verified: list[str] = Field(default_factory=list)
     input_hashes: dict[str, str] = Field(default_factory=dict)
+    admission_attempts: list[dict] = Field(default_factory=list)
     artifact_paths: list[str] = Field(default_factory=list)
     artifact_hashes: dict[str, str] = Field(default_factory=dict)
     reason: str = ''
@@ -564,6 +566,7 @@ class ReferenceRouter:
                     consumption_verified=verified,
                     input_hashes=input_hashes,
                     artifact_paths=artifacts,
+                    admission_attempts=res.get('admission_attempts', []),
                     artifact_hashes=res.get('artifact_hashes', {}),
                     reason=str(res.get('reason', 'ok')),
                     used_first_frame=bool(res.get('used_first_frame', req.first_frame_ref is not None)),
@@ -614,6 +617,13 @@ class ReferenceRouter:
             'group': self.policy.group,
             'query_policy': self.policy.query_policy,
             'total_requests': len(self.receipts),
+            'rejected': sum(r.outcome == 'rejected' for r in self.receipts),
+            'image_attempt_tiers': dict(Counter(
+                a['tier'] for r in self.receipts for a in r.admission_attempts
+            )),
+            'image_attempt_rejection_reasons': dict(Counter(
+                code for r in self.receipts for a in r.admission_attempts for code in a.get('rejection_codes', [])
+            )),
             'scheduled_requests': sum(1 for r in self.receipts if r.trigger_kind == 'scheduled'),
             'active_requests': sum(1 for r in self.receipts if r.trigger_kind == 'active'),
             'reused_requests': sum(1 for r in self.receipts if r.outcome == 'reused'),

@@ -69,6 +69,7 @@ class AdmissionDecision(Strict):
     allowed_uses: list[str] = Field(default_factory=list)
     forbidden_uses: list[str] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
+    rejection_codes: list[str] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def enforce_invariants(self):
@@ -448,22 +449,29 @@ def decide_admission(
 ) -> AdmissionDecision:
     """Map verified and unverified checks to one of the 5 admission tiers without over-claiming geometry."""
     reasons: list[str] = []
+    codes: list[str] = []
     comp = report.composition_consistency.score or 0.0
     style = report.style_consistency.score or 0.0
     key_obj = report.key_object_consistency.score
 
     # Hard rejection checks
     if report.target_collapsed:
+        codes.append('collapsed')
         reasons.append('Target image collapsed or nearly blank.')
     if report.aspect_ratio_delta > 0.15:
+        codes.append('aspect_ratio')
         reasons.append(f'Aspect ratio drifted by {report.aspect_ratio_delta:.2f} (> 0.15).')
     if semantic_hallucination:
+        codes.append('hallucination')
         reasons.append('Semantic reviewer flagged structural hallucination.')
     if key_obj is not None and key_obj < 0.50:
+        codes.append('identity')
         reasons.append(f'Key object consistency failed ({key_obj:.2f} < 0.50).')
     if comp < 0.20:
+        codes.append('composition')
         reasons.append(f'Composition consistency severely drifted ({comp:.2f} < 0.20).')
     if style < 0.40:
+        codes.append('exposure')
         reasons.append(f'Exposure/color sanity failed ({style:.2f} < 0.40).')
 
     if reasons:
@@ -476,6 +484,7 @@ def decide_admission(
             allowed_uses=[],
             forbidden_uses=['geometry', 'layout', 'appearance', 'material', 'lighting'],
             reasons=reasons,
+            rejection_codes=codes,
         )
 
     # Geometry + Appearance requires genuine verified silhouette AND depth evidence!

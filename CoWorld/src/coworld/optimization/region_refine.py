@@ -10,6 +10,7 @@ from ..world.ir import WorldIR
 from .hero_refine import (
     BlindABVerdict,
     RefinementOutcome,
+    guidance_view,
     transact,
 )
 
@@ -65,6 +66,12 @@ def refine_region(
     region_nodes = [n for n in ir.nodes if n.region == region_id and n.authoring_mode != 'group']
     if not region_nodes:
         raise Failure('invalid_region', region_id)
+    if not allowed_paths:
+        return RefinementOutcome(
+            stage='region_refine', target_id='region/' + region_id,
+            status='skipped_no_scope', accepted=False, reverted=False,
+            decision_reasons=['no_exclusive_editable_source'],
+        )
     local = ir.model_copy(update={'nodes': region_nodes})
     _, cams = build_inspection_cameras(local, interior=ir.interior)
     _, overview = build_inspection_cameras(ir, interior=ir.interior)
@@ -74,12 +81,9 @@ def refine_region(
     guidance: GuidanceResult | None = None
     video_reference: dict | None = None
     grounded_delta: dict | None = None
-    best = max(
-        before_cap.rgb_paths,
-        key=lambda name: sum(before_cap.coverage[n.id]['per_view'][name] for n in region_nodes),
-    )
-    main_img = before_cap.rgb_paths[best]
-    main_mask = before_cap.mask_paths.get(best)
+    main_img, main_mask = guidance_view(before_cap, [
+        n.id for n in region_nodes if f'assets/{n.prototype_id}.py' in allowed_paths
+    ])
     if guidance_executor is not None and main_img and Path(main_img).is_file():
         routed = guidance_executor(main_img, main_mask, wd / 'reference')
         if routed:

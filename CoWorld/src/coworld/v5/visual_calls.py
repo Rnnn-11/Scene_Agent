@@ -38,7 +38,9 @@ def disconnected(log):
 
 def combine(rows):
     winners = {v.winner for v in rows if v.winner != 'tie'}
-    regression = any(v.regression for v in rows)
+    # Check each batch before aggregation: minima from different views cannot be paired.
+    losses = [f'Batch {i}: {item}' for i, v in enumerate(rows, 1) for item in v.paired_losses()]
+    regression = bool(losses) or any(v.regression for v in rows)
     winner = next(iter(winners)) if len(winners) == 1 else 'tie'
     accepted = (
         winner != 'tie'
@@ -55,7 +57,7 @@ def combine(rows):
         regression=regression,
         gain=min((v.gain for v in rows if v.winner == winner), default=0) if accepted else 0,
         remaining_issues=list(dict.fromkeys(issue for v in rows for issue in v.remaining_issues)),
-        reason=' | '.join(f'Batch {i + 1} {v.winner} {v.reason}' for i, v in enumerate(rows)),
+        reason=' | '.join([f'Batch {i + 1} {v.winner} {v.reason}' for i, v in enumerate(rows)] + losses),
         **scores,
     )
 

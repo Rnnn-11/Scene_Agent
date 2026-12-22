@@ -6,7 +6,7 @@ import math
 
 import bmesh
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 
 def instance_seed(instance_id, salt='default'):
@@ -227,15 +227,21 @@ def build_parametric(spec, proto, collection, root_origin):
     def box(label, dims, center, mat):
         return _add_box(nid + '_' + label, dims, center, mat, anchor, collection, nid)
 
-    if spec.get('volumes'):
-        for volume in spec['volumes']:
+    # A single solid is a build envelope, not a replacement mesh. Its dimensions
+    # and pose are absolute, even when the instance is scaled or rotated.
+    volumes = spec.get('volumes') or []
+    envelope = volumes[0] if len(volumes) == 1 and volumes[0]['kind'] == 'solid' else None
+    if envelope:
+        s = envelope['size']
+    elif volumes:
+        # Disconnected parts and reserved openings cannot be filled by one
+        # full-size archetype. Preserve their individual occupancy contracts.
+        for volume in volumes:
             if volume['kind'] != 'solid':
                 continue
             size = volume['size']
             part = box(volume['id'], size, (0, size[1] / 2, 0), mat_main)
             # Explicit volumes already have world-space dimensions and yaw.
-            from mathutils import Matrix
-
             rot = Matrix.Rotation(-anchor.rotation_euler.y, 3, 'Y')
             part.location = rot @ (Vector(volume['base']) - anchor.location)
             part.rotation_euler.y = math.radians(volume['yaw']) - anchor.rotation_euler.y
@@ -314,8 +320,11 @@ def build_parametric(spec, proto, collection, root_origin):
         elif roof:
             _add_prism_roof(shape, nid + '_roof', w, d, roof, body, mat_accent, anchor, collection, nid)
     elif archetype == 'lamp_fixture':
-        box('stem', (w * 0.12, h * 0.7, d * 0.12), (0, h * 0.35, 0), mat_accent)
-        box('shade', (w, h * 0.3, d), (0, h * 0.85, 0), mat_main)
+        box('foot', (w * 0.55, h * 0.08, d * 0.55), (0, h * 0.04, 0), mat_accent)
+        box('stem', (w * 0.16, h * 0.64, d * 0.16), (0, h * 0.40, 0), mat_accent)
+        box('collar', (w * 0.8, h * 0.04, d * 0.8), (0, h * 0.74, 0), mat_accent)
+        box('shade', (w * 0.72, h * 0.19, d * 0.72), (0, h * 0.855, 0), mat_trim)
+        box('cap', (w, h * 0.05, d), (0, h * 0.975, 0), mat_main)
     elif archetype == 'furniture_set':
         top_h = s[1] * 0.14
         _add_box(
@@ -364,4 +373,11 @@ def build_parametric(spec, proto, collection, root_origin):
         _add_box(
             f'{nid}_solid', (s[0], s[1], s[2]), (0.0, s[1] / 2.0, 0.0), mat_main, anchor, collection, nid
         )
+    if envelope:
+        inverse = Matrix.Rotation(-anchor.rotation_euler.y, 3, 'Y')
+        offset = inverse @ (Vector(envelope['base']) - anchor.location)
+        yaw = math.radians(envelope['yaw']) - anchor.rotation_euler.y
+        for part in anchor.children:
+            part.location = offset
+            part.rotation_euler.y = yaw
     return anchor

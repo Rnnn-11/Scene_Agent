@@ -8,4 +8,5 @@ Evaluate the attached coarse renders alongside `scene_style`, `style_bible`, `cu
   - Tune `sun_color_rgb`, `sun_energy`, `sky_zenith_rgba`, `sky_horizon_rgba`, `sky_strength`, `view_transform` (`Filmic` or `AgX`), and `exposure` (leave `exposure` null if `protocol_locked_exposure` is true).
   - For outdoor scenes (`interior: false`), set subtle `atmosphere_enabled: true`, `atmosphere_density` (0.0015-0.0045), `atmosphere_color_rgb`, and `atmosphere_horizon_haze` (0.30-0.60) so distant silhouettes soften naturally into the horizon without washing out the foreground.
   - For interior scenes (`interior: true`), strictly keep `sky_mode: "solid"` and `atmosphere_enabled: false`.
+Check the supplied views for the requested sun direction, light color, shadow relief and reflective highlights. Respect declared_sun angles when supplied. If an intended effect is missing, explain the evidence and propose a bounded correction. Treat distance haze separately from direct illumination.
 Output data only.

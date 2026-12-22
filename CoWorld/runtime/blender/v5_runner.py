@@ -609,6 +609,9 @@ def capture(req):
         if cam.get('track') is None:
             scene.camera = cam_obj
             _point_camera(cam_obj, cam['position'], cam['target'], cam['fov'])
+            if 'coworld_horizon_radius' in scene:
+                reach = (cam_obj.location - Vector(scene['coworld_horizon_center'])).length
+                cam_data.clip_end = max(cam_data.clip_end, reach + 1.1 * scene['coworld_horizon_radius'])
         else:
             scene.camera = tracks[cam['track']]
         bpy.context.view_layer.update()

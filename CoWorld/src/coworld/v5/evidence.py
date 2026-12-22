@@ -202,8 +202,17 @@ def quality_map(ir, cfg, cap, updates):
         views = min(cap.coverage[n.id]['verified_views'] for n in nodes)
         evidence = min(1.0, views / 2)
         visibility = min(cap.coverage[n.id]['views'] for n in nodes) / len(cap.cameras)
+        if region:
+            editable = any(
+                all(m.region == key[7:] and m.editable for m in groups[n.prototype_id])
+                for n in nodes
+            )
+        else:
+            editable = all(n.editable for n in nodes)
         qm.upsert(
             QualityEntry(
+                editable=editable,
+                screen_coverage=min(1.0, sum(cap.coverage[n.id].get('coverage_ratio', 0.0) for n in nodes)),
                 target_id=key,
                 target_kind='region' if region else 'prototype',
                 requirement_importance=proto.priority / 100 if proto else 0.5,

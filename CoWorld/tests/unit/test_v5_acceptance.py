@@ -226,6 +226,9 @@ def test_cli_mock_codex_no_node_motion_and_anonymous_score(tmp_path, monkeypatch
         if stage == 'v5_plan':
             assert info['brief']['must_have'] == required
             return dict(plan=plan.model_dump(), style=style.model_dump(), ir=ir.model_dump())
+        if stage == 'v5_lookdev':
+            assert images and info['attached_views']
+            return dict(keep_current=True, rationale='Readable views and consistent shadows.')
         if stage == 'v5_inspect':
             return dict(scores=dict(unit=dict(geometry=0.9, material=0.9, spatial=0.9, motion=0.9)))
         assert stage == 'v5_final' and role == 'independent_judge'
@@ -256,7 +259,7 @@ def test_cli_mock_codex_no_node_motion_and_anonymous_score(tmp_path, monkeypatch
     execute('--case', 'mock', '--ablation', 'C', '--prepare-only')
     result = execute('--resume', '--live')
     assert execute('--resume', '--live') == result
-    assert calls == ['v5_intent', 'v5_plan', 'v5_inspect', 'v5_final']
+    assert calls == ['v5_intent', 'v5_plan', 'v5_lookdev', 'v5_inspect', 'v5_final']
     assert result['status'] == 'scored'
     assert (tmp_path / 'runs/offline/deliverable/scene.blend').is_file()
     manifest = read(tmp_path / 'runs/offline/deliverable/manifest.json')

@@ -15,19 +15,34 @@ from ..workspace import Failure, filehash, read, write
 from ..world.ir import WorldIR
 
 
-class BlindABVerdict(Strict):
+class ViewScores(Strict):
+    geometry: float | None = Field(default=None, ge=0.0, le=1.0)
+    material: float | None = Field(default=None, ge=0.0, le=1.0)
+    spatial: float | None = Field(default=None, ge=0.0, le=1.0)
+    motion: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class BlindABVerdict(ViewScores):
     """Real 3D render-only blind A/B decision (Qwen target images are never passed to the judge)."""
 
     winner: Literal['A', 'B', 'tie']
     accepted: bool
     gain: float = Field(default=0.0, ge=-1.0, le=1.0)
-    geometry: float | None = Field(default=None, ge=0.0, le=1.0)
-    material: float | None = Field(default=None, ge=0.0, le=1.0)
-    spatial: float | None = Field(default=None, ge=0.0, le=1.0)
-    motion: float | None = Field(default=None, ge=0.0, le=1.0)
+    other_scores: ViewScores | None = None
     remaining_issues: list[str] = Field(default_factory=list)
     reason: str = ''
     regression: bool = False
+
+    def paired_losses(self):
+        """Compare the winner only against its opponent on the same views."""
+        if not self.other_scores:
+            return []
+        losses = []
+        for name in ViewScores.model_fields:
+            old, new = getattr(self.other_scores, name), getattr(self, name)
+            if old is not None and new is not None and new < old:
+                losses.append(f'{name}:{old}->{new}')
+        return losses
 
 
 class RefinementOutcome(Strict):
@@ -35,7 +50,8 @@ class RefinementOutcome(Strict):
     target_id: str
     accepted: bool
     reverted: bool
-    status: Literal['accepted', 'reverted_diffusion', 'reverted_gate', 'reverted_ab']
+    status: Literal['accepted', 'reverted_diffusion', 'reverted_gate', 'reverted_ab', 'skipped_no_scope']
+    decision_reasons: list[str] = Field(default_factory=list)
     guidance_tier: str = 'code_only'
     changed_files: list[str] = Field(default_factory=list)
     unauthorized_files: list[str] = Field(default_factory=list)
@@ -65,6 +81,26 @@ def anonymous_views(paths, directory, label):
     return result
 
 
+def guidance_view(capture, target_ids):
+    """Choose the best readable target view and keep its mask paired."""
+    from ..v5.inspector import verify_rendered_frame
+
+    def pixels(name):
+        return sum(capture.coverage[nid]['per_view'].get(name, 0) for nid in target_ids)
+
+    fallback = (None, None)
+    for name in sorted(capture.rgb_paths, key=pixels, reverse=True):
+        path = Path(capture.rgb_paths[name])
+        if pixels(name) <= 0 or not path.is_file():
+            continue
+        status = verify_rendered_frame(path, camera_name=name, formal=False).status
+        if status == 'ok':
+            return str(path), capture.mask_paths.get(name)
+        if status == 'low_light_diagnostic' and fallback[0] is None:
+            fallback = (str(path), capture.mask_paths.get(name))
+    return fallback
+
+
 def _blind(before, after, judge, wd):
     names = [c.name for c in before.cameras]
     if (
@@ -75,29 +111,51 @@ def _blind(before, after, judge, wd):
         or before.temporal != after.temporal
     ):
         raise Failure('invalid_capture', 'camera mismatch')
+    from ..v5.inspector import verify_rendered_frame
+
+    usable = []
+    for cam in before.cameras:
+        old, new = [
+            verify_rendered_frame(Path(cap.rgb_paths[cam.name]), camera_name=cam.name, formal=False)
+            for cap in (before, after)
+        ]
+        if new.status == 'capture_failure' and old.status != 'capture_failure':
+            return None, [f'candidate_capture_failure:{cam.name}']
+        if old.status != 'capture_failure':
+            usable.append(cam.name)
+    if not usable:
+        return None, ['no_readable_pairs']
     order = wd / 'private-order.json'
     if not order.exists():
         write(order, {'candidate': secrets.choice(('A', 'B'))})
     candidate = read(order)['candidate']
     a, b = (after, before) if candidate == 'A' else (before, after)
     with tempfile.TemporaryDirectory() as tmp:
-        left = anonymous_views(a.rgb_paths, Path(tmp), 'A')
-        right = anonymous_views(b.rgb_paths, Path(tmp), 'B')
+        left = anonymous_views({n: a.rgb_paths[n] for n in usable}, Path(tmp), 'A')
+        right = anonymous_views({n: b.rgb_paths[n] for n in usable}, Path(tmp), 'B')
         for key, path in left.items():
             with Image.open(path) as first, Image.open(right[key]) as second:
                 if first.size != second.size:
                     raise Failure('invalid_capture', 'resolution mismatch')
         if all(filehash(path) == filehash(right[key]) for key, path in left.items()):
-            return None, False
+            return None, ['identical_views']
         verdict = BlindABVerdict.model_validate(judge(left, right, {}))
         write(wd / 'ab-verdict.json', verdict.model_dump())
-        return (
-            verdict,
-            verdict.winner == candidate
-            and verdict.accepted
-            and not verdict.regression
-            and verdict.gain > 0,
-        )
+        reasons = []
+        if verdict.winner != candidate:
+            reasons.append('candidate_did_not_win')
+        if not verdict.accepted:
+            reasons.append('judge_declined')
+        if verdict.regression:
+            reasons.append('explicit_regression')
+        if verdict.gain <= 0:
+            reasons.append('nonpositive_gain')
+        reasons.extend(verdict.paired_losses())
+        write(wd / 'ab-decision.json', dict(
+            candidate=candidate, winner=verdict.winner, paired_views=usable,
+            excluded_views=[n for n in names if n not in usable], reasons=reasons,
+        ))
+        return verdict, reasons
 
 
 def transact(
@@ -122,7 +180,7 @@ def transact(
     wd.mkdir(parents=True, exist_ok=True)
     changed = []
 
-    def finish(status, errors=(), unauthorized=(), verdict=None):
+    def finish(status, errors=(), unauthorized=(), verdict=None, reasons=()):
         ok = status == 'accepted'
         if qm and target in qm.entries:
             scores = (
@@ -143,6 +201,7 @@ def transact(
             accepted=ok,
             reverted=not ok,
             status=status,
+            decision_reasons=list(reasons),
             guidance_tier=tier,
             changed_files=changed,
             unauthorized_files=list(unauthorized),
@@ -283,15 +342,9 @@ def transact(
             not after.coverage[n]['pixels'] and before.coverage[n]['pixels'] for n in before.coverage
         ):
             return finish('reverted_gate', ['lost visibility'])
-        verdict, ok = _blind(before, after, judge, wd)
-        if ok and qm and target in qm.entries:
-            for name in ('geometry', 'material', 'spatial', 'motion'):
-                old = getattr(qm.entries[target], name)
-                score = getattr(verdict, name)
-                if old and old.score is not None and score is not None and score < old.score:
-                    ok = False
-        if not ok:
-            return finish('reverted_ab', verdict=verdict)
+        verdict, reasons = _blind(before, after, judge, wd)
+        if reasons:
+            return finish('reverted_ab', verdict=verdict, reasons=reasons)
         backup = Path(tmp) / 'previous'
         ws.rename(backup)
         try:
@@ -419,8 +472,7 @@ def refine_hero_prototype(
     guidance: GuidanceResult | None = None
     video_reference: dict | None = None
     grounded_delta: dict | None = None
-    front_img = before_cap.rgb_paths.get('hero_front') or next(iter(before_cap.rgb_paths.values()), None)
-    front_mask = before_cap.mask_paths.get('hero_front')
+    front_img, front_mask = guidance_view(before_cap, [focus])
     if guidance_executor is not None and front_img and Path(front_img).is_file():
         routed = guidance_executor(front_img, front_mask, wd / 'reference')
         if routed:

@@ -7,6 +7,8 @@ Any change to primary light, sky, color management, or exposure changes lookdev_
 and invalidates cached renders and material previews.
 """
 
+import math
+import re
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -166,6 +168,7 @@ class LookdevSnapshot(Strict):
             'stage': self.stage,
             'frozen': self.frozen,
             'hash': self.lookdev_hash(),
+            'interior': self.interior,
             'lights': [l.model_dump() for l in self.lights],
             'sky': self.sky.model_dump(),
             'color_management': self.color_management.model_dump(),
@@ -187,10 +190,34 @@ def default_lookdev(*, interior: bool = False) -> LookdevSnapshot:
     )
 
 
+def _degrees(value, minimum, maximum):
+    if type(value) in (int, float) and minimum <= value <= maximum:
+        return float(value)
+    return None
+
+
+def _solar_elevation(intent, sun):
+    """Read an explicit solar altitude, never a camera angle or sun disc size."""
+    value = _degrees(sun.get('elevation_deg'), 0, 90)
+    if value is not None:
+        return value
+    angle = r'(?<![-\d.])(\d{1,2}(?:\.\d+)?)\s*(?:°|[- ]?deg(?:rees?)?\b)'
+    for pattern in (
+        r'\b(?:solar|sun)\s+(?:altitude|elevation)(?:\s+of|\s+is)?\s*[:=]?\s*' + angle,
+        angle + r'(?!\s+(?:camera|lens|field|fov|tilt|azimuth)\b)(?:\s+[a-z]+){0,3}\s+sun\b'
+        r'(?!\s+(?:disc|disk|diameter|azimuth))',
+    ):
+        match = re.search(pattern, intent, re.I)
+        if match:
+            return _degrees(float(match.group(1)), 0, 90)
+    return None
+
+
 def lookdev_from_intent(
     lighting_intent: str | None = None,
     *,
     weather: str | None = None,
+    sun: dict | None = None,
     interior: bool = False,
 ) -> LookdevSnapshot:
     """Derive general, physically plausible S3/S4 Lookdev from declared lighting & weather intent.
@@ -257,7 +284,31 @@ def lookdev_from_intent(
             'low-angle',
         )
     )
-    is_overcast = any(k in combined for k in ('overcast', 'cloudy', 'rain', 'storm', 'gloomy', 'fog', 'mist', 'haze'))
+    sun = sun if isinstance(sun, dict) else {}
+    elevation = _solar_elevation(intent_text, sun)
+    azimuth = _degrees(sun.get('azimuth_deg'), -360, 360)
+    diameter = _degrees(sun.get('angular_diameter_deg'), 0.001, 180)
+    # Prefer numeric directions in the +Y-up world over the default bearing.
+    direction = sun.get('direction_toward_sun')
+    if (isinstance(direction, (tuple, list)) and len(direction) == 3
+            and all(type(v) in (int, float) and math.isfinite(v) for v in direction)):
+        x, y, z = direction
+        horizontal = math.hypot(x, z)
+        if horizontal and azimuth is None:
+            azimuth = math.degrees(math.atan2(x, z))
+        if y >= 0 and (horizontal or y) and sun.get('elevation_deg') is None:
+            elevation = math.degrees(math.atan2(y, horizontal))
+    declared = {key: value for key, value in (
+        ('sun_elevation_deg', elevation), ('sun_azimuth_deg', azimuth), ('sun_angle_deg', diameter),
+    ) if value is not None}
+    is_overcast = bool(re.search(r'\b(overcast|cloudy|rain|storm|gloomy|fog)\b', combined))
+    if elevation is not None and not is_overcast and not re.search(r'\b(cold|cool|neutral)\b', intent_text, re.I):
+        is_warm_low |= elevation <= 18
+
+    def solar_angles(default_elevation, default_azimuth):
+        alt = default_elevation if elevation is None else elevation
+        bearing = default_azimuth if azimuth is None else azimuth
+        return [math.radians(90 - alt), 0.0, math.radians(bearing)]
 
     if is_night:
         return LookdevSnapshot(
@@ -343,8 +394,8 @@ def lookdev_from_intent(
                 color_rgba=[0.24, 0.42, 0.74, 1.0],
                 horizon_rgba=[0.96, 0.68, 0.40, 1.0],
                 strength=1.05,
-                sun_elevation_deg=15.0,
-                sun_rotation_deg=32.0,
+                sun_elevation_deg=15.0 if elevation is None else elevation,
+                sun_rotation_deg=32.0 if azimuth is None else azimuth,
                 turbidity=3.2,
             ),
             lights=[
@@ -353,8 +404,8 @@ def lookdev_from_intent(
                     light_type='SUN',
                     color_rgb=[1.0, 0.76, 0.46],
                     energy=4.4,
-                    rotation_euler=[1.28, 0.08, 0.55],
-                    angle_deg=1.8,
+                    rotation_euler=solar_angles(15, 32),
+                    angle_deg=diameter or 1.8,
                     role='primary',
                 )
             ],
@@ -371,6 +422,7 @@ def lookdev_from_intent(
                 'wind_speed_mps': None,
                 'weather': weather_text or 'clear',
                 'time_of_day': 'golden_hour',
+                'declared_sun_angles': declared,
             },
         )
 
@@ -390,8 +442,8 @@ def lookdev_from_intent(
                     light_type='SUN',
                     color_rgb=[0.90, 0.93, 0.97],
                     energy=1.9,
-                    rotation_euler=[0.78, 0.12, 0.35],
-                    angle_deg=14.0,
+                    rotation_euler=solar_angles(45, 20),
+                    angle_deg=diameter or 14.0,
                     role='primary',
                 )
             ],
@@ -408,6 +460,7 @@ def lookdev_from_intent(
                 'wind_speed_mps': None,
                 'weather': weather_text or 'overcast',
                 'time_of_day': 'daylight',
+                'declared_sun_angles': declared,
             },
         )
 
@@ -420,8 +473,8 @@ def lookdev_from_intent(
             color_rgba=[0.28, 0.48, 0.80, 1.0],
             horizon_rgba=[0.84, 0.89, 0.95, 1.0],
             strength=1.0,
-            sun_elevation_deg=36.0,
-            sun_rotation_deg=26.0,
+            sun_elevation_deg=36.0 if elevation is None else elevation,
+            sun_rotation_deg=26.0 if azimuth is None else azimuth,
             turbidity=2.2,
         ),
         lights=[
@@ -430,8 +483,8 @@ def lookdev_from_intent(
                 light_type='SUN',
                 color_rgb=[1.0, 0.95, 0.86],
                 energy=3.6,
-                rotation_euler=[0.88, 0.14, 0.45],
-                angle_deg=0.8,
+                rotation_euler=solar_angles(36, 26),
+                angle_deg=diameter or 0.8,
                 role='primary',
             )
         ],
@@ -448,5 +501,6 @@ def lookdev_from_intent(
             'wind_speed_mps': None,
             'weather': weather_text or 'clear',
             'time_of_day': 'daylight',
+            'declared_sun_angles': declared,
         },
     )

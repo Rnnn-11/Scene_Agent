@@ -87,6 +87,15 @@ def apply_lookdev_adjustment(trial: LookdevSnapshot, adj: LookdevAdjustment) -> 
     if adj.keep_current:
         return trial
 
+    # A proposed correction may change the atmosphere and exposure, but
+    # previously specified physical angles remain tied to the scene plan.
+    locked = trial.shared_state.get('declared_sun_angles') or {}
+    if locked and not trial.interior:
+        adj = adj.model_copy(update={
+            key: None for key in ('sun_elevation_deg', 'sun_azimuth_deg', 'sun_angle_deg')
+            if key in locked
+        })
+
     # 1. Primary light update.
     lights = [LightSpec.model_validate(l.model_dump()) for l in trial.lights]
     primary_idx = next((i for i, l in enumerate(lights) if l.role == 'primary'), 0)
@@ -101,7 +110,8 @@ def apply_lookdev_adjustment(trial: LookdevSnapshot, adj: LookdevAdjustment) -> 
     rot = list(p.rotation_euler)
     if adj.sun_elevation_deg is not None:
         # In Blender SUN lights point along -Z at rot=(0,0,0), so rot_x = 90 - elevation_deg.
-        rot[0] = round(math.radians(90.0 - float(adj.sun_elevation_deg)), 4)
+        rot[0] = math.radians(90.0 - float(adj.sun_elevation_deg))
+        rot[1] = 0.0  # residual Y tilt also changes the altitude of local +Z
     if adj.sun_azimuth_deg is not None:
         rot[2] = round(math.radians(float(adj.sun_azimuth_deg)), 4)
     if rot != list(p.rotation_euler):
@@ -221,6 +231,7 @@ def build_lookdev_context(
         'interior': bool(ir.interior),
         'style_bible': style_info,
         'current_lookdev': trial.model_dump(),
+        'declared_sun': ir.environment.get('sun'),
         'protocol_locked_exposure': bool(trial.color_management.protocol_locked),
         'attached_views': attached_names,
         'frame_luminance_stats': frame_stats,

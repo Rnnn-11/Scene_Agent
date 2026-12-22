@@ -157,7 +157,7 @@ def _build_outdoor_horizon(scene, data):
     and horizon ridges disable shadow casting so low grazing sunlight is never obstructed.
     """
     ir_meta = data.get('ir') or {}
-    if ir_meta.get('interior', False):
+    if ir_meta.get('interior', False) or (data.get('lookdev') or {}).get('interior'):
         return
     bounds = _scene_logical_bounds(data)
     if bounds is None:
@@ -184,7 +184,10 @@ def _build_outdoor_horizon(scene, data):
     #    and camera sightlines never drop into blank sky below/beyond the scene boundary.
     outer_r = max(240.0, span * 9.0)
     ground_y = min_y - 0.08
-    rings = 32
+    # Include the furthest visible backdrop in both authored and inspection cameras.
+    scene['coworld_horizon_radius'] = outer_r
+    scene['coworld_horizon_center'] = tuple(AXIS @ Vector((cx, ground_y, cz)))
+    rings = 96
     g_verts = []
     g_faces = []
     # Inner ring (under/around scene) -> mid ring -> far outer horizon ring
@@ -203,7 +206,11 @@ def _build_outdoor_horizon(scene, data):
             ang = 2.0 * math.pi * si / rings
             px = cx + rad * math.cos(ang)
             pz = cz + rad * math.sin(ang)
-            g_verts.append(AXIS @ Vector((px, ground_y + y_off, pz)))
+            # Break up the flat midground only beyond the full authored footprint.
+            rise = 0.0
+            if ri >= 2:
+                rise = 0.012 * rad * (1.0 + 0.6 * math.sin(5 * ang + ri) + 0.4 * math.cos(9 * ang))
+            g_verts.append(AXIS @ Vector((px, ground_y + y_off + rise, pz)))
     for si in range(rings):
         nxt = (si + 1) % rings
         g_faces.append((0, 1 + si, 1 + nxt))
@@ -276,19 +283,24 @@ def _build_outdoor_horizon(scene, data):
     # 2. Distant soft atmospheric horizon silhouette rim (shadow-invisible so grazing sun is never blocked).
     ridge_r_in = max(120.0, span * 4.2)
     ridge_r_out = ridge_r_in * 1.45
-    segs = 64
+    segs = 160
     r_verts = []
     r_faces = []
     base_ridge_y = ground_y - 0.2
     for si in range(segs):
         ang = 2.0 * math.pi * si / segs
         ca, sa = math.cos(ang), math.sin(ang)
-        # Gentle, deterministic rolling horizon profile (low subtle elevation: ~2% to ~5.5% of distance).
+        # Vary depth independently of elevation. The nearest slopes stay
+        # outside the authored footprint even at maximum displacement.
+        depth = 0.76 + 0.17 * math.sin(4 * ang) + 0.11 * math.cos(9 * ang + 0.8)
+        inner = ridge_r_in * depth
+        outer = inner + (ridge_r_out - ridge_r_in) * (0.85 + 0.25 * math.cos(6 * ang))
         h_wave = 0.5 + 0.25 * math.sin(3.0 * ang + 0.4) + 0.15 * math.cos(7.0 * ang - 0.8) + 0.10 * math.sin(11.0 * ang)
-        crest_y = base_ridge_y + max(3.0, ridge_r_in * (0.025 + 0.032 * h_wave))
-        r_verts.append(AXIS @ Vector((cx + ridge_r_in * ca, base_ridge_y, cz + ridge_r_in * sa)))
-        r_verts.append(AXIS @ Vector((cx + (0.5 * (ridge_r_in + ridge_r_out)) * ca, crest_y, cz + (0.5 * (ridge_r_in + ridge_r_out)) * sa)))
-        r_verts.append(AXIS @ Vector((cx + ridge_r_out * ca, base_ridge_y, cz + ridge_r_out * sa)))
+        crest = (inner + outer) / 2
+        crest_y = base_ridge_y + crest * (0.02 + 0.065 * h_wave + 0.007 * math.sin(23 * ang))
+        r_verts.append(AXIS @ Vector((cx + inner * ca, base_ridge_y, cz + inner * sa)))
+        r_verts.append(AXIS @ Vector((cx + crest * ca, crest_y, cz + crest * sa)))
+        r_verts.append(AXIS @ Vector((cx + outer * ca, base_ridge_y, cz + outer * sa)))
     for si in range(segs):
         nxt = (si + 1) % segs
         a0, a1, a2 = 3 * si, 3 * si + 1, 3 * si + 2
@@ -329,9 +341,9 @@ def _build_outdoor_horizon(scene, data):
     if atmo_density > 0.0 and scene.world is not None:
         try:
             mist_strength = min(0.55, max(0.12, atmo_density * 140.0 + haze_strength * 0.25))
-            scene.world.mist_settings.start = max(half_r * 0.75, 10.0)
-            scene.world.mist_settings.depth = max(outer_r * 0.55, span * 4.5, 90.0)
-            scene.world.mist_settings.falloff = 'QUADRATIC'
+            scene.world.mist_settings.start = max(half_r * 0.15, 2.0)
+            scene.world.mist_settings.depth = max(span * 2.5, 55.0)
+            scene.world.mist_settings.falloff = 'LINEAR'
             for vl in scene.view_layers:
                 if hasattr(vl, 'use_pass_mist'):
                     vl.use_pass_mist = True
@@ -355,8 +367,10 @@ def _build_outdoor_horizon(scene, data):
                 ng.links.new(rl.outputs['Image'], m_color_in[0])
                 ng.links.new(m_color_out[0], out_n.inputs['Image'])
                 scene.render.use_compositing = True
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, KeyError, IndexError) as exc:
+            scene['coworld_mist_error'] = str(exc)
+            print('CoWorld atmosphere setup failed', exc)
+            scene.render.use_compositing = False
 
 
 def _apply_float_cutouts(scene, data, anchors):
@@ -558,6 +572,14 @@ def build_scene(scene):
         )
         camera.data.angle = math.radians(view['fov'])
         scene.camera = camera
+    if 'coworld_horizon_radius' in scene:
+        center = Vector(scene['coworld_horizon_center'])
+        for obj in scene.objects:
+            if obj.type != 'CAMERA':
+                continue
+            points = data['cameras'][obj['track']]['points'] if 'track' in obj else [data['default_view']['position']]
+            reach = max((AXIS @ Vector(pt) - center).length for pt in points)
+            obj.data.clip_end = max(obj.data.clip_end, reach + 1.1 * scene['coworld_horizon_radius'])
     scene.frame_end = max(data['frames'])
     scene.frame_set(1)
 

@@ -121,22 +121,42 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
     total_execs = 0 if result.generation_metrics.get('cache_hit') else 1
     internal_retries = 0
     attempt_dirs = [str(dest)]
+
+    def summary(item):
+        return {
+            'admitted': item.admitted,
+            'tier': getattr(item.admission, 'tier', 'unknown'),
+            'rejection_codes': list(getattr(item.admission, 'rejection_codes', [])),
+            'reasons': list(item.admission.reasons),
+        }
+
+    corrections = {
+        'collapsed': 'Keep the full subject visible with readable midtones and surface detail.',
+        'aspect_ratio': 'Match the input crop and aspect ratio exactly.',
+        'hallucination': 'Leave object identities and silhouettes unchanged.',
+        'identity': 'Preserve each existing part, its outline, scale and attachment points.',
+        'composition': 'Edit only surface finishes in place. Keep the background and camera fixed.',
+        'exposure': 'Preserve input luminance, contrast, shadows and white balance.',
+    }
+    attempts = [summary(result)]
     for attempt in range(1, max_repairs + 1):
         if result.admitted:
             break
         retry_dir = dest.with_name(f'{dest.name}-repair-{attempt}')
-        kwargs['refinement_focus'] = focus + ' Correct rejected reference: ' + '; '.join(
-            result.admission.reasons
-        )[:800]
+        # Keep diagnostic scores and rejection messages in the audit trail.
+        advice = ' '.join(corrections[code] for code in attempts[-1]['rejection_codes'] if code in corrections)
+        kwargs['refinement_focus'] = focus + ' ' + (advice or 'Preserve the original layout, framing and proportions.')
         result = _generate_reference(daemon, dest_dir=retry_dir, seed=seed + attempt, **kwargs)
         internal_retries = attempt
         if not result.generation_metrics.get('cache_hit'):
             total_execs += 1
         attempt_dirs.append(str(retry_dir))
+        attempts.append(summary(result))
         result.generation_metrics['rejected_attempts'] = attempt
     result.generation_metrics['internal_retries'] = internal_retries
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs
+    result.generation_metrics['admission_attempts'] = attempts
     return result
 
 

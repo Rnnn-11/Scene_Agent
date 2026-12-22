@@ -36,6 +36,8 @@ class QualityEntry(Strict):
     requirement_importance: float = Field(default=0.5, ge=0.0, le=1.0)
     instance_coverage: float = Field(default=0.1, ge=0.0, le=1.0)
     multiview_visibility: float = Field(default=0.0, ge=0.0, le=1.0)
+    screen_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    editable: bool = True
     is_motion: bool = False
     geometry: DimensionState = Field(default_factory=DimensionState.unverified)
     material: DimensionState = Field(default_factory=DimensionState.unverified)
@@ -85,7 +87,11 @@ class QualityEntry(Strict):
             spatial_undercoverage=self.spatial_undercoverage(),
             motion_importance=1.0 if self.is_motion else 0.0,
         )
-        return score_post_coarse_priority(cand)
+        base = score_post_coarse_priority(cand)
+        # A prominent, visibly defective family deserves attention even when
+        # it has few instances. Leave the measured coverage gate independent.
+        impact = self.screen_coverage ** 0.5 * cand.visual_defect
+        return round(base + (1.0 - base) * impact, 4)
 
 
 class OptimizationAction(Strict):
@@ -266,7 +272,7 @@ class QualityMap(Strict):
         # 1. Prioritize zero-token capture for unverified targets before spending refinement calls.
         unverified_candidates = [
             e for e in self.entries.values()
-            if not e.is_verified(self.min_coverage) and e.capture_attempts < self.max_capture_attempts
+            if e.editable and not e.is_verified(self.min_coverage) and e.capture_attempts < self.max_capture_attempts
         ]
         if unverified_candidates:
             chosen = max(
@@ -284,7 +290,7 @@ class QualityMap(Strict):
         # 2. Pick highest-priority verified target below target_score (or with open defects).
         refine_candidates = []
         for e in self.entries.values():
-            if not e.is_verified(self.min_coverage):
+            if not e.editable or not e.is_verified(self.min_coverage):
                 continue
             overall = e.overall_score(self.min_coverage)
             needs_fix = (overall is not None and overall < self.target_score) or bool(e.unresolved_issues)
@@ -340,7 +346,7 @@ class QualityMap(Strict):
                 reason='repair_exhausted',
                 accepted=False,
                 unresolved_issues=unresolved,
-                detail='Remaining below-target defects exhausted retry limits.',
+                detail='No eligible editable targets remain or repair limits were reached.',
             )
 
         if len(self.recent_gains) >= 2 and all(g < self.min_gain_delta for g in self.recent_gains[-2:]):
