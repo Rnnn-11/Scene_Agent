@@ -340,10 +340,11 @@ def _build_outdoor_horizon(scene, data):
     atmo_density = float(atmo.get('density', 0.0)) if atmo.get('enabled') else 0.0
     if atmo_density > 0.0 and scene.world is not None:
         try:
-            mist_strength = min(0.55, max(0.12, atmo_density * 140.0 + haze_strength * 0.25))
-            scene.world.mist_settings.start = max(half_r * 0.15, 2.0)
-            scene.world.mist_settings.depth = max(span * 2.5, 55.0)
-            scene.world.mist_settings.falloff = 'LINEAR'
+            # Keep foreground/midground crisp and contrasty while fading distant horizon silhouettes smoothly.
+            mist_strength = min(0.45, max(0.10, atmo_density * 120.0 + haze_strength * 0.20))
+            scene.world.mist_settings.start = max(half_r * 0.50, 8.0)
+            scene.world.mist_settings.depth = max(span * 3.8, 100.0)
+            scene.world.mist_settings.falloff = 'QUADRATIC'
             for vl in scene.view_layers:
                 if hasattr(vl, 'use_pass_mist'):
                     vl.use_pass_mist = True

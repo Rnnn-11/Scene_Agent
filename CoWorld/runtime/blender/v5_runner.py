@@ -803,6 +803,71 @@ def _in_bbox(p, bounds, eps=1e-4):
     return all(bounds[i][0] - eps <= p[i] <= bounds[i][1] + eps for i in range(3))
 
 
+def _point_aabb_dist_sq(p, bounds):
+    d2 = 0.0
+    for i in range(3):
+        v = p[i]
+        lo, hi = bounds[i]
+        if v < lo:
+            dv = lo - v
+            d2 += dv * dv
+        elif v > hi:
+            dv = v - hi
+            d2 += dv * dv
+    return d2
+
+
+def _inv_ray(rdir):
+    return (
+        1.0 / rdir.x if abs(rdir.x) > 1e-12 else (1e18 if rdir.x >= 0.0 else -1e18),
+        1.0 / rdir.y if abs(rdir.y) > 1e-12 else (1e18 if rdir.y >= 0.0 else -1e18),
+        1.0 / rdir.z if abs(rdir.z) > 1e-12 else (1e18 if rdir.z >= 0.0 else -1e18),
+    )
+
+
+def _ray_hits_aabb(ox, oy, oz, ix, iy, iz, max_d, bounds, eps=1e-4):
+    lo0, hi0 = bounds[0]
+    t1 = (lo0 - eps - ox) * ix
+    t2 = (hi0 + eps - ox) * ix
+    if t1 < t2:
+        tmin, tmax = t1, t2
+    else:
+        tmin, tmax = t2, t1
+    if tmax < 0.0 or tmin > max_d:
+        return False
+
+    lo1, hi1 = bounds[1]
+    t1 = (lo1 - eps - oy) * iy
+    t2 = (hi1 + eps - oy) * iy
+    if t1 < t2:
+        if t1 > tmin:
+            tmin = t1
+        if t2 < tmax:
+            tmax = t2
+    else:
+        if t2 > tmin:
+            tmin = t2
+        if t1 < tmax:
+            tmax = t1
+    if tmax < 0.0 or tmin > tmax or tmin > max_d:
+        return False
+
+    lo2, hi2 = bounds[2]
+    t1 = (lo2 - eps - oz) * iz
+    t2 = (hi2 + eps - oz) * iz
+    if t1 < t2:
+        if t1 > tmin:
+            tmin = t1
+        if t2 < tmax:
+            tmax = t2
+    else:
+        if t2 > tmin:
+            tmin = t2
+        if t1 < tmax:
+            tmax = t1
+    return tmax >= 0.0 and tmin <= tmax and tmin <= max_d
+
+
 def precheck(req):
     """Pure-script deterministic camera precheck reusing per-frame depsgraph & BVHTrees."""
     t_total = time.perf_counter()
@@ -876,11 +941,15 @@ def precheck(req):
         uncertain_reasons = []
 
         # 1. Multi-direction ray parity containment check (closed solids vs open/conflicting meshes).
+        ox, oy, oz = pos_w.x, pos_w.y, pos_w.z
         nearest_dist = math.inf
+        nearest_sq = math.inf
         for rec in entries:
-            hit = rec['tree'].find_nearest(pos_w)
-            if hit[0] is not None:
-                nearest_dist = min(nearest_dist, float(hit[3]))
+            if _point_aabb_dist_sq(pos_w, rec['bounds']) < nearest_sq:
+                hit = rec['tree'].find_nearest(pos_w)
+                if hit[0] is not None and float(hit[3]) < nearest_dist:
+                    nearest_dist = float(hit[3])
+                    nearest_sq = nearest_dist * nearest_dist
             if not _in_bbox(pos_w, rec['bounds']):
                 continue
             parities = [_ray_parity(rec['tree'], pos_w, d) for d in PARITY_DIRS]
@@ -910,10 +979,12 @@ def precheck(req):
             for vec in corner_rays:
                 d_len = vec.length
                 d_dir = vec.normalized()
+                ix, iy, iz = _inv_ray(d_dir)
+                d_lim = d_len * 1.05
                 for rec in entries:
-                    if rec['transparent']:
+                    if rec['transparent'] or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, d_lim, rec['bounds']):
                         continue
-                    hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, d_dir, d_len * 1.05)
+                    hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, d_dir, d_lim)
                     if hloc is not None and hdist < d_len:
                         near_penetration = True
                         reasons.append('near_plane_corner_clipped:' + rec['nid'])
@@ -950,10 +1021,13 @@ def precheck(req):
                         ys.append((y_ndc * 0.5 + 0.5) * height)
                         dist_pt = rel.length
                         rdir = rel / dist_pt
-                        best_d = math.inf
+                        ix, iy, iz = _inv_ray(rdir)
+                        best_d = dist_pt + 0.02
                         best_rec = None
                         for rec in entries:
-                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, dist_pt + 0.02)
+                            if not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                                continue
+                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, best_d)
                             if hloc is not None and hdist < best_d:
                                 best_d = hdist
                                 best_rec = rec
@@ -971,10 +1045,17 @@ def precheck(req):
                             + right_v * (sx_ndc * tan_half_x)
                             + up_v * (sy_ndc * tan_half_y)
                         ).normalized()
+                        ix, iy, iz = _inv_ray(rdir)
                         best_d = math.inf
                         best_rec = None
                         for rec in entries:
-                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir)
+                            if not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                                continue
+                            hloc, _, _, hdist = (
+                                rec['tree'].ray_cast(pos_w, rdir, best_d)
+                                if math.isfinite(best_d)
+                                else rec['tree'].ray_cast(pos_w, rdir)
+                            )
                             if hloc is not None and hdist > clip_start and hdist < best_d:
                                 best_d = hdist
                                 best_rec = rec
@@ -1026,13 +1107,14 @@ def precheck(req):
                         + right_v * (sx_ndc * tan_half_x)
                         + up_v * (sy_ndc * tan_half_y)
                     ).normalized()
-                    best_d = math.inf
+                    ix, iy, iz = _inv_ray(rdir)
+                    best_d = near_thresh
                     best_rec = None
                     best_hit = None
                     for rec in entries:
-                        if rec['transparent']:
+                        if rec['transparent'] or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
                             continue
-                        hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, near_thresh)
+                        hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, best_d)
                         if hloc is not None and hdist > clip_start and hdist < best_d:
                             best_d = hdist
                             best_rec = rec

@@ -91,14 +91,23 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float
     _apply_post_render_gate(cap, post_checks=post_checks)
     width, height = cfg.blender_capture_size
     total = width * height * len(cap.cameras)
+    node_proto = {n.id: (n.prototype_id or n.id) for n in ir.nodes}
     for attempt in range(cfg.max_capture_attempts):
         focus = []
         auto_candidates = {}
+        # Cap component-only close-ups on already-verified repeated instances to <=2 representatives per prototype
+        # so scenes with dozens of identical railings/lamps/houses don't explode to 200+ redundant focus cameras.
+        proto_verified_focus_counts: dict[str, int] = {}
         for nid, row in cap.coverage.items():
             if row['verified_views'] >= 2 and all(
                 p['status'] == 'verified' for p in row['components'].values()
             ):
                 continue
+            if row['status'] == 'verified' and row['verified_views'] >= 2:
+                pid = node_proto.get(nid, nid)
+                if proto_verified_focus_counts.get(pid, 0) >= 2:
+                    continue
+                proto_verified_focus_counts[pid] = proto_verified_focus_counts.get(pid, 0) + 1
             _, cams = build_inspection_cameras(ir, hero_target=nid)
             built = []
             for i, c in enumerate(cams):

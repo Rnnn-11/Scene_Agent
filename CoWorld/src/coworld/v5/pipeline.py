@@ -98,8 +98,8 @@ from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
-    'v5_runner.py': '95b362c8cc133a644f9dfb01166f2348f5fccf1d7ebad9e8899bba5cfe427b00',
-    'v5_scene.py': '2b0a4ecff4a436bc1ff87903a0fa1c5840a1d90e6f709b6a8ccd1ebcedfb53bd',
+    'v5_runner.py': '4ee553dbae90538fdbc3c42aa7e3ae2db11e8c60da94f579ba7deb10d2abd9a3',
+    'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
     'v5_compare.md': 'bec3ec5d6b3bd3050c5d4620037658a0cf00c0f5561eb0deda3520023c4aa863',
@@ -107,6 +107,8 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_plan.md': '336624129fd0c6930b6017596b5b64d0155974f1c68429d522c4f11ff4c5ef40',
 }
 
+_AABB_MIST_PRIOR_V5_RUNNER_SHA = '95b362c8cc133a644f9dfb01166f2348f5fccf1d7ebad9e8899bba5cfe427b00'
+_AABB_MIST_PRIOR_V5_SCENE_SHA = '2b0a4ecff4a436bc1ff87903a0fa1c5840a1d90e6f709b6a8ccd1ebcedfb53bd'
 _MEDIA_CAM_PRIOR_V5_RUNNER_SHA = '58e4648f8d8cc1947961a99a25242cb12af98083eb418bcd1e485c890a40a5ed'
 _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA = 'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256'
 _SIG_CANON_PRIOR_V5_RUNNER_SHA = '8f537c92811bdd3d9f99b7ac07881af1f9207a915aad23cb4142f7b980700af8'
@@ -120,6 +122,11 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last release before AABB BVH pruning & quadratic far-field Mist fix.
+    {
+        'v5_runner.py': _AABB_MIST_PRIOR_V5_RUNNER_SHA,
+        'v5_scene.py': _AABB_MIST_PRIOR_V5_SCENE_SHA,
+    },
     # Last release before envelope-aware parametric assets and paired scoring.
     {
         'v5_runner.py': 'dc2b90ca963f2f5a725b747add855054facef8560e7f3e8e379b7a5983a0ac9d',

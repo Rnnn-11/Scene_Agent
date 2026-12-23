@@ -190,13 +190,15 @@ class DeterministicInspector:
         max_select_per_target: int = 1,
         screen_uncertain_with_preview: bool = True,
     ) -> tuple[list[CameraSpec], dict[str, FocusSelection], InspectorSummary]:
-        """Screen all formal & auto candidates via Blender BVH precheck BEFORE any Cycles render."""
+        """Screen formal & auto candidates via 2-phase lazy Blender BVH precheck BEFORE any Cycles render."""
         formal = list(formal_cameras or [])
         auto_map = dict(auto_target_candidates or {})
 
-        spec_entries: list[dict] = []
+        # Phase 1: precheck all formal cameras + only the first primary slice per auto target.
+        primary_k = max(int(max_select_per_target) + 1, 2)
+        phase1_specs: list[dict] = []
         for cam in formal:
-            spec_entries.append(
+            phase1_specs.append(
                 {
                     **cam.model_dump(),
                     'formal': True,
@@ -205,8 +207,8 @@ class DeterministicInspector:
                 }
             )
         for target_id, cands in auto_map.items():
-            for cam in cands:
-                spec_entries.append(
+            for cam in cands[:primary_k]:
+                phase1_specs.append(
                     {
                         **cam.model_dump(),
                         'formal': False,
@@ -215,14 +217,14 @@ class DeterministicInspector:
                     }
                 )
 
-        if not spec_entries:
+        if not phase1_specs:
             return [], {}, InspectorSummary()
 
         raw = self.backend.precheck_cameras(
             workspace,
             out_dir / 'precheck',
             ir=ir,
-            camera_specs=spec_entries,
+            camera_specs=phase1_specs,
             width=width,
             height=height,
         )
@@ -230,6 +232,41 @@ class DeterministicInspector:
             row['name']: CameraPrecheckResult.model_validate(row)
             for row in raw['results']
         }
+        timings = dict(raw.get('timings_ms') or {})
+
+        # Phase 2: only precheck fallback candidates for targets that did not yet collect enough valid views.
+        phase2_specs: list[dict] = []
+        for target_id, cands in auto_map.items():
+            if len(cands) <= primary_k:
+                continue
+            valid_so_far = sum(1 for cam in cands[:primary_k] if by_name[cam.name].status == 'valid')
+            if valid_so_far >= max_select_per_target:
+                continue
+            for cam in cands[primary_k:]:
+                phase2_specs.append(
+                    {
+                        **cam.model_dump(),
+                        'formal': False,
+                        'target_node_id': target_id,
+                        'clip_start': clip_start,
+                    }
+                )
+        if phase2_specs:
+            raw2 = self.backend.precheck_cameras(
+                workspace,
+                out_dir / 'precheck-fallback',
+                ir=ir,
+                camera_specs=phase2_specs,
+                width=width,
+                height=height,
+            )
+            for row in raw2['results']:
+                by_name[row['name']] = CameraPrecheckResult.model_validate(row)
+            t2 = raw2.get('timings_ms') or {}
+            for k in ('eval_ms', 'bvh_build_ms', 'total_ms'):
+                if k in t2:
+                    timings[k] = round(float(timings.get(k, 0.0)) + float(t2[k]), 3)
+            raw = dict(raw, timings_ms=timings)
 
         formal_failures: list[CameraPrecheckResult] = []
         for cam in formal:
