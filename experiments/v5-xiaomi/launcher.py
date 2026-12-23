@@ -164,21 +164,26 @@ def check_solar(env):
 def guidance(arm, frozen):
     if arm == 'C':
         return []
-    if arm == 'E2':
+    video = []
+    if arm in ('E2', 'E3'):
         if frozen.get('video_mock') or frozen.get('video_backend') not in (None, 'solar_single_gpu'):
-            raise SystemExit('Expected a real SolarRenderer E2 run')
-        return ['--video-backend', 'solar_single_gpu']
-    python = Path(
-        frozen.get('qwen_python') or os.environ.get('QWEN_PYTHON', '/tmp/coworld-media/bin/python')
-    )
+            raise SystemExit(f'Expected a real SolarRenderer {arm} run')
+        video = ['--video-backend', 'solar_single_gpu']
+        if arm == 'E2':
+            return video
+    # The Solar host can use the same Python as the offline Qwen acceptance check.
+    default_python = '/tmp/coworld-media/bin/python'
+    if arm == 'E3' and not os.access(default_python, os.X_OK):
+        default_python = os.environ.get('H3_PYTHON') or '/tmp/h3-env/bin/python'
+    python = Path(frozen.get('qwen_python') or os.environ.get('QWEN_PYTHON') or default_python)
     weights = frozen.get('qwen_weights') or os.environ.get('QWEN_WEIGHTS')
     if not weights:
         weights = '/dev/shm/Qwen-Image-Edit'
         if not (Path(weights) / 'model_index.json').is_file():
             weights = '/mnt/images-ks3-hd/models/lmm/Qwen-Image-Edit'
-    if not (Path(weights) / 'model_index.json').is_file() or not os.access(python, os.X_OK):
-        raise SystemExit('Check QWEN_PYTHON and QWEN_WEIGHTS')
-    return ['--qwen-python', str(python.absolute()), '--qwen-weights', str(Path(weights).resolve())]
+    if not (Path(weights) / 'model_index.json').is_file() or not python.is_file() or not os.access(python, os.X_OK):
+        raise SystemExit(f'Check QWEN_PYTHON={python} and QWEN_WEIGHTS={weights}')
+    return ['--qwen-python', str(python.absolute()), '--qwen-weights', str(Path(weights).resolve()), *video]
 
 
 def launcher_active(run):
@@ -246,7 +251,7 @@ def main():
     )
     parser.add_argument('--run', default='v5-canal-g-01')
     parser.add_argument('--case')
-    parser.add_argument('--arm', choices=[*'CDEFG', 'E2'])
+    parser.add_argument('--arm', choices=[*'CDEFG', 'E2', 'E3'])
     parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
     args = parser.parse_args()
     run = runpath(args.run)
@@ -288,8 +293,8 @@ def main():
     case = frozen.get('case') or load_case(args.case or 'scn_hard_canal_town')
     if args.case and args.case != case['case_id']:
         raise SystemExit('Cannot change the case on resume')
-    if args.baseline_run and (arm != 'E2' or args.action not in ('start', 'check')):
-        raise SystemExit('--baseline-run is for E2 start/check only. Resume uses the frozen baseline.')
+    if args.baseline_run and (arm not in ('E2', 'E3') or args.action not in ('start', 'check')):
+        raise SystemExit('--baseline-run is for E2 or E3 start/check only. Resume uses the frozen baseline.')
     if arm == 'E2' and args.action == 'check-qwen':
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
     opts = guidance(arm, frozen)
@@ -325,7 +330,7 @@ def main():
     }
     public.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     subprocess.run(['codex', '--version'], env=public, check=True, timeout=90)
-    if arm == 'E2':
+    if arm in ('E2', 'E3') and args.action != 'check-qwen':
         check_solar(public)
     with tempfile.TemporaryDirectory() as folder:
         try:

@@ -136,7 +136,8 @@ def test_watch_waits_for_resumed_process(tmp_path, monkeypatch, capsys):
     assert final['gate_retries'] == 0
 
 
-def test_e2_neutral_baseline_start_and_resume_without_qwen(tmp_path, monkeypatch):
+@pytest.mark.parametrize('arm', ['E2', 'E3'])
+def test_solar_neutral_baseline_start_and_resume(tmp_path, monkeypatch, arm):
     from types import SimpleNamespace
     from coworld import case_import
     from coworld.v5.paired_q import export_shared_s3_baseline
@@ -159,18 +160,30 @@ def test_e2_neutral_baseline_start_and_resume_without_qwen(tmp_path, monkeypatch
     )
     monkeypatch.setattr(launcher, 'environment', lambda: {'PATH': str(tmp_path)})
     monkeypatch.setattr(launcher, 'smoke', lambda *args: None)
-    checks, launches, prepares = [], [], []
+    checks, launches, prepares, qwen_checks = [], [], [], []
+    qwen_args = []
+    if arm == 'E3':
+        weights = tmp_path / 'image-model'
+        weights.mkdir()
+        (weights / 'model_index.json').write_text('{}')
+        monkeypatch.setenv('QWEN_PYTHON', sys.executable)
+        monkeypatch.setenv('QWEN_WEIGHTS', str(weights))
+        qwen_args = ['--qwen-python', sys.executable, '--qwen-weights', str(weights)]
     monkeypatch.setattr(launcher, 'check_solar', lambda env: checks.append(env))
     run = tmp_path / 'runs/new'
 
     def invoke(cmd, **kwargs):
         if cmd == ['codex', '--version']:
             return
+        if cmd[:2] == [sys.executable, '-c'] and 'QwenImageEditPipeline' in cmd[2]:
+            qwen_checks.append(cmd)
+            return
         assert cmd[-1] == '--prepare-only'
         prepares.append(cmd)
         write(run / 'v5-state.json', dict(current_stage='stage0_intent'))
         write(run / 'v5-config.json', dict(
-            arm='E2', case=case, video_backend='solar_single_gpu', shared_s3_baseline=str(baseline),
+            arm=arm, case=case, video_backend='solar_single_gpu', shared_s3_baseline=str(baseline),
+            **(dict(qwen_python=sys.executable, qwen_weights=str(weights)) if arm == 'E3' else {}),
         ))
 
     def launch(cmd, **kwargs):
@@ -179,23 +192,54 @@ def test_e2_neutral_baseline_start_and_resume_without_qwen(tmp_path, monkeypatch
 
     monkeypatch.setattr(subprocess, 'run', invoke)
     monkeypatch.setattr(subprocess, 'Popen', launch)
-    start = ['launcher.py', 'start', '--run', 'new', '--arm', 'E2', '--baseline-run', 'prior']
+    start = ['launcher.py', 'start', '--run', 'new', '--arm', arm, '--baseline-run', 'prior']
     monkeypatch.setattr(sys, 'argv', start)
     launcher.main()
-    assert prepares[0][-7:] == [
-        '--ablation', 'E2', '--video-backend', 'solar_single_gpu',
+    assert prepares[0][prepares[0].index('--ablation'):] == [
+        '--ablation', arm, *qwen_args, '--video-backend', 'solar_single_gpu',
         '--shared-s3-baseline', str(baseline), '--prepare-only',
     ]
+    monkeypatch.delenv('QWEN_WEIGHTS', raising=False)
+    monkeypatch.delenv('QWEN_PYTHON', raising=False)
     monkeypatch.setattr(sys, 'argv', ['launcher.py', 'resume', '--run', 'new'])
     launcher.main()
     assert prepares[1][-2:] == ['--resume', '--prepare-only']
     assert len(launches) == len(checks) == 2
+    assert len(qwen_checks) == (2 if arm == 'E3' else 0)
+    if arm == 'E3':
+        monkeypatch.setenv('QWEN_PYTHON', sys.executable)
+        monkeypatch.setenv('QWEN_WEIGHTS', str(weights))
     assert all(cmd[-2:] == ['--resume', '--live'] for cmd in launches)
     (baseline / 's3-workspace/scene.blend').write_bytes(b'changed')
     monkeypatch.setattr(sys, 'argv', [*start[:3], 'other', *start[4:]])
     with pytest.raises(SystemExit, match='Invalid S3 baseline'):
         launcher.main()
     assert len(launches) == 2 and not (tmp_path / 'runs/other').exists()
+
+
+def test_e3_solar_host_requires_both_backends(tmp_path, monkeypatch):
+    import os
+    monkeypatch.syspath_prepend(str(TOOLS))
+    import launcher
+
+    monkeypatch.delenv('QWEN_PYTHON', raising=False)
+    monkeypatch.setenv('H3_PYTHON', sys.executable)
+    monkeypatch.setenv('QWEN_WEIGHTS', str(tmp_path))
+    access = os.access
+    monkeypatch.setattr(os, 'access', lambda path, mode: (
+        False if str(path) == '/tmp/coworld-media/bin/python' else access(path, mode)
+    ))
+    with pytest.raises(SystemExit, match='QWEN_WEIGHTS'):
+        launcher.guidance('E3', {})
+    (tmp_path / 'model_index.json').write_text('{}')
+    assert launcher.guidance('E3', {}) == [
+        '--qwen-python', sys.executable, '--qwen-weights', str(tmp_path),
+        '--video-backend', 'solar_single_gpu',
+    ]
+    with pytest.raises(SystemExit, match='real SolarRenderer E3'):
+        launcher.guidance('E3', {'video_backend': 'worldrender_single_gpu'})
+    with pytest.raises(SystemExit, match='QWEN_PYTHON'):
+        launcher.guidance('E3', {'qwen_python': str(tmp_path / 'missing')})
 
 
 def test_e2_solar_preflight_missing_weights_and_busy_gpu(tmp_path, monkeypatch):

@@ -48,3 +48,20 @@ bash experiments/v5-xiaomi/run.sh watch --run "$RUN"
 只做离线预检时把 `start` 换成 `check`。中断后使用 `bash experiments/v5-xiaomi/run.sh resume --run "$RUN"`，沿用冻结的基线配置。每次启动或恢复都需提供相同的 H3 环境和权重路径。预检会检查 Python 依赖、LoRA、模型索引、CUDA 和 GPU 0 空闲显存。正式推理在预检之后进行。
 
 首段视频位于 `CoWorld/runs/$RUN/reference/global-anchor-video/video/render.mp4`，旁边有 `video-backend.log` 和 `video-receipt.json`。后续片段位于 `optimization/` 下各次请求的目录。视频用于指导三维场景精修，最终交付文件为 `deliverable/scene.blend`。
+
+## 启动 E3 图像与视频联合引导实验
+
+在已配置 H3 的 Solar 开发机上执行。E3 使用 Qwen-Image-Edit 生成参考图，SolarRenderer 使用已通过准入的锚图和 Blender 结构视频。两者在 GPU 0 上串行运行。无需 WorldRender。启动前需至少有 80000 MiB 可用显存。
+
+```bash
+source /tmp/coworld-env.sh
+cd /mnt/images-ks3-hd/workspace/chenkaijin/Scene_Agent
+export C3D_PYTHON="${C3D_PYTHON:-$PWD/CoWorld/.venv/bin/python}"
+export RUN=v531-canal-e3-p2-r01
+bash experiments/v5-xiaomi/run.sh start --run "$RUN" --arm E3 &&
+bash experiments/v5-xiaomi/run.sh watch --run "$RUN"
+```
+
+启动器先检查两个后端、模型路径、CUDA 和 Blender。只做离线预检时执行 `bash experiments/v5-xiaomi/run.sh check --run "$RUN" --arm E3`。Qwen 优先使用 `QWEN_PYTHON`，其次尝试 `/tmp/coworld-media/bin/python`，该文件不可执行时使用 H3 的解释器。模型目录可用 `QWEN_WEIGHTS` 指定。恢复时使用 `bash experiments/v5-xiaomi/run.sh resume --run "$RUN"`，沿用原有 Qwen 配置，并确保同一套 H3 环境仍可用。
+
+以上命令从头规划。做配对比较时，在 start 或 check 命令中加 `--baseline-run 既有运行名`，各组使用同一份已验证的中性 S3 白模。独立运行的分数不能直接用于计算配对增益。
