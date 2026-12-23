@@ -658,6 +658,7 @@ class BlenderNativeBackend:
             clip_start=float(clip_start),
             skip_masks=bool(skip_masks),
             denoise=bool(denoise),
+            interior=bool(interior or getattr(ir, 'interior', False)),
         )
         write(out / 'capture-request.json', req)
         workers = 1

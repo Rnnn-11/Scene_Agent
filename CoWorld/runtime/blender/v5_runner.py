@@ -572,12 +572,37 @@ def capture(req):
     samples = int(req.get('samples', 8))
     skip_masks = bool(req.get('skip_masks', False))
     denoise = bool(req.get('denoise', False))
+    interior = req.get('interior')
+    if interior is None:
+        meta_file = ROOT / 'world-ir-meta.json'
+        if meta_file.is_file():
+            try:
+                interior = bool(json.loads(meta_file.read_text()).get('ir', {}).get('interior', False))
+            except Exception:
+                interior = False
+        else:
+            interior = False
+    interior = bool(interior)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
     scene.cycles.samples = samples
+    scene.cycles.max_bounces = 6 if interior else 4
+    scene.cycles.diffuse_bounces = 3 if interior else 2
+    scene.cycles.glossy_bounces = 2
+    scene.cycles.transmission_bounces = 4
+    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.volume_bounces = 0
+    if hasattr(scene.cycles, 'caustics_reflective'):
+        scene.cycles.caustics_reflective = False
+    if hasattr(scene.cycles, 'caustics_refractive'):
+        scene.cycles.caustics_refractive = False
+    if hasattr(scene.cycles, 'use_adaptive_sampling'):
+        scene.cycles.use_adaptive_sampling = samples >= 4
+        if samples >= 4 and hasattr(scene.cycles, 'adaptive_threshold'):
+            scene.cycles.adaptive_threshold = 0.05
     if hasattr(scene.cycles, 'use_denoising'):
         scene.cycles.use_denoising = denoise
         if denoise and hasattr(scene.cycles, 'denoiser'):
@@ -1337,6 +1362,20 @@ def preview(req):
         scene.render.engine = 'CYCLES'
         scene.cycles.device = 'CPU'
         scene.cycles.samples = samples
+        scene.cycles.max_bounces = 4
+        scene.cycles.diffuse_bounces = 2
+        scene.cycles.glossy_bounces = 2
+        scene.cycles.transmission_bounces = 4
+        scene.cycles.transparent_max_bounces = 4
+        scene.cycles.volume_bounces = 0
+        if hasattr(scene.cycles, 'caustics_reflective'):
+            scene.cycles.caustics_reflective = False
+        if hasattr(scene.cycles, 'caustics_refractive'):
+            scene.cycles.caustics_refractive = False
+        if hasattr(scene.cycles, 'use_adaptive_sampling'):
+            scene.cycles.use_adaptive_sampling = samples >= 4
+            if samples >= 4 and hasattr(scene.cycles, 'adaptive_threshold'):
+                scene.cycles.adaptive_threshold = 0.05
         scene.render.resolution_x = long_edge
         scene.render.resolution_y = max(64, int(round(long_edge * 0.75)))
         scene.render.resolution_percentage = 100

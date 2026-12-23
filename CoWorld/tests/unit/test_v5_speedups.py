@@ -211,3 +211,31 @@ def test_parallel_capture_and_validate_gates_cache(tmp_path, monkeypatch):
     assert report['id_palette'] and report['owners']
     assert cap_par.coverage['crate_0']['pixels'] > 0
     assert (out_par / 'capture.log').is_file()
+
+
+@native
+def test_cycles_bounce_caps_and_adaptive_sampling(tmp_path):
+    backend = BlenderNativeBackend(dict(size=[96, 72], samples=4))
+    ir, plan, _ = _mini_scene()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+
+    # Outdoor capture (samples=4 -> adaptive sampling enabled, 4/2/2 bounces) + dual-light material preview.
+    cam = [CameraSpec(name='outdoor_check', frame=1, position=[3.0, 1.5, 3.0], target=[0.0, 0.5, 0.0], fov=50.0)]
+    cap_out = backend.capture_views_and_masks(ws, tmp_path / 'cap-out', ir=ir, cameras=cam, samples=4, interior=False)
+    assert read(tmp_path / 'cap-out' / 'capture-request.json')['interior'] is False
+    assert cap_out.coverage['crate_0']['pixels'] > 0
+
+    cap_in = backend.capture_views_and_masks(ws, tmp_path / 'cap-in', ir=ir, cameras=cam, samples=4, interior=True)
+    assert read(tmp_path / 'cap-in' / 'capture-request.json')['interior'] is True
+    assert cap_in.coverage['crate_0']['pixels'] > 0
+
+    prev = backend.render_material_preview(
+        tmp_path / 'mat-prev',
+        material_spec={'base_color': [0.6, 0.4, 0.25, 1.0], 'roughness': 0.5},
+        lookdev={},
+        long_edge_px=128,
+        samples=4,
+    )
+    assert Path(prev['primary_rgb']).is_file() and Path(prev['secondary_rgb']).is_file()
+
