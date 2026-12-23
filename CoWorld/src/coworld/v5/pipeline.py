@@ -3,10 +3,12 @@
 import inspect as py_inspect
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -454,12 +456,19 @@ def _render_and_encode_structure_video(
     )
 
     # Bound Blender worker time and per-process RGB memory for full H3 clips; skip unused ID mask pass.
-    rgb_paths = {}
-    for start in range(0, num_frames, 16):
+    # Render independent 16-frame batches concurrently (default 4 workers via COWORLD_BLENDER_WORKERS).
+    batches = [(start, traj_cams[start : start + 16]) for start in range(0, num_frames, 16)]
+    try:
+        max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
+    except (TypeError, ValueError):
+        max_workers = 4
+    workers = min(len(batches), max_workers)
+
+    def _run_batch(item: tuple[int, list[CameraSpec]]) -> dict[str, str]:
+        start, batch_cams = item
         folder = out / 'structure-frames'
         if num_frames > 16:
             folder /= f'batch-{start:03d}'
-        batch_cams = traj_cams[start : start + 16]
         batch_subs = {c.name: subframes[c.name] for c in batch_cams if c.name in subframes}
         cap = backend.capture_views_and_masks(
             ws,
@@ -473,7 +482,18 @@ def _render_and_encode_structure_video(
             denoise=denoise,
             subframes=batch_subs or None,
         )
-        rgb_paths.update(cap.rgb_paths)
+        return dict(cap.rgb_paths)
+
+    rgb_paths: dict[str, str] = {}
+    if workers > 1:
+        if hasattr(backend, '_ensure'):
+            backend._ensure(ws, ir)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for part in pool.map(_run_batch, batches):
+                rgb_paths.update(part)
+    else:
+        for item in batches:
+            rgb_paths.update(_run_batch(item))
     seq_dir = out / 'seq-frames'
     seq_dir.mkdir(parents=True, exist_ok=True)
     frame_paths: list[str] = []
@@ -2049,7 +2069,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             fps=24 if real_solar else 8,
                             width=672 if real_solar else None,
                             height=384 if real_solar else None,
-                            samples=8 if real_solar else None,
+                            samples=4 if real_solar else None,
                             denoise=real_solar,
                             crf=16,
                         )

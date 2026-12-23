@@ -308,6 +308,34 @@ def test_positive_fallback_render_prompt_uses_lookdev_without_jargon():
         assert banned not in p
 
 
+def test_parallel_multibatch_structure_video_render(tmp_path: Path):
+    """Exercise concurrent ThreadPoolExecutor structure-frame batch rendering (num_frames=18 -> 2 batches)."""
+    backend, ws, plan, ir = _build_ws(tmp_path)
+    out_dir = tmp_path / 'parallel_vid'
+    mp4_path, frame_paths, vid_meta = _render_and_encode_structure_video(
+        backend=backend,
+        ws=ws,
+        ir=ir,
+        out_dir=out_dir,
+        purpose='WM1',
+        prompt_text='warm daylight plaza',
+        plan=plan,
+        num_frames=18,
+        fps=8,
+        width=256,
+        height=144,
+        samples=2,
+        denoise=True,
+        crf=16,
+    )
+    assert mp4_path.is_file()
+    assert len(frame_paths) == 18
+    assert vid_meta['nb_frames'] == 18
+    assert (out_dir / 'structure-frames/batch-000').is_dir()
+    assert (out_dir / 'structure-frames/batch-016').is_dir()
+    assert list((out_dir / 'structure-frames').rglob('*_mask.png')) == []
+
+
 def test_image_llm_bvh_repair_1frame_review_hd_and_e3_lock(tmp_path: Path):
     backend, ws, plan, ir = _build_ws(tmp_path)
     img_calls = []

@@ -3,7 +3,9 @@
 import inspect as py_inspect
 import json
 import math
+import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image
@@ -152,13 +154,26 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float
         if not focus:
             break
         w, h = max(width, 256), max(height, 192)
-        for start in range(0, len(focus), 32):
-            extra = capture(
-                out / f'focus-{attempt}-{start}',
-                cameras=focus[start : start + 32],
-                width=w,
-                height=h,
-            )
+        focus_batches = [(start, focus[start : start + 32]) for start in range(0, len(focus), 32)]
+        try:
+            max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
+        except (TypeError, ValueError):
+            max_workers = 4
+        workers = min(len(focus_batches), max_workers)
+
+        def _capture_focus_batch(item):
+            start, cams_slice = item
+            return capture(out / f'focus-{attempt}-{start}', cameras=cams_slice, width=w, height=h)
+
+        if workers > 1:
+            if hasattr(backend, '_ensure'):
+                backend._ensure(ws, ir)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                extras = list(pool.map(_capture_focus_batch, focus_batches))
+        else:
+            extras = [_capture_focus_batch(item) for item in focus_batches]
+
+        for extra in extras:
             _apply_post_render_gate(extra, post_checks=post_checks)
             total += w * h * len(extra.cameras)
             cap.cameras.extend(extra.cameras)
