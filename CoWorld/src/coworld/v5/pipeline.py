@@ -2246,115 +2246,136 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         anchor: GuidanceResult | None = None
                         wm1_vid_ref: dict | None = None
                         if is_paired_arm and wm1_modality is not None:
-                            wm1_req = ReferenceRequest(
-                                request_id='rq-wm1-global',
-                                task='scene_global',
-                                world_revision=state.workspace_hash,
-                                source_scene='committed',
-                                stage='S4',
-                                purpose='WM1',
-                                trigger_kind='scheduled',
-                                scheduled_slot_id='sched_wm1_global',
-                                question=f'Establish global architectural & lighting style anchor for: {prompt[:160]}',
-                                known=['coarse_whitebox', 's3_clearances'],
-                                unknown=['facade_detail_language', 'material_harmony'],
-                                already_checked=[main],
-                                requested_modality=wm1_modality,
-                                requested_views=[main],
-                                preserve=['world_bounds', 'clearances', 'motion_corridors'],
-                                decision_if_useful='Lock StyleBible V1 and guide S5/S6 refinement',
-                                fallback='Proceed with StyleBible V0 code-only design',
-                                source_image_ref=coarse.rgb_paths[main] if wm1_modality == 'image' else None,
-                                structure_video_ref=coarse.rgb_paths[main] if wm1_modality == 'video' else None,
-                                first_frame_ref=None,
-                                exported_conditions=['rgb', 'instance_mask']
-                                if wm1_modality == 'image'
-                                else ['structure_video', 'prompt'],
-                            )
-                            wm1_rcpt = router.request_design_reference(
-                                wm1_req,
-                                readiness=PhaseReadiness(
-                                    current_world_revision=state.workspace_hash,
-                                    coarse_whitebox_passed=True,
-                                    structural_proxy_passed=False,
-                                    lookdev_frozen=_resolve_lookdev(ir).frozen,
-                                ),
-                                image_executor=_make_routed_image_executor(
-                                    dest_dir=run / 'reference/global-anchor',
-                                    scope='global_anchor',
-                                    target_id='scene_global',
-                                    source_image=coarse.rgb_paths[main],
-                                    source_mask=coarse.mask_paths[main],
-                                    visible_context='Full scene',
-                                    refinement_focus=prompt,
-                                    seed=0,
-                                    purpose='WM1',
-                                    existing_views=dict(coarse.rgb_paths),
+                            def _prior_wm1_receipt(req_id: str, expected_modality: str):
+                                # On crash-resume after lock_style() advances state.workspace_hash,
+                                # already-adopted WM1 receipts from the pre-lock S4 hash remain the
+                                # immutable stage3_anchor references and must not be re-executed.
+                                return next(
+                                    (
+                                        r
+                                        for r in router.receipts
+                                        if r.request_id == req_id
+                                        and r.purpose == 'WM1'
+                                        and r.requested_modality == expected_modality
+                                        and r.allowed
+                                        and r.outcome in ('adopted', 'partially_adopted')
+                                    ),
+                                    None,
                                 )
-                                if control.allow_image
-                                else None,
-                                video_executor=_make_routed_video_executor(
-                                    dest_dir=run / 'reference/global-anchor-video',
-                                    source_image=coarse.rgb_paths[main],
-                                    prompt_text=prompt,
-                                    first_frame=None,
-                                    purpose='WM1',
-                                    existing_views=dict(coarse.rgb_paths),
-                                )
-                                if control.allow_video
-                                else None,
-                            )
-                            anchor, wm1_vid_ref = _selected_reference(wm1_rcpt)
-                            if anchor is not None:
-                                state.checkpoints['anchor'] = _store(run, anchor.model_dump())
 
-                            # P0-2: E3 explicit Image + Video joint conditioning at WM1 (anchor.png -> first_frame_ref!).
-                            if control.allow_image and control.allow_video and exp_policy.group == 'E3':
-                                anchor_png = (
-                                    str(Path(anchor.bundle_dir) / 'target.png')
-                                    if (anchor is not None and anchor.admitted)
-                                    else None
-                                )
-                                wm1_vid_req = ReferenceRequest(
-                                    request_id='rq-wm1-global-video',
+                            wm1_rcpt = _prior_wm1_receipt('rq-wm1-global', wm1_modality)
+                            if wm1_rcpt is None:
+                                wm1_req = ReferenceRequest(
+                                    request_id='rq-wm1-global',
                                     task='scene_global',
                                     world_revision=state.workspace_hash,
                                     source_scene='committed',
                                     stage='S4',
                                     purpose='WM1',
                                     trigger_kind='scheduled',
-                                    scheduled_slot_id='sched_wm1_global_video',
-                                    question=f'Synthesize multi-view structural motion reference anchored to style image for: {prompt[:140]}',
-                                    known=['coarse_whitebox', 's3_clearances', 'wm1_style_anchor'],
-                                    unknown=['cross_view_consistency', 'camera_motion_parallax'],
+                                    scheduled_slot_id='sched_wm1_global',
+                                    question=f'Establish global architectural & lighting style anchor for: {prompt[:160]}',
+                                    known=['coarse_whitebox', 's3_clearances'],
+                                    unknown=['facade_detail_language', 'material_harmony'],
                                     already_checked=[main],
-                                    requested_modality='video',
+                                    requested_modality=wm1_modality,
                                     requested_views=[main],
                                     preserve=['world_bounds', 'clearances', 'motion_corridors'],
-                                    decision_if_useful='Guide multi-view facade & lighting consistency across S5/S6',
-                                    fallback='Proceed with image anchor alone',
-                                    structure_video_ref=coarse.rgb_paths[main],
-                                    first_frame_ref=anchor_png,
-                                    exported_conditions=['structure_video', 'prompt']
-                                    + (['first_frame'] if anchor_png else []),
+                                    decision_if_useful='Lock StyleBible V1 and guide S5/S6 refinement',
+                                    fallback='Proceed with StyleBible V0 code-only design',
+                                    source_image_ref=coarse.rgb_paths[main] if wm1_modality == 'image' else None,
+                                    structure_video_ref=coarse.rgb_paths[main] if wm1_modality == 'video' else None,
+                                    first_frame_ref=None,
+                                    exported_conditions=['rgb', 'instance_mask']
+                                    if wm1_modality == 'image'
+                                    else ['structure_video', 'prompt'],
                                 )
-                                wm1_vid_rcpt = router.request_design_reference(
-                                    wm1_vid_req,
+                                wm1_rcpt = router.request_design_reference(
+                                    wm1_req,
                                     readiness=PhaseReadiness(
                                         current_world_revision=state.workspace_hash,
                                         coarse_whitebox_passed=True,
                                         structural_proxy_passed=False,
                                         lookdev_frozen=_resolve_lookdev(ir).frozen,
                                     ),
+                                    image_executor=_make_routed_image_executor(
+                                        dest_dir=run / 'reference/global-anchor',
+                                        scope='global_anchor',
+                                        target_id='scene_global',
+                                        source_image=coarse.rgb_paths[main],
+                                        source_mask=coarse.mask_paths[main],
+                                        visible_context='Full scene',
+                                        refinement_focus=prompt,
+                                        seed=0,
+                                        purpose='WM1',
+                                        existing_views=dict(coarse.rgb_paths),
+                                    )
+                                    if control.allow_image
+                                    else None,
                                     video_executor=_make_routed_video_executor(
                                         dest_dir=run / 'reference/global-anchor-video',
                                         source_image=coarse.rgb_paths[main],
                                         prompt_text=prompt,
-                                        first_frame=Path(anchor_png) if anchor_png else None,
+                                        first_frame=None,
                                         purpose='WM1',
                                         existing_views=dict(coarse.rgb_paths),
-                                    ),
+                                    )
+                                    if control.allow_video
+                                    else None,
                                 )
+                            anchor, wm1_vid_ref = _selected_reference(wm1_rcpt)
+                            if anchor is not None:
+                                state.checkpoints['anchor'] = _store(run, anchor.model_dump())
+
+                            # P0-2: E3 explicit Image + Video joint conditioning at WM1 (anchor.png -> first_frame_ref!).
+                            if control.allow_image and control.allow_video and exp_policy.group == 'E3':
+                                wm1_vid_rcpt = _prior_wm1_receipt('rq-wm1-global-video', 'video')
+                                if wm1_vid_rcpt is None:
+                                    anchor_png = (
+                                        str(Path(anchor.bundle_dir) / 'target.png')
+                                        if (anchor is not None and anchor.admitted)
+                                        else None
+                                    )
+                                    wm1_vid_req = ReferenceRequest(
+                                        request_id='rq-wm1-global-video',
+                                        task='scene_global',
+                                        world_revision=state.workspace_hash,
+                                        source_scene='committed',
+                                        stage='S4',
+                                        purpose='WM1',
+                                        trigger_kind='scheduled',
+                                        scheduled_slot_id='sched_wm1_global_video',
+                                        question=f'Synthesize multi-view structural motion reference anchored to style image for: {prompt[:140]}',
+                                        known=['coarse_whitebox', 's3_clearances', 'wm1_style_anchor'],
+                                        unknown=['cross_view_consistency', 'camera_motion_parallax'],
+                                        already_checked=[main],
+                                        requested_modality='video',
+                                        requested_views=[main],
+                                        preserve=['world_bounds', 'clearances', 'motion_corridors'],
+                                        decision_if_useful='Guide multi-view facade & lighting consistency across S5/S6',
+                                        fallback='Proceed with image anchor alone',
+                                        structure_video_ref=coarse.rgb_paths[main],
+                                        first_frame_ref=anchor_png,
+                                        exported_conditions=['structure_video', 'prompt']
+                                        + (['first_frame'] if anchor_png else []),
+                                    )
+                                    wm1_vid_rcpt = router.request_design_reference(
+                                        wm1_vid_req,
+                                        readiness=PhaseReadiness(
+                                            current_world_revision=state.workspace_hash,
+                                            coarse_whitebox_passed=True,
+                                            structural_proxy_passed=False,
+                                            lookdev_frozen=_resolve_lookdev(ir).frozen,
+                                        ),
+                                        video_executor=_make_routed_video_executor(
+                                            dest_dir=run / 'reference/global-anchor-video',
+                                            source_image=coarse.rgb_paths[main],
+                                            prompt_text=prompt,
+                                            first_frame=Path(anchor_png) if anchor_png else None,
+                                            purpose='WM1',
+                                            existing_views=dict(coarse.rgb_paths),
+                                        ),
+                                    )
                                 _, wm1_vid_ref = _selected_reference(wm1_vid_rcpt)
                         elif not is_paired_arm and daemon is not None:
                             def _run_legacy_wm1():
