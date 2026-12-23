@@ -100,6 +100,34 @@ def test_disconnect_not_uncertain(tmp_path, monkeypatch):
     assert exc.value.code == 'reconcile_required'
 
 
+def test_recover_429_rate_limit_in_fresh_slot(tmp_path, monkeypatch):
+    a, b = images(tmp_path, 1, 10), images(tmp_path, 1, 20)
+    calls = []
+
+    def fail_429(log):
+        write(log / 'pending.json', {'key': 'x'})
+        write(log / 'invocation.json', {'key': 'x', 'status': 'failed', 'exit': 1})
+        (log / 'events.jsonl').write_text(
+            json.dumps({'type': 'turn.failed', 'reason': 'exceeded retry limit, last status: 429 Too Many Requests'})
+        )
+
+    def invoke(self, stage, root, log, payload, **kwargs):
+        calls.append(log)
+        if len(calls) <= 2:
+            fail_429(log)
+            raise Failure('blocked_live', '429')
+        return {'winner': 'B', 'accepted': True, 'gain': 0.25}
+
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke)
+    verdict = drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert verdict.accepted and verdict.winner == 'B'
+    assert len(calls) == 3
+    assert calls[1] == calls[0] / 'stream-retry'
+    assert calls[2] == calls[0] / 'retry-2'
+    # Prior failed 429 slot audit record remains intact.
+    assert (calls[0] / 'invocation.json').is_file() and not (calls[0] / 'receipt.json').exists()
+
+
 def test_final_sheets_preserve_every_view(tmp_path, monkeypatch):
     views = images(tmp_path, 35, 11)
 

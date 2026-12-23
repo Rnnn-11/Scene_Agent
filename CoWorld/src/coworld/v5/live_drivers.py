@@ -1,7 +1,9 @@
 """Serial Codex drivers. Only validated text is applied to the disposable Blender sources."""
 
 import json
+import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,7 @@ from .visual_calls import (
     disconnected,
     merge_inspections,
     sheets,
+    transient_rate_limit_or_5xx,
 )
 
 
@@ -264,10 +267,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     print('Replaying', log)
                 else:
                     payload = check_input(stage, payload)
-                    for transport in range(2):
-                        dest = log if transport == 0 else log / 'stream-retry'
-                        if transport == 0 and attachments and disconnected(dest):
-                            continue
+                    slots = (log, log / 'stream-retry', log / 'retry-2', log / 'retry-3')
+                    for idx, dest in enumerate(slots):
+                        if idx < len(slots) - 1 and disconnected(dest):
+                            if idx == 0 or transient_rate_limit_or_5xx(dest):
+                                continue
                         try:
                             raw = agent.invoke(
                                 stage,
@@ -280,13 +284,21 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             )
                             break
                         except Failure as exc:
-                            if (
-                                transport
-                                or not attachments
-                                or exc.code != 'blocked_live'
-                                or not disconnected(dest)
-                            ):
+                            is_429 = transient_rate_limit_or_5xx(dest)
+                            is_disc = bool(attachments) and disconnected(dest)
+                            can_retry = (
+                                exc.code == 'blocked_live'
+                                and idx < len(slots) - 1
+                                and (is_429 or (idx == 0 and is_disc))
+                            )
+                            if not can_retry:
                                 raise
+                            if is_429 and config.get('timeout_s', 0) > 5:
+                                delay = min(90.0, 15.0 * (2**idx))
+                                if os.environ.get('COWORLD_RETRY_BACKOFF_S') is not None:
+                                    delay = max(0.0, float(os.environ['COWORLD_RETRY_BACKOFF_S']))
+                                if delay > 0.0:
+                                    time.sleep(delay)
                 response = None
                 try:
                     response = schema.model_validate(

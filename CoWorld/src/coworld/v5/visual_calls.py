@@ -12,12 +12,25 @@ class SplitComparison(Exception):
     """Release the serial invocation lock before dispatching smaller pairs."""
 
 
-def disconnected(log):
-    """Require a terminal CLI failure, never just a reconnect or pending record."""
+_TRANSIENT_FAILURE_MARKERS = (
+    'stream disconnected before completion',
+    '429 too many requests',
+    'too many requests',
+    'rate limit',
+    '500 internal server error',
+    '502 bad gateway',
+    '503 service unavailable',
+    '504 gateway timeout',
+    'connection reset',
+)
+
+
+def _terminal_failed_reason(log) -> str | None:
+    """Return terminal failure reason when a call failed cleanly without completing or writing a receipt."""
     if (log / 'receipt.json').exists() or not all(
         (log / name).is_file() for name in ('events.jsonl', 'invocation.json', 'pending.json')
     ):
-        return False
+        return None
     invocation = read(log / 'invocation.json')
     pending = read(log / 'pending.json')
     if (
@@ -26,14 +39,30 @@ def disconnected(log):
         or not invocation.get('key')
         or invocation['key'] != pending.get('key')
     ):
+        return None
+    events = [json.loads(line) for line in (log / 'events.jsonl').read_text().splitlines() if line.strip()]
+    if not events or any(e.get('type') == 'turn.completed' for e in events):
+        return None
+    last = events[-1]
+    if last.get('type') != 'turn.failed':
+        return None
+    return str(last.get('reason') or '')
+
+
+def transient_rate_limit_or_5xx(log) -> bool:
+    """True when a terminal CLI failure was a confirmed transient 429/5xx/network error."""
+    reason = (_terminal_failed_reason(log) or '').lower()
+    if not reason:
         return False
-    events = [json.loads(line) for line in (log / 'events.jsonl').read_text().splitlines()]
-    return bool(
-        events
-        and events[-1].get('type') == 'turn.failed'
-        and 'stream disconnected before completion' in events[-1].get('reason', '')
-        and not any(e.get('type') == 'turn.completed' for e in events)
-    )
+    return any(m in reason for m in _TRANSIENT_FAILURE_MARKERS[1:])
+
+
+def disconnected(log):
+    """Require a terminal CLI failure (stream disconnect or transient 429/5xx), never uncertain/pending."""
+    reason = (_terminal_failed_reason(log) or '').lower()
+    if not reason:
+        return False
+    return any(m in reason for m in _TRANSIENT_FAILURE_MARKERS)
 
 
 def combine(rows):
