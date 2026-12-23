@@ -1,5 +1,6 @@
 """Blender-only assembly, isolated compilation and measured Cycles evidence."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -233,6 +234,11 @@ class BlenderNativeBackend:
                     for d in binary.parent.iterdir()
                     if d.is_dir() and (d.name == 'lib' or re.fullmatch(r'\d+\.\d+', d.name))
                 ]
+            raw_threads = self.cfg.get('threads', os.environ.get('COWORLD_BLENDER_THREADS', '4'))
+            try:
+                threads = max(1, min(16, int(raw_threads)))
+            except (TypeError, ValueError):
+                threads = 4
             home = '/tmp'
             if self.cfg.get('sandbox') == 'landlock':
                 scratch = Path(tmp) / 'scratch'
@@ -295,7 +301,7 @@ class BlenderNativeBackend:
                     '-b',
                     '-noaudio',
                     '-t',
-                    '2',
+                    str(threads),
                     '--factory-startup',
                     '--disable-autoexec',
                     '--python-exit-code',
@@ -323,11 +329,12 @@ class BlenderNativeBackend:
                             'HOME': home,
                             'TMPDIR': home,
                             'LANG': 'C.UTF-8',
-                            'OMP_NUM_THREADS': '2',
+                            'OMP_NUM_THREADS': str(threads),
                             'OPENBLAS_NUM_THREADS': '1',
                             'PYTHONDONTWRITEBYTECODE': '1',
                             'PYTHONHASHSEED': '0',
                             'PYTHONUNBUFFERED': '1',
+                            'COWORLD_BLENDER_THREADS': str(threads),
                         },
                         timeout=timeout,
                     )

@@ -268,8 +268,11 @@ def test_live_lookdev_and_active_query_decisions_with_real_blender(tmp_path: Pat
 
     assert st['status'] == 'scored'
     assert seen_lookdev_views and seen_lookdev_views[0] >= 1
-    # S4 retry re-render ran under newly tuned Lookdev before freezing!
+    # S4 retry probe ran under newly tuned Lookdev WITHOUT duplicate focus sweeps; full focus ran ONCE after freeze!
     assert (out / 'stage2/coarse-capture-s4-retry').is_dir()
+    assert not (out / 'stage2/coarse-capture/focus-0-0').exists()
+    assert not (out / 'stage2/coarse-capture-s4-retry/focus-0-0').exists()
+    assert (out / 'stage2/coarse-capture-s4').is_dir()
     ld_saved = read(out / 'world/lookdev.json')
     assert ld_saved['frozen'] is True
     assert ld_saved['sky']['mode'] == 'gradient'

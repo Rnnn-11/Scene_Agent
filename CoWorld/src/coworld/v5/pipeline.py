@@ -1621,6 +1621,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if ext_cfg.switches.active_exploration
                     else cfg.model_copy(update={'max_capture_attempts': 0})
                 )
+                s4_probe_cfg = cfg.model_copy(update={'max_capture_attempts': 0})
+                will_tune_lookdev = bool(drivers.lookdev_fn is not None and not _resolve_lookdev(ir).frozen)
+                # Avoid running an expensive full focus-camera sweep TWICE when S4 Lookdev LLM tuning is active:
+                # probe overviews/shots first for S4 Lookdev inspection, then run the full focus sweep ONCE after S4 freezes.
+                initial_coarse_cfg = s4_probe_cfg if will_tune_lookdev else coarse_cfg
                 role_runner.run_task(
                     spec=inspector_spec,
                     task_id='stage2:coarse_inspect',
@@ -1629,7 +1634,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         coarse_holder.setdefault(
                             'cap',
                             inspect_views(
-                                backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, coarse_cfg
+                                backend, Path(state.workspace), run / 'stage2/coarse-capture', ir, initial_coarse_cfg
                             ),
                         ).model_dump()
                     ),
@@ -1688,14 +1693,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 )
                 rerendered_for_s4 = False
                 if not lookdev_s4.frozen and lookdev_s4.lookdev_hash() != prev_ld_hash:
-                    # Lookdev specialist adjusted lights/sky/exposure -> rebuild & re-verify rendered frames BEFORE freezing!
+                    # Lookdev specialist adjusted lights/sky/exposure -> rebuild & verify overview/shot readability BEFORE freezing!
                     prev_coarse = coarse
                     with tempfile.TemporaryDirectory(dir=run) as tmp:
                         ws_retry = Path(tmp) / 'scene'
                         shutil.copytree(Path(state.workspace), ws_retry)
                         freeze(ws_retry)
                     coarse = inspect_views(
-                        backend, Path(state.workspace), run / 'stage2/coarse-capture-s4-retry', ir, coarse_cfg
+                        backend, Path(state.workspace), run / 'stage2/coarse-capture-s4-retry', ir, s4_probe_cfg
                     )
                     rerendered_for_s4 = True
                     ir, lookdev_s4, s4_ver = _run_s4_lookdev_verification(
@@ -1731,7 +1736,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         ws_ld = Path(tmp) / 'scene'
                         shutil.copytree(Path(state.workspace), ws_ld)
                         freeze(ws_ld)
-                    if lookdev_s4.lookdev_hash() != prev_ld_hash and not rerendered_for_s4:
+                    needs_full_focus = will_tune_lookdev and coarse_cfg.max_capture_attempts > 0
+                    if needs_full_focus or (lookdev_s4.lookdev_hash() != prev_ld_hash and not rerendered_for_s4):
                         coarse = inspect_views(
                             backend, Path(state.workspace), run / 'stage2/coarse-capture-s4', ir, coarse_cfg
                         )

@@ -139,6 +139,10 @@ if __name__ == '__main__':
     confine_syscalls()
     print('[V5] sandbox ready, starting Blender', flush=True)
     os.environ['COWORLD_LANDLOCK_WORKER'] = '1'
+    try:
+        threads = max(1, min(16, int(os.environ.get('COWORLD_BLENDER_THREADS', '4'))))
+    except (TypeError, ValueError):
+        threads = 4
     os.execv(
         exe,
         [
@@ -146,7 +150,7 @@ if __name__ == '__main__':
             '-b',
             '-noaudio',
             '-t',
-            '2',
+            str(threads),
             '--factory-startup',
             '--disable-autoexec',
             '--python-exit-code',
