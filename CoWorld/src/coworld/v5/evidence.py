@@ -161,9 +161,20 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float
             max_workers = 4
         workers = min(len(focus_batches), max_workers)
 
+        supports_parallel = (
+            'parallel' in py_inspect.signature(backend.capture_views_and_masks).parameters
+        )
+
         def _capture_focus_batch(item):
             start, cams_slice = item
-            return capture(out / f'focus-{attempt}-{start}', cameras=cams_slice, width=w, height=h)
+            extra_kw = {'parallel': False} if (workers > 1 and supports_parallel) else {}
+            return capture(
+                out / f'focus-{attempt}-{start}',
+                cameras=cams_slice,
+                width=w,
+                height=h,
+                **extra_kw,
+            )
 
         if workers > 1:
             if hasattr(backend, '_ensure'):

@@ -10,6 +10,7 @@ Implements CoWorld V5.3.1 Section 5.3:
 """
 
 import shutil
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -39,6 +40,7 @@ class MaterialPreviewCache:
     def __init__(self, cache_dir: Path):
         self.cache_dir = Path(cache_dir).resolve()
         self.index_path = self.cache_dir / 'material-preview-index.json'
+        self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
 
@@ -91,21 +93,21 @@ class MaterialPreviewCache:
             rep_geometry_hash=rep_geometry_hash,
             lookdev_hash=lookdev_hash,
         )
-        index = self._load()
-        raw = index.get(key)
-        if raw is not None:
-            entry = MaterialPreviewEntry.model_validate(raw)
-            p1, p2 = Path(entry.primary_rgb), Path(entry.secondary_rgb)
-            if (
-                p1.is_file()
-                and p2.is_file()
-                and (not entry.primary_sha256 or filehash(p1) == entry.primary_sha256)
-                and (not entry.secondary_sha256 or filehash(p2) == entry.secondary_sha256)
-            ):
-                self.hits += 1
-                return entry, True
+        with self._lock:
+            index = self._load()
+            raw = index.get(key)
+            if raw is not None:
+                entry = MaterialPreviewEntry.model_validate(raw)
+                p1, p2 = Path(entry.primary_rgb), Path(entry.secondary_rgb)
+                if (
+                    p1.is_file()
+                    and p2.is_file()
+                    and (not entry.primary_sha256 or filehash(p1) == entry.primary_sha256)
+                    and (not entry.secondary_sha256 or filehash(p2) == entry.secondary_sha256)
+                ):
+                    self.hits += 1
+                    return entry, True
 
-        self.misses += 1
         dest = self.cache_dir / f'{family_id}_{key}'
         dest.mkdir(parents=True, exist_ok=True)
         primary_path, secondary_path = render_fn(dest)
@@ -122,8 +124,11 @@ class MaterialPreviewCache:
             secondary_sha256=filehash(Path(secondary_path)),
             long_edge_px=long_edge_px,
         )
-        index[key] = entry.model_dump()
-        self._save(index)
+        with self._lock:
+            self.misses += 1
+            index = self._load()
+            index[key] = entry.model_dump()
+            self._save(index)
         return entry, False
 
     def telemetry(self) -> dict:

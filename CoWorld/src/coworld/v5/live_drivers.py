@@ -146,6 +146,26 @@ def check_input(stage, payload):
     return payload
 
 
+_EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
+_AUX_DESIGN_STAGES = frozenset({'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
+_AUX_REVIEW_STAGES = frozenset({'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
+
+
+def _effective_effort(stage: str, configured: str, *, judge: bool = False) -> str:
+    """Lower reasoning effort on lightweight auxiliary stages without ever upgrading configured effort."""
+    if judge or (stage not in _AUX_DESIGN_STAGES and stage not in _AUX_REVIEW_STAGES):
+        return configured
+    cfg_rank = _EFFORT_RANK.get(configured, 3)
+    env_override = (os.environ.get('COWORLD_AUX_EFFORT') or '').strip().lower()
+    if env_override in ('minimal', 'low', 'medium', 'high'):
+        target = env_override
+    elif stage in _AUX_REVIEW_STAGES:
+        target = 'low'
+    else:
+        target = 'medium'
+    return target if _EFFORT_RANK[target] < cfg_rank else configured
+
+
 def make_live_drivers(run, cfg, *, cached_only=False):
     run = Path(run).resolve()
 
@@ -156,8 +176,13 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         config = cfg.model_config_frozen['judge' if judge else 'author']
         if not all(k in config for k in ('model', 'effort', 'timeout_s')):
             raise Failure('invalid_config', 'incomplete model settings')
+        effective_config = dict(
+            config,
+            effort=_effective_effort(stage, config['effort'], judge=judge),
+            shell_tool=False,
+        )
         agent = CodexAgent(
-            dict(codex=dict(config, shell_tool=False), budgets=dict(budget_mode='track_only')), True
+            dict(codex=effective_config, budgets=dict(budget_mode='track_only')), True
         )
         payload = dict(input=context, response_schema=schema.model_json_schema())
         images = [Path(p) for p in images]

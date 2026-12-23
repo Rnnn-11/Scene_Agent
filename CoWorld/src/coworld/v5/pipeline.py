@@ -464,12 +464,17 @@ def _render_and_encode_structure_video(
         max_workers = 4
     workers = min(len(batches), max_workers)
 
+    supports_parallel = (
+        'parallel' in py_inspect.signature(backend.capture_views_and_masks).parameters
+    )
+
     def _run_batch(item: tuple[int, list[CameraSpec]]) -> dict[str, str]:
         start, batch_cams = item
         folder = out / 'structure-frames'
         if num_frames > 16:
             folder /= f'batch-{start:03d}'
         batch_subs = {c.name: subframes[c.name] for c in batch_cams if c.name in subframes}
+        extra_kw = {'parallel': False} if (workers > 1 and supports_parallel) else {}
         cap = backend.capture_views_and_masks(
             ws,
             folder,
@@ -481,6 +486,7 @@ def _render_and_encode_structure_video(
             skip_masks=True,
             denoise=denoise,
             subframes=batch_subs or None,
+            **extra_kw,
         )
         return dict(cap.rgb_paths)
 
@@ -1780,6 +1786,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 _rep_geometry_for_category(p.category),
                             )
                     mat_long_edge = min(512, max(128, max(cfg.blender_capture_size)))
+                    lookdev_payload = lookdev_s4.to_blender_payload()
+                    lookdev_h_s6 = lookdev_s4.lookdev_hash()
+                    mat_samples = min(4, cfg.blender_capture_samples)
+                    mat_jobs: list[tuple[str, dict, str, float]] = []
                     for fam, (mspec, rep_geom) in sorted(seen_fams.items()):
                         raw_uv = mspec.get('uv_scale', 1.0) if isinstance(mspec, dict) else 1.0
                         if isinstance(raw_uv, (list, tuple)) and raw_uv:
@@ -1796,12 +1806,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 safe_uv = 1.0
                         if not (safe_uv > 0.0 and safe_uv < 1e6):
                             safe_uv = 1.0
+                        mat_jobs.append((fam, mspec, rep_geom, safe_uv))
+
+                    def _render_mat_job(job: tuple[str, dict, str, float]) -> tuple[str, dict[str, str]]:
+                        fam, mspec, rep_geom, safe_uv = job
                         entry_p, _ = mat_preview_cache.get_or_render(
                             family_id=fam,
                             material_hash=digest(canonical(mspec))[:16],
                             uv_scale=safe_uv,
                             rep_geometry_hash=rep_geom,
-                            lookdev_hash=lookdev_s4.lookdev_hash(),
+                            lookdev_hash=lookdev_h_s6,
                             long_edge_px=mat_long_edge,
                             render_fn=lambda dest, ms=mspec: (
                                 lambda r: (r['primary_rgb'], r['secondary_rgb'])
@@ -1809,17 +1823,30 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 backend.render_material_preview(
                                     dest,
                                     material_spec=ms,
-                                    lookdev=lookdev_s4.to_blender_payload(),
+                                    lookdev=lookdev_payload,
                                     long_edge_px=mat_long_edge,
-                                    samples=min(4, cfg.blender_capture_samples),
+                                    samples=mat_samples,
                                 )
                             ),
                         )
-                        material_preview_map[fam] = {
+                        return fam, {
                             'primary_rgb': entry_p.primary_rgb,
                             'secondary_rgb': entry_p.secondary_rgb,
                             'rep_geometry': rep_geom,
                         }
+
+                    try:
+                        max_mat_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
+                    except (TypeError, ValueError):
+                        max_mat_workers = 4
+                    mat_workers = min(len(mat_jobs), max_mat_workers)
+                    if mat_workers > 1:
+                        with ThreadPoolExecutor(max_workers=mat_workers) as pool:
+                            rendered_mats = list(pool.map(_render_mat_job, mat_jobs))
+                    else:
+                        rendered_mats = [_render_mat_job(job) for job in mat_jobs]
+                    for fam, m_entry in rendered_mats:
+                        material_preview_map[fam] = m_entry
                     write(run / 'v531/material-preview-map.json', material_preview_map)
                 w_reqs = [
                     WalkthroughRequest(
@@ -3020,7 +3047,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
             if state.current_stage == 'stage6_deliver':
                 ws = Path(state.workspace)
-                gate = backend.validate_gates(ws, run / 'stage6/final-gates', ir=ir)
+                v_sig = py_inspect.signature(backend.validate_gates)
+                gate_kw = {'use_cache': False} if 'use_cache' in v_sig.parameters else {}
+                gate = backend.validate_gates(ws, run / 'stage6/final-gates', ir=ir, **gate_kw)
                 if not gate.passed:
                     raise Failure('final_gate_failed', str(gate.errors))
                 dest = run / 'deliverable'

@@ -1,12 +1,15 @@
 """Blender-only assembly, isolated compilation and measured Cycles evidence."""
 
+import copy
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -193,6 +196,8 @@ class BlenderNativeBackend:
     def __init__(self, cfg=None):
         self.cfg = cfg or {}
         self.blender_bin = shutil.which(self.cfg.get('blender_binary', 'blender'))
+        self._validate_cache: dict[tuple[str, str, str], tuple[dict, dict]] = {}
+        self._validate_lock = threading.Lock()
 
     def _require_blender(self):
         if not self.blender_bin:
@@ -535,16 +540,35 @@ class BlenderNativeBackend:
             ir_sha256=ir.fingerprint(),
         )
 
-    def validate_gates(self, workspace, out_dir, *, ir=None):
+    def validate_gates(self, workspace, out_dir, *, ir=None, use_cache: bool = True):
         ws, out = Path(workspace), Path(out_dir)
         errors, checks = [], {}
         l4 = dict(status='unverified', conflicts=[])
+        cache_key = None
         try:
-            for rel in source_hashes(ws):
+            hashes = source_hashes(ws)
+            for rel in hashes:
                 if rel.endswith('.py'):
                     compile((ws / rel).read_text(), rel, 'exec')
             checks['py_syntax'] = {'status': 'pass'}
             meta = self._ensure(ws, ir)
+            blend = ws / 'scene.blend'
+            if use_cache and blend.is_file():
+                post_hashes = source_hashes(ws)
+                cache_key = (
+                    digest(canonical([post_hashes, filehash(BLENDER_RUNNER)])),
+                    filehash(blend),
+                    meta['ir_sha256'],
+                )
+                with self._validate_lock:
+                    cached = self._validate_cache.get(cache_key)
+                if cached is not None:
+                    cached_data, cached_report = cached
+                    out.mkdir(parents=True, exist_ok=True)
+                    write(out / 'blender-validate.json', copy.deepcopy(cached_data))
+                    report_copy = copy.deepcopy(cached_report)
+                    write(out / 'v5-gates.json', report_copy)
+                    return GateResult.model_validate(report_copy)
             scene = WorldIR.model_validate(meta['ir'])
             conflicts = ir_conflicts(
                 scene, ScenePlan.model_validate(meta['plan']), cameras=scene.camera_graph
@@ -564,6 +588,14 @@ class BlenderNativeBackend:
             backend='blender', passed=not errors, checks=checks, l4_mesh_check=l4, errors=errors
         )
         write(out / 'v5-gates.json', report.model_dump())
+        if report.passed and cache_key is not None:
+            with self._validate_lock:
+                if len(self._validate_cache) >= 64:
+                    self._validate_cache.pop(next(iter(self._validate_cache)))
+                self._validate_cache[cache_key] = (
+                    copy.deepcopy(checks['blender_reopen_and_bvh']),
+                    report.model_dump(),
+                )
         return report
 
     def capture_views_and_masks(
@@ -582,6 +614,7 @@ class BlenderNativeBackend:
         skip_masks: bool = False,
         denoise: bool = False,
         subframes: dict[str, float] | None = None,
+        parallel: bool = True,
     ):
         ws, out = Path(workspace), Path(out_dir).resolve()
         self._require_blender()
@@ -627,7 +660,72 @@ class BlenderNativeBackend:
             denoise=bool(denoise),
         )
         write(out / 'capture-request.json', req)
-        data = self._worker('capture', ws, out, req)
+        workers = 1
+        if parallel and len(cam_payload) >= 16:
+            try:
+                max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
+            except (TypeError, ValueError):
+                max_workers = 4
+            workers = min(max_workers, (len(cam_payload) + 7) // 8)
+        if workers > 1:
+            chunk_sz = (len(cam_payload) + workers - 1) // workers
+            batches = [
+                (idx, cam_payload[start : start + chunk_sz])
+                for idx, start in enumerate(range(0, len(cam_payload), chunk_sz))
+            ]
+
+            def _run_capture_batch(item):
+                bidx, b_cams = item
+                b_out = out / f'_batch-{bidx}'
+                b_req = dict(req, cameras=b_cams)
+                return bidx, b_cams, self._worker('capture', ws, b_out, b_req)
+
+            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+                batch_results = list(pool.map(_run_capture_batch, batches))
+
+            merged_rgb: dict[str, str] = {}
+            merged_mask: dict[str, str] = {}
+            merged_temporal: dict[str, dict] = {}
+            id_palette: dict = {}
+            owners: dict = {}
+            log_parts: list[str] = []
+            kinds = ('rgb',) if skip_masks else ('rgb', 'mask')
+            for bidx, b_cams, bdata in batch_results:
+                b_out = out / f'_batch-{bidx}'
+                if not skip_masks:
+                    if not id_palette:
+                        id_palette = dict(bdata['id_palette'])
+                        owners = dict(bdata['owners'])
+                    elif bdata['id_palette'] != id_palette or bdata['owners'] != owners:
+                        raise Failure('invalid_capture', 'inconsistent mask palette across parallel batches')
+                for cspec in b_cams:
+                    cname = cspec['name']
+                    for kind in kinds:
+                        rel = f'{cname}_{kind}.png'
+                        src_file = b_out / rel
+                        dst_file = out / rel
+                        os.replace(src_file, dst_file)
+                        if kind == 'rgb':
+                            merged_rgb[cname] = str(dst_file)
+                        else:
+                            merged_mask[cname] = str(dst_file)
+                    merged_temporal[cname] = bdata['temporal'][cname]
+                blog = b_out / 'capture.log'
+                if blog.is_file():
+                    log_parts.append(f'=== batch {bidx} ===\n' + blog.read_text(errors='replace'))
+                shutil.rmtree(b_out, ignore_errors=True)
+            if log_parts:
+                (out / 'capture.log').write_text('\n'.join(log_parts), encoding='utf-8')
+            data = dict(
+                rgb_paths=merged_rgb,
+                mask_paths=merged_mask,
+                id_palette=id_palette,
+                owners=owners,
+                temporal=merged_temporal,
+            )
+            write(out / 'blender-capture.json', data)
+        else:
+            data = self._worker('capture', ws, out, req)
         for cam in cams:
             actual = data['temporal'][cam.name]
             if cam.track is not None:
