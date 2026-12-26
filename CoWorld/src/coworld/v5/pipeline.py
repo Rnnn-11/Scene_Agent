@@ -2,7 +2,6 @@
 
 import inspect as py_inspect
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -59,7 +58,7 @@ from ..world.ir import (
     choose_backend,
     diagnose_repetition,
 )
-from ..world.lookdev import LookdevSnapshot, default_lookdev, lookdev_from_intent
+from ..world.lookdev import LookdevSnapshot, lookdev_from_intent
 from ..world.massing import ir_conflicts
 from ..world.placement import ObstacleBox, PlacementProblem, solve_placement
 from ..world.recursive_plan import plan_recursively
@@ -79,6 +78,7 @@ from .evidence import (
     quality_map,
     unverified_targets,
 )
+from . import refinement, requirements
 from .extensions import ResolvedExtensionConfig, resolve_extension_config
 from .inspector import verify_rendered_frame
 from .media_camera import (
@@ -95,18 +95,21 @@ from .paired_q import (
     policy_for_arm,
 )
 from .protocol_align import verify_protocol_alignment
-from .role_runner import ExperimentPolicy, RoleSpec, RoleTaskRunner, make_q0_policy
+from .role_runner import ExperimentPolicy, RoleSpec, RoleTaskRunner
 from .state import V5Config, V5State
 from .walkthrough import MaterialPreviewCache, WalkthroughDeduplicator, WalkthroughRequest
 
 CURRENT_RUNTIME_VERSIONS = {
+    'v5_requirements.md': '5d7b41b624981b1fa1028cea72e16a20a227cf97e6102ee599b4fc36f7c54896',
+    'v5_wm0_plan.md': 'f735e64d9ce20d021292d4f6fb41c88bb2e588410fd26d281573be18ad5b99fd',
+    'v5_build.md': '226a9f9825a14ff27dd583f42be610008c0c25b9da9048699dad0ac66bce138f',
     'v5_runner.py': 'b687607713d0b3be571b69b1048865c9d86deb3eb7c7fb872134d63e3b303cfd',
     'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
-    'v5_compare.md': 'bec3ec5d6b3bd3050c5d4620037658a0cf00c0f5561eb0deda3520023c4aa863',
+    'v5_compare.md': '22c9cf5390757821c6b7c62ac574c1df7cfa4f85eccbddd8a49cb5af0be78391',
     'v5_lookdev.md': 'f8d4e4924c4fb14f169ec70812c89353d8da0eb0f739ddb80d8cb5c4091acfbd',
-    'v5_plan.md': '336624129fd0c6930b6017596b5b64d0155974f1c68429d522c4f11ff4c5ef40',
+    'v5_plan.md': '5b5e8bf93f8d715dbf280a46b0838bab8b5d1955350fdd3045fad2ae72927a5b',
     'v5_active_query.md': 'ef9dd5ee66671884c5c1c92933f269a446b6e4dc8c17aaede8947c45371443be',
 }
 
@@ -126,7 +129,14 @@ _PRIOR_V5_RUNNER_SHA = '447d6e3cb9ddf66aebb0bbe2b3cbf8e7e46fb6a0ca038dba4a608030
 _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4dc2698e4'
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
+_PRE_P3_PROMPTS = {
+    'v5_plan.md': '336624129fd0c6930b6017596b5b64d0155974f1c68429d522c4f11ff4c5ef40',
+    'v5_build.md': 'd154c103c55ae6ac519d5360ea6bfe2ad7d09dd798eb248c95d0201b750e2987',
+    'v5_compare.md': 'bec3ec5d6b3bd3050c5d4620037658a0cf00c0f5561eb0deda3520023c4aa863',
+}
+
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    _PRE_P3_PROMPTS,
     # Last release before Cycles bounce caps, adaptive sampling & cost-aware active query prompt.
     {
         'v5_runner.py': _CYCLES_BOUNCE_PRIOR_V5_RUNNER_SHA,
@@ -293,10 +303,15 @@ def _build_experiment_control(cfg: V5Config, run: Path) -> FrozenExperimentContr
     ext_cfg = resolve_extension_config(
         arm=cfg.arm,
         extension_profile=cfg.extension_profile,
+        enable_wm0=cfg.enable_wm0,
         enable_counterfactual_diagnosis=cfg.enable_counterfactual_diagnosis,
         enable_joint_transactions=cfg.enable_joint_transactions,
         base_policy=base_policy,
     )
+    if ext_cfg.wm0 and cfg.shared_s3_baseline:
+        raise Failure('invalid_extension', 'WM0 requires fresh planning without a shared S3 baseline')
+    if cfg.p3:
+        ext_cfg = ext_cfg.model_copy(update={'tier_bucket': 'tier2_extension'})
     any_wm = ext_cfg.wm0 or ext_cfg.wm1 or ext_cfg.wm2 or ext_cfg.wm3
     any_r2e_wm = ext_cfg.wm1 or ext_cfg.wm2 or ext_cfg.wm3
     eff_allow_image = bool(base_policy.allow_image and any_r2e_wm)
@@ -707,10 +722,14 @@ def _run_placement_preflight(ir: WorldIR, out_path: Path) -> list[dict]:
 
 
 def _resolve_paired_limits(cfg: V5Config) -> PairedQLimits:
+    if cfg.p3 and (cfg.arm not in ('Q3', 'E3') or cfg.paired_q_limits):
+        raise Failure('invalid_config', 'P3 uses its own fixed profile on Q3 or E3')
     if cfg.paired_q_limits:
         return PairedQLimits.model_validate(cfg.paired_q_limits)
     return PairedQLimits(
-        max_adaptive_rounds=cfg.max_adaptive_rounds,
+        profile_name='p3' if cfg.p3 else 'paired_q',
+        max_repair_rounds=18 if cfg.p3 else 12,
+        max_adaptive_rounds=18 if cfg.p3 else cfg.max_adaptive_rounds,
         max_capture_attempts=cfg.max_capture_attempts,
         max_failed_repairs=cfg.max_failed_repairs,
         scheduled_manifest=default_scheduled_manifest(
@@ -759,6 +778,8 @@ class V5Drivers:
     video_adapter: Any = None
     world_model_guide: Any = None
     backend_cfg: dict | None = None
+    wm0_plan_fn: Callable | None = None
+    requirements_fn: Callable | None = None
 
 
 def _default_ab_judge(_before, _after, _meta) -> BlindABVerdict:
@@ -1093,6 +1114,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             continue
                         old_files = files.copy()
                         old_files.update(prior_manifest)
+                        if prior_manifest == _PRE_P3_PROMPTS:
+                            old_files.pop('v5_requirements.md', None)
+                            old_files.pop('v5_wm0_plan.md', None)
                         old_runtime = dict(runtime, runtime_sha256=digest(canonical(old_files)))
                         if state.fingerprint == digest(canonical([prompt, cfg_candidate, old_runtime])):
                             matched_prior = True
@@ -1158,6 +1182,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     raise Failure('stale_revision', 'anchor changed')
         else:
             ir = plan = qm = None
+        if 'wm0' in state.checkpoints:
+            from .wm0_ideation import wm0_shot_entries
+            wm0 = _load(run, state.checkpoints['wm0'])
+            bundle_path = run / 'v531/wm0-ideation.json'
+            if not bundle_path.is_file() or read(bundle_path) != wm0:
+                raise Failure('stale_revision', 'WM0 checkpoint mismatch')
+            wm0_shot_entries(wm0)
         if state.current_stage == 'done':
             for key in state.checkpoints.values():
                 _load(run, key)
@@ -1324,6 +1355,18 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             sync_tx_baseline(dest, key)
             record_world_snapshot(dest, key, prev_rev=prev_rev)
 
+        def inventory_for(scene):
+            if not drivers.requirements_fn:
+                raise Failure('missing_driver', 'P3 requires a count mapping driver')
+            ctx = requirements.mapping_context(scene, brief)
+            def extract():
+                return requirements.Inventory.model_validate(
+                    drivers.requirements_fn(ctx)
+                ).validate_ids(ctx).model_dump()
+            return requirements.Inventory.model_validate(receipt('inventory-' + digest(canonical(ctx)), extract))
+
+        risks = {}
+
         def edit(name, fn, *, trace_context: dict | None = None, trace_holder: dict | None = None, **kwargs):
             if name in state.checkpoints:
                 return
@@ -1365,6 +1408,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             tx.begin(tx_id=name, allowed_paths=ws_files, read_versions={'lookdev': lookdev.lookdev_hash()})
 
             holder: dict[str, Any] = {}
+            if cfg.p3:
+                field = 'author' if fn is transact else 'author_fn'
+                author = kwargs[field]
+                target = kwargs.get('prototype_id') or kwargs.get('target') or 'region/' + kwargs.get('region_id', '')
+
+                def with_feedback(packet, candidate):
+                    context = refinement.author_context(state.refinement_outcomes, target, packet, risks)
+                    author(context, candidate)
+
+                kwargs[field] = with_feedback
+                kwargs['audit_swap'] = True
 
             def _run_edit_step(cand_ws: Path):
                 if fn is transact:
@@ -1435,7 +1489,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
             outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
             outcome['tx_journal'] = str(tx.journal_path)
+            if cfg.p3:
+                outcome['feedback'] = refinement.feedback(outcome, wd, parent, state.workspace_hash)
+                write(wd / 'author-feedback.json', outcome['feedback'])
             state.refinement_outcomes.append(outcome)
+            if cfg.p3:
+                write(run / 'optimization/refinement-memory.json',
+                      [o['feedback'] for o in state.refinement_outcomes])
             state.checkpoints[name] = _store(
                 run, dict(parent=parent, version=state.workspace_hash, outcome=outcome)
             )
@@ -1461,6 +1521,21 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     entry.failed_repairs, entry.repair_attempts = old.failed_repairs, old.repair_attempts
                     entry.capture_attempts = max(entry.capture_attempts, old.capture_attempts)
             qm = measured
+
+        def inspection_available():
+            return sum(k.startswith('inspect-') for k in state.checkpoints) < paired_limits.max_inspection_rounds
+
+        def periodic_review():
+            if not cfg.p3 or not refinement.refresh_due(
+                state.refinement_outcomes, state.checkpoints, paired_limits.max_inspection_rounds
+            ):
+                return
+            n = len(state.refinement_outcomes)
+            key = f'periodic-{n}'
+            cap = inspect_views(backend, Path(state.workspace), run / 'inspection' / key, ir, cfg)
+            refresh(cap, key)
+            state.checkpoints[f'p3-reviewed-{n}'] = _store(run, dict(version=state.workspace_hash))
+            save()
 
         def checked_cap(key):
             item = _load(run, state.checkpoints[key])
@@ -1542,9 +1617,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         gpu_lock_path=str(control.gpu_lock_path),
                     )
                     wm0_adapter = FluxDevT2IAdapter(flux_cfg)
-                    wm0_rcpt = wm0_adapter.generate(prompt=prompt, out_dir=run / 'reference/wm0-ideation', seed=0)
-                    write(run / 'v531/wm0-ideation.json', wm0_rcpt.model_dump())
-                    state.checkpoints['wm0'] = _store(run, wm0_rcpt.model_dump())
+                    from .wm0_ideation import run_flux_wm0_ideation
+                    wm0_rcpt = run_flux_wm0_ideation(
+                        adapter=wm0_adapter, out_dir=run / 'reference/wm0-ideation',
+                        brief=brief, intent=intent.model_dump(), wm0_plan_fn=drivers.wm0_plan_fn,
+                    )
+                    write(run / 'v531/wm0-ideation.json', wm0_rcpt)
+                    state.checkpoints['wm0'] = _store(run, wm0_rcpt)
                 finish('stage1_plan')
 
             if state.current_stage == 'stage1_plan':
@@ -1567,12 +1646,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     write(run / 'world/repetition.json', diagnose_repetition(ir))
                     finish('stage2_coarse')
                 else:
-                    def initial():
+                    def initial(count_repair=None):
                         plan_ctx = dict(
                             state.backend_choice,
                             brief=brief,
                             intent=_load(run, state.checkpoints['intent']),
                         )
+                        if count_repair:
+                            plan_ctx['count_repair'] = count_repair
                         if 'wm0' in state.checkpoints:
                             plan_ctx['wm0_ideation'] = _load(run, state.checkpoints['wm0'])
                         return [
@@ -1588,6 +1669,29 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     raw_plan, raw_ir, style = receipt('initial', initial)
                     plan = ScenePlan.model_validate(raw_plan)
                     seed = WorldIR.model_validate(raw_ir)
+                    if cfg.p3 and not any(n.needs_subdivision for n in seed.nodes):
+                        mapping = inventory_for(seed)
+                        gaps = requirements.plan_gaps(seed, mapping)
+                        if gaps:
+                            request = dict(gaps=gaps, previous_plan=raw_plan, previous_ir=raw_ir,
+                                           instruction='Repair only missing counts or contact paths. Keep all valid obligations.')
+                            audit = dict(gaps=gaps, accepted=False)
+                            try:
+                                revised = receipt('quantity-replan', lambda: initial(request))
+                                new_plan = ScenePlan.model_validate(revised[0])
+                                new_seed = WorldIR.model_validate(revised[1])
+                                new_seed.validate_tree(new_plan)
+                                updated = inventory_for(new_seed)
+                                if (requirements.preserves_contract(mapping, updated)
+                                        and not requirements.plan_gaps(new_seed, updated)
+                                        and not ir_conflicts(new_seed, new_plan, cameras=new_seed.camera_graph)):
+                                    plan, seed, style = new_plan, new_seed, revised[2]
+                                    audit['accepted'] = True
+                            except Failure as exc:
+                                if exc.code not in ('invalid_response', 'invalid_ir'):
+                                    raise
+                                audit['error'] = str(exc)[:600]
+                            write(run / 'inspection/count-replan.json', audit)
                     style = StyleBible.model_validate(style)
                     if style.version != 'V0' or style.anchor_ref or style.anchor_sha256:
                         raise Failure('invalid_style', 'expected unanchored V0')
@@ -1644,6 +1748,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     _run_placement_preflight(ir, run / 'world/placement-preflight.json')
                     write(run / 'world/repetition.json', diagnose_repetition(ir))
                     finish('stage2_coarse')
+
+            inventory = None
+            if cfg.p3:
+                inventory = inventory_for(ir)
+                write(run / 'inspection/count-inventory.json', inventory.model_dump())
 
             if state.current_stage == 'stage2_coarse' and not state.workspace:
                 receipt(
@@ -2476,6 +2585,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 keep_cap('global-after', coarse)
                                 save()
                     refresh(coarse, 'initial')
+                    if cfg.p3:
+                        n = len(state.refinement_outcomes)
+                        state.checkpoints[f'p3-reviewed-{n}'] = _store(run, dict(version=state.workspace_hash))
                     if control.use_quality_map_loop and ext_cfg.switches.art_director:
                         _, report = rebalance_heroes(ir, qm, promote_threshold=cfg.promote_threshold)
                         state.promoted_heroes = report['promoted_ids']
@@ -2965,7 +3077,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 if state.current_stage == 'stage4_hero':
                     if control.use_hero_refine and drivers.author_hero_fn:
                         ids = receipt('heroes', lambda: _hero_queue(ir, qm, state.promoted_heroes))
-                        for idx, pid in enumerate(ids):
+                        remaining = list(ids)
+                        for idx in range(len(ids)):
+                            periodic_review()
+                            if cfg.p3:
+                                pid = receipt(f'hero-choice-{idx}', lambda: max(
+                                    remaining, key=lambda x: qm.entries[x].priority_score(qm.min_coverage)
+                                ))
+                            else:
+                                pid = ids[idx]
+                            remaining.remove(pid)
                             hero('hero-' + pid, pid, idx + 1, is_primary=(idx == 0))
                     finish('stage5_region')
 
@@ -2973,15 +3094,60 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if control.use_region_refine and ext_cfg.switches.contextual_refinement and drivers.author_region_fn:
                         for idx, reg in enumerate(plan.regions):
                             if 'region/' + reg.id in qm.entries:
+                                periodic_review()
                                 region('region-' + reg.id, reg.id, 200 + idx)
+                    if cfg.p3 and any(inventory.rules()):
+                        # The last three slots reserved by the paired profile go to evidence gaps first.
+                        def preflight():
+                            folder = run / 'inspection/count-preflight'
+                            ws = Path(state.workspace)
+                            gate = backend.validate_gates(ws, folder / 'gates', ir=ir)
+                            if not gate.passed:
+                                raise Failure('invalid_parent', str(gate.errors))
+                            samples = gate.checks['blender_reopen_and_bvh']['samples']
+                            cap = inspect_views(backend, ws, folder, ir, cfg)
+                            requirements.supplement(backend, ws, folder / 'groups', ir, inventory, cap)
+                            write(folder / 'capture-bundle.json', cap.model_dump())
+                            rows = requirements.measure(ir, inventory, cap.coverage, samples)
+                            write(folder / 'counts.json', rows)
+                            return dict(version=state.workspace_hash, rows=rows)
+
+                        check = receipt('count-preflight', preflight)
+                        risks = refinement.actionable(check['rows'])
+                        if drivers.author_hero_fn and control.use_hero_refine:
+                            targets = sorted(risks, key=lambda pid: (-len(risks[pid]), pid))
+                            def eligible():
+                                return [pid for pid in targets if pid in qm.entries and qm.entries[pid].editable
+                                        and qm.entries[pid].failed_repairs < cfg.max_failed_repairs][:3]
+                            for idx, pid in enumerate(receipt('proof-targets', eligible)):
+                                hero(f'adaptive-proof-{idx}', pid, 300 + idx)
+
                     if control.use_quality_map_loop:
-                        for rnd in range(cfg.max_adaptive_rounds):
+                        for rnd in range(paired_limits.max_adaptive_rounds if cfg.p3 else cfg.max_adaptive_rounds):
                             key = f'adaptive-{rnd}'
                             if key in state.checkpoints:
                                 continue
+                            if cfg.p3 and (
+                                len(state.refinement_outcomes) >= paired_limits.max_repair_rounds
+                                or sum(o['accepted'] for o in state.refinement_outcomes) >= paired_limits.max_candidate_commits
+                            ):
+                                break
+                            periodic_review()
                             if qm.evaluate_stop().should_stop:
                                 break
-                            action = qm.next_action()
+                            selection = qm
+                            if cfg.p3 and not inspection_available():
+                                selection = qm.model_copy(update={'max_capture_attempts': 0})
+                            action = selection.next_action()
+                            if action is None:
+                                break
+                            if cfg.p3 and state.refinement_outcomes:
+                                # Give another eligible target a turn after a rollback.
+                                last = state.refinement_outcomes[-1]
+                                if not last['accepted'] and last['target_id'] == action.target_id:
+                                    others = {k: v for k, v in qm.entries.items() if k != action.target_id}
+                                    alternative = selection.model_copy(update={'entries': others}).next_action()
+                                    action = alternative or action
                             tid = action.target_id
                             if action.kind == 'capture_more_views':
                                 if not ext_cfg.switches.active_exploration:
@@ -2994,6 +3160,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         view_offset=(rnd + 1) * cfg.max_capture_attempts,
                                     )
                                     refresh(cap, key)
+                                    if cfg.p3:
+                                        n = len(state.refinement_outcomes)
+                                        state.checkpoints[f'p3-reviewed-{n}'] = _store(run, dict(version=state.workspace_hash))
                                     entry = qm.entries[tid]
                                     qm.record_capture_attempt(
                                         tid,
@@ -3097,6 +3266,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     else cfg.model_copy(update={'max_capture_attempts': 0})
                 )
                 final = inspect_views(backend, dest, run / 'atlas', ir, atlas_cfg)
+                if cfg.p3:
+                    requirements.supplement(backend, dest, run / 'atlas/groups', ir, inventory, final)
+                    write(run / 'atlas/capture-bundle.json', final.model_dump())
+                    counts = requirements.measure(
+                        ir, inventory, final.coverage, gate.checks['blender_reopen_and_bvh']['samples']
+                    )
+                    write(run / 'atlas/count-evidence.json', counts)
+                    state.deliverable['unverified_counts'] = sorted({
+                        r['index'] for r in counts if r['status'] == 'unverified'
+                    })
                 state.deliverable['unverified'] = unverified_targets(final)
                 write(dest / 'manifest.json', state.deliverable)
                 samples = gate.checks['blender_reopen_and_bvh']['samples']
@@ -3114,11 +3293,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         view_count=current.view_count,
                         multiview_visibility=current.multiview_visibility,
                     )
-                if state.stop_decision and state.stop_decision['accepted'] and qm.collect_unresolved():
+                if state.stop_decision and state.stop_decision['accepted'] and (
+                    qm.collect_unresolved() or state.deliverable.get('unverified_counts')
+                ):
                     state.stop_decision.update(
                         accepted=False,
                         reason='evidence_exhausted',
-                        unresolved_issues=qm.collect_unresolved(),
+                        unresolved_issues=qm.collect_unresolved() + [
+                            dict(kind='unverified_count', index=i)
+                            for i in state.deliverable.get('unverified_counts', [])
+                        ],
                     )
                     write(run / 'optimization/stop-decision.json', state.stop_decision)
                 write(
@@ -3180,6 +3364,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 traces = ledger.list_reference_traces()
                 r_tel['retained_reference_edits'] = sum(bool(t.get('retained_in_committed')) for t in traces)
                 r_tel['reverted_reference_edits'] = sum(t.get('status') == 'reverted_after_check' for t in traces)
+                if cfg.p3:
+                    retained = refinement.retained_sources(run, Path(state.workspace), traces)
+                    write(run / 'v531/reference-source-retention.json', retained)
+                    r_tel['unchanged_reference_edits_at_delivery'] = sum(
+                        bool(row['unchanged']) and not row['changed_or_missing'] for row in retained
+                    )
                 write(run / 'v531/reference-router-summary.json', r_tel)
                 holdout_audit = audit_holdout_isolation(run)
                 write(run / 'v531/holdout-audit.json', holdout_audit)
@@ -3209,6 +3399,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
                 paired_report = {
                     'profile': paired_limits.profile_name,
+                    **(dict(wm0=control.use_wm0, unverified_counts=state.deliverable.get('unverified_counts', []))
+                       if cfg.p3 or control.use_wm0 else {}),
                     's3_baseline_hash': s3_baseline_hash,
                     'limits_hash': paired_limits.limits_hash(),
                     'scheduled_manifest_hash': paired_limits.scheduled_manifest_hash(),
@@ -3216,6 +3408,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         1 for k in state.checkpoints if k.startswith('inspect-')
                     ),
                     'max_inspection_rounds': paired_limits.max_inspection_rounds,
+                    **(dict(max_adaptive_rounds=paired_limits.max_adaptive_rounds,
+                            max_video_requests=paired_limits.max_video_requests,
+                            wm0_images=len((wm0_data or {}).get('shots', []))) if cfg.p3 else {}),
                     'repair_rounds_used': len(state.refinement_outcomes),
                     'max_repair_rounds': paired_limits.max_repair_rounds,
                     'candidate_commits_used': sum(

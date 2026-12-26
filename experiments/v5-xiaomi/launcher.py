@@ -251,8 +251,10 @@ def main():
     )
     parser.add_argument('--run', default='v5-canal-g-01')
     parser.add_argument('--case')
-    parser.add_argument('--arm', choices=[*'CDEFG', 'E2', 'E3'])
+    parser.add_argument('--arm', choices=[*'CDEFG', 'Q3', 'E2', 'E3'])
     parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
+    parser.add_argument('--p3', action='store_true', help='Enable P3 feedback and count evidence')
+    parser.add_argument('--wm0', '--enable-wm0', action='store_true', help='Enable dynamic multi-shot FLUX.1-dev WM0 concept ideation before planning')
     args = parser.parse_args()
     run = runpath(args.run)
     if args.action == 'check-coarse':
@@ -297,7 +299,26 @@ def main():
         raise SystemExit('--baseline-run is for E2 or E3 start/check only. Resume uses the frozen baseline.')
     if arm == 'E2' and args.action == 'check-qwen':
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
+    if resume and ((args.p3 and not frozen.get('p3')) or (args.wm0 and not frozen.get('enable_wm0'))):
+        raise SystemExit('Cannot enable P3 or WM0 on resume')
+    if args.p3 and arm not in ('Q3', 'E3'):
+        raise SystemExit('--p3 requires Q3 or E3')
+    if args.wm0 and (args.baseline_run or arm not in ('Q3', 'G', 'E3')):
+        raise SystemExit('--wm0 requires fresh Q3, G or E3 planning')
     opts = guidance(arm, frozen)
+    if args.p3 or frozen.get('p3'):
+        opts.append('--p3')
+    if args.wm0 or frozen.get('enable_wm0'):
+        flux_weights = os.environ.get('FLUX_WEIGHTS', '/mnt/images-ks3-hd/models/vae/FLUX_1-dev')
+        flux_python = os.environ.get('FLUX_PYTHON') or opts[1]
+        if not args.wm0 or args.action == 'resume':
+            flux_weights = frozen.get('flux_weights') or flux_weights
+            flux_python = frozen.get('flux_python') or flux_python
+        if not Path(flux_weights, 'model_index.json').is_file():
+            raise SystemExit(f'Missing FLUX_1-dev weights: {flux_weights}')
+        if not Path(flux_python).is_file():
+            raise SystemExit(f'Missing FLUX_PYTHON: {flux_python}')
+        opts.extend(['--enable-wm0', '--flux-weights', flux_weights, '--flux-python', flux_python])
     if args.baseline_run:
         from coworld.v5.paired_q import load_and_verify_shared_s3_baseline
 
@@ -351,6 +372,12 @@ def main():
                 f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
                 f'Blender diagnostics: {path}'
             ) from exc
+        if '--enable-wm0' in opts:
+            subprocess.run(
+                [flux_python, '-c', 'import torch; from diffusers import FluxPipeline; '
+                 'print("FLUX CUDA", torch.cuda.get_device_name(0))'],
+                env=public, check=True, timeout=180,
+            )
         if opts and arm != 'E2':
             subprocess.run(
                 [

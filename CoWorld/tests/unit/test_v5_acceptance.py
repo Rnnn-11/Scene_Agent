@@ -2162,3 +2162,44 @@ def test_transit_requires_permission_and_keeps_solid_checks(tmp_path):
         e['kind'] == 'l4_mesh_overlap' and e['frame'] == 9
         for e in hit.l4_mesh_check['conflicts']
     )
+
+
+def test_p3_wm0_all_images_reach_plan_and_hero_build(tmp_path, monkeypatch):
+    from coworld.guidance.flux_dev import FluxDevConfig, FluxDevT2IAdapter
+    from coworld.v5.live_drivers import make_live_drivers
+    from coworld.v5.wm0_ideation import run_flux_wm0_ideation
+
+    ir, plan, style = scene()
+    ir.prototypes[0] = ir.prototypes[0].model_copy(update=dict(authoring_mode='hero_code', parametric=None))
+    ir.nodes[0].authoring_mode = 'hero_code'
+    config = dict(model='offline', effort='high', timeout_s=5)
+    cfg = V5Config(arm='E3', p3=True, enable_wm0=True, flux_mock=True,
+                   model_config_frozen={'author': config, 'judge': config})
+    write(tmp_path / 'intent.json', {})
+    write(tmp_path / 'case.json', {'prompt': 'assembly'})
+    stages = []
+
+    def invoke(self, stage, root, log, payload, *, images, role, target_id):
+        stages.append(stage)
+        if stage == 'v5_wm0_plan':
+            return dict(rationale='complex', shared_style_anchor='dusk', shots=[
+                dict(shot_id=f's{i}', purpose=purpose, prompt=f'concept {i}')
+                for i, purpose in enumerate(['establishing', 'zone_detail', 'hero_craft', 'lighting_mood'])
+            ])
+        assert len(images) == 4 and all(p.is_file() for p in images)
+        assert [x['ref'] for x in payload['input']['attached_images']] == [f'attachment_{i}' for i in range(4)]
+        if stage == 'v5_plan':
+            return dict(ir=ir.model_dump(), plan=plan.model_dump(), style=style.model_dump())
+        assert stage == 'v5_build'
+        return dict(files={'unit': 'def build(): pass'})
+
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke)
+    drivers = make_live_drivers(tmp_path, cfg)
+    bundle = run_flux_wm0_ideation(
+        adapter=FluxDevT2IAdapter(FluxDevConfig(mock=True, gpu_lock_path=str(tmp_path / 'device.lock'))),
+        out_dir=tmp_path / 'reference', brief={'prompt': 'assembly'}, intent={}, wm0_plan_fn=drivers.wm0_plan_fn,
+    )
+    write(tmp_path / 'v531/wm0-ideation.json', bundle)
+    drivers.plan_fn('assembly', dict(wm0_ideation=bundle), tmp_path, None)
+    drivers.coarse_hero_fn(ir, plan)
+    assert stages == ['v5_wm0_plan', 'v5_plan', 'v5_build']

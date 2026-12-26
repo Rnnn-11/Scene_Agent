@@ -32,6 +32,9 @@ class BlindABVerdict(ViewScores):
     remaining_issues: list[str] = Field(default_factory=list)
     reason: str = ''
     regression: bool = False
+    preserve: list[str] = Field(default_factory=list)
+    avoid: list[str] = Field(default_factory=list)
+    next_strategy: str = ''
 
     def paired_losses(self):
         """Compare the winner only against its opponent on the same views."""
@@ -101,7 +104,7 @@ def guidance_view(capture, target_ids):
     return fallback
 
 
-def _blind(before, after, judge, wd):
+def _blind(before, after, judge, wd, *, audit=False):
     names = [c.name for c in before.cameras]
     if (
         not names
@@ -139,6 +142,21 @@ def _blind(before, after, judge, wd):
                     raise Failure('invalid_capture', 'resolution mismatch')
         if all(filehash(path) == filehash(right[key]) for key, path in left.items()):
             return None, ['identical_views']
+        if audit:
+            # Save one matched pair for the next author, separate from the blind judge packet.
+            from PIL import ImageChops, ImageStat
+            def difference(key):
+                with Image.open(left[key]) as one, Image.open(right[key]) as two:
+                    return sum(ImageStat.Stat(ImageChops.difference(one, two)).mean)
+            key = max(left, key=difference)
+            pair = {}
+            for label, group in (('A', left), ('B', right)):
+                path = wd / f'feedback-{label}.png'
+                with Image.open(group[key]) as frame:
+                    frame.thumbnail((480, 360))
+                    frame.save(path)
+                pair[label] = dict(path=str(path), sha256=filehash(path))
+            write(wd / 'feedback-pair.json', pair)
         verdict = BlindABVerdict.model_validate(judge(left, right, {}))
         write(wd / 'ab-verdict.json', verdict.model_dump())
         reasons = []
@@ -151,6 +169,17 @@ def _blind(before, after, judge, wd):
         if verdict.gain <= 0:
             reasons.append('nonpositive_gain')
         reasons.extend(verdict.paired_losses())
+        if audit and not reasons:
+            # Re-encode anonymous labels so the judge cannot infer the previous ordering.
+            swapped = BlindABVerdict.model_validate(judge(
+                anonymous_views({n: b.rgb_paths[n] for n in usable}, Path(tmp), 'swapA'),
+                anonymous_views({n: a.rgb_paths[n] for n in usable}, Path(tmp), 'swapB'), {},
+            ))
+            write(wd / 'ab-swapped.json', swapped.model_dump())
+            expected = 'B' if candidate == 'A' else 'A'
+            if (swapped.winner != expected or not swapped.accepted or swapped.regression
+                    or swapped.gain <= 0 or swapped.paired_losses()):
+                reasons.append('inconsistent_swap')
         write(wd / 'ab-decision.json', dict(
             candidate=candidate, winner=verdict.winner, paired_views=usable,
             excluded_views=[n for n in names if n not in usable], reasons=reasons,
@@ -175,6 +204,7 @@ def transact(
     qm,
     tier='code_only',
     max_repairs=0,
+    audit_swap=False,
 ):
     """Author and rebuild a disposable copy. Only a verified winner replaces the parent."""
     wd.mkdir(parents=True, exist_ok=True)
@@ -263,7 +293,7 @@ def transact(
                     ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'repair',
                     packet=dict(packet, repair=feedback), allowed=allowed, author=author,
                     judge=judge, before=before, stage=stage, target=target, qm=qm, tier=tier,
-                    max_repairs=max_repairs - 1,
+                    max_repairs=max_repairs - 1, audit_swap=audit_swap,
                 )
             return finish('reverted_gate', gate.errors)
         left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
@@ -341,8 +371,9 @@ def transact(
         if any(
             not after.coverage[n]['pixels'] and before.coverage[n]['pixels'] for n in before.coverage
         ):
-            return finish('reverted_gate', ['lost visibility'])
-        verdict, reasons = _blind(before, after, judge, wd)
+            lost = [n for n in before.coverage if before.coverage[n]['pixels'] and not after.coverage[n]['pixels']]
+            return finish('reverted_gate', ['lost visibility', *lost])
+        verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap)
         if reasons:
             return finish('reverted_ab', verdict=verdict, reasons=reasons)
         backup = Path(tmp) / 'previous'
@@ -452,6 +483,7 @@ def refine_hero_prototype(
     edit_grounding_enabled: bool = True,
     quality_map=None,
     max_repairs=0,
+    audit_swap=False,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute Stage 4 Hero multi-view refinement with anti-diffusion, L4 gate check and real-3D blind A/B."""
@@ -525,6 +557,7 @@ def refine_hero_prototype(
         stage='hero_refine',
         target=prototype_id,
         qm=quality_map,
+        audit_swap=audit_swap,
         max_repairs=max_repairs,
         tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
     )

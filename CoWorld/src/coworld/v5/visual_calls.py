@@ -87,6 +87,9 @@ def combine(rows):
         gain=min((v.gain for v in rows if v.winner == winner), default=0) if accepted else 0,
         remaining_issues=list(dict.fromkeys(issue for v in rows for issue in v.remaining_issues)),
         reason=' | '.join([f'Batch {i + 1} {v.winner} {v.reason}' for i, v in enumerate(rows)] + losses),
+        preserve=list(dict.fromkeys(x for v in rows for x in v.preserve)),
+        avoid=list(dict.fromkeys(x for v in rows for x in v.avoid)),
+        next_strategy=' | '.join(v.next_strategy for v in rows if v.next_strategy),
         **scores,
     )
 

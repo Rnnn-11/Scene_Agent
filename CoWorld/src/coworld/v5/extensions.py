@@ -80,6 +80,7 @@ def resolve_extension_config(
     extension_profile: ExtensionProfileName | None = None,
     enable_counterfactual_diagnosis: bool = False,
     enable_joint_transactions: bool = False,
+    enable_wm0: bool = False,
     base_policy: ExperimentPolicy | None = None,
 ) -> ResolvedExtensionConfig:
     """Resolve Tier-1 vs Tier-2 bucket, W0-W7 stage permissions, and H1-H8 mechanism switches."""
@@ -87,11 +88,14 @@ def resolve_extension_config(
         extension_profile is not None
         or enable_counterfactual_diagnosis
         or enable_joint_transactions
+        or enable_wm0
         or arm in ('E0', 'E1', 'E2', 'E3')
     )
     bucket: Literal['tier1_main', 'tier2_extension'] = 'tier2_extension' if is_tier2 else 'tier1_main'
 
-    wm0 = False
+    if enable_wm0 and (arm not in ('E3', 'Q3', 'G') or extension_profile not in (None, 'Q3_WM0')):
+        raise Failure('invalid_extension', 'Use WM0 with Q3, G or E3 without competing ablations')
+    wm0 = bool(enable_wm0)
     wm1 = base_policy.wm1 if base_policy else (arm in ('Q1', 'Q2', 'Q3', 'E1', 'E2', 'E3', 'D', 'E', 'F', 'G'))
     wm2 = base_policy.wm2 if base_policy else (arm in ('Q1', 'Q2', 'Q3', 'E1', 'E2', 'E3', 'E', 'F', 'G'))
     wm3 = base_policy.wm3 if base_policy else (arm in ('Q1', 'Q2', 'Q3', 'E1', 'E2', 'E3', 'F', 'G'))

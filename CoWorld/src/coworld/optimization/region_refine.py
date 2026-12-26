@@ -55,6 +55,7 @@ def refine_region(
     edit_grounding_enabled: bool = True,
     quality_map=None,
     max_repairs=0,
+    audit_swap=False,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute one scoped Stage 5 region refinement with anti-diffusion, L4 gate check and real-3D A/B."""
@@ -155,6 +156,7 @@ def refine_region(
         stage='region_refine',
         target='region/' + region_id,
         qm=quality_map,
+        audit_swap=audit_swap,
         max_repairs=max_repairs,
         tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
     )

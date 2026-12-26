@@ -92,6 +92,7 @@ def coordinate_boundary(
     ab_judge_fn: Callable[[dict[str, str], dict[str, str], dict], BlindABVerdict],
     quality_map=None,
     max_repairs=0,
+    audit_swap=False,
 ) -> RefinementOutcome:
     """Execute Stage 5.5 cross-region seam/alignment repair with dual-region & whole-scene revalidation."""
     contract = issue_boundary_contract(ir, region_a, region_b, prototype_refs)
@@ -125,5 +126,6 @@ def coordinate_boundary(
         stage='boundary_refine',
         target=contract.contract_id,
         qm=quality_map,
+        audit_swap=audit_swap,
         max_repairs=max_repairs,
     )

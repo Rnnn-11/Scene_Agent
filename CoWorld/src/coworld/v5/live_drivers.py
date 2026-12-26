@@ -38,6 +38,8 @@ from .media_camera import (
     VideoTrajectorySpec,
 )
 from .pipeline import V5Drivers
+from .requirements import Inventory
+from .wm0_ideation import WM0ConceptPlan, wm0_shot_entries
 from .visual_calls import (
     SplitComparison,
     combine,
@@ -147,7 +149,7 @@ def check_input(stage, payload):
 
 
 _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
-_AUX_DESIGN_STAGES = frozenset({'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
+_AUX_DESIGN_STAGES = frozenset({'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
 _AUX_REVIEW_STAGES = frozenset({'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
 
 
@@ -251,6 +253,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                                     if old_i >= n_views:
                                         rebuilt.append({**entry, 'index': old_i - shift})
                             ctx_copy['visual_attachments'] = rebuilt
+                        for attempt in ctx_copy.get('prior_feedback', []):
+                            attempt['views'] = {k: _remap_ref(v) for k, v in attempt['views'].items()}
                         if isinstance(ctx_copy.get('qwen_reference'), dict):
                             qref = ctx_copy['qwen_reference']
                             if 'target_image' in qref:
@@ -435,19 +439,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             proposal.plan.intent_sha256 = filehash(run / 'intent.json')
             return proposal.plan, scene, proposal.style
 
-        wm0_images: list[str] = []
-        wm0 = context.get('wm0_ideation') if isinstance(context, dict) else None
-        if isinstance(wm0, dict) and wm0.get('image_path') and Path(wm0['image_path']).is_file():
-            wm0_images.append(str(wm0['image_path']))
-            context = {
-                **context,
-                'attached_images': [{'role': 'wm0_ideation', 'index': 0, 'ref': 'attachment_0'}],
-            }
-            _record_visual_consumption(
-                run,
-                stage='v5_plan',
-                attachments=[{'role': 'wm0_ideation', 'path': str(wm0['image_path']), 'sha256': filehash(Path(wm0['image_path']))}],
-            )
+        entries = wm0_shot_entries(context.get('wm0_ideation'))
+        wm0_images = [s['path'] for s in entries]
+        if entries:
+            context = dict(context, attached_images=wm0_attachments('v5_plan', entries))
 
         try:
             result = call(
@@ -605,13 +600,26 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             check=validate,
         )
 
+    def wm0_attachments(stage, entries):
+        _record_visual_consumption(
+            run, stage=stage,
+            attachments=[dict(role='wm0_ideation', path=s['path'], sha256=filehash(Path(s['path'])))
+                         for s in entries],
+        )
+        return [dict(role='wm0_ideation', index=i, ref=f'attachment_{i}', shot_id=s['shot_id'],
+                     purpose=s['purpose'], focus_zones=s['focus_zones']) for i, s in enumerate(entries)]
+
     def coarse(ir, plan, *_, prior=None, error=None):
         ids = {p.id for p in ir.prototypes if p.authoring_mode != 'parametric'}
         if not ids:
             return {}
         case = read(run / 'case.json')
+        entries = []
+        if cfg.enable_wm0 or cfg.extension_profile == 'Q3_WM0':
+            entries = wm0_shot_entries(read(run / 'v531/wm0-ideation.json'))
         updates = modules(
             dict(
+                **({'attached_images': wm0_attachments('v5_build', entries)} if entries else {}),
                 brief={
                     k: case[k]
                     for k in ('prompt', 'must_have', 'dimensions_m', 'constraints')
@@ -631,6 +639,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 )} if error and 'l4_mesh_overlap' in error else {}),
             ),
             ids,
+            images=[s['path'] for s in entries],
             required=prior is None,
         )
         return {**(prior or {}), **updates}
@@ -710,6 +719,19 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
         for vname, vpath in views.items():
             _attach(f'real_view:{vname}', vpath)
+
+        if packet.get('prior_feedback'):
+            prior = []
+            for attempt in packet['prior_feedback']:
+                refs = {}
+                for side, item in attempt.get('views', {}).items():
+                    path = Path(item['path'])
+                    if not path.is_file() or filehash(path) != item['sha256']:
+                        raise Failure('stale_revision', 'Previous comparison image changed')
+                    idx = _attach(f'prior_attempt_{side}', str(path))
+                    refs[side] = f'attachment_{idx}'
+                prior.append(dict(attempt, views=refs))
+            payload['prior_feedback'] = prior
 
         if packet.get('qwen_reference'):
             ref = packet['qwen_reference']
@@ -1283,6 +1305,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
     return V5Drivers(
         intent_fn=intent,
+        requirements_fn=lambda ctx: call('v5_requirements', ctx, Inventory, check=lambda obj: obj.validate_ids(ctx)),
+        wm0_plan_fn=lambda ctx: call('v5_wm0_plan', ctx, WM0ConceptPlan),
         plan_fn=plan,
         subdivide_call=subdivide,
         coarse_hero_fn=coarse,

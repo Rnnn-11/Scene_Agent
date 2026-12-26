@@ -237,6 +237,8 @@ class V5Config(Strict):
     ] | None = None
     enable_counterfactual_diagnosis: bool = False
     enable_joint_transactions: bool = False
+    p3: bool = False
+    enable_wm0: bool = False
     flux_weights: str | None = None
     flux_python: str | None = None
     flux_mock: bool = False
