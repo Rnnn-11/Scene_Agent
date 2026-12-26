@@ -239,3 +239,138 @@ def test_cycles_bounce_caps_and_adaptive_sampling(tmp_path):
     )
     assert Path(prev['primary_rgb']).is_file() and Path(prev['secondary_rgb']).is_file()
 
+
+@native
+def test_open_shell_camera_under_canopy_not_collision(tmp_path):
+    """Regression: camera in open air under an open umbrella/canopy shell must pass validate_gates()."""
+    plan = ScenePlan(
+        intent_sha256='fixture',
+        regions=[
+            dict(
+                id='yard',
+                zone='Yard',
+                center=[0.0, 2.5, 0.0],
+                extents=[20.0, 8.0, 20.0],
+                editable_paths=[],
+                neighbors=[],
+                shared_resources=[],
+            )
+        ],
+        spatial_relations=[],
+        capabilities=[],
+        edit_granularity='object',
+        assumptions=[],
+        acceptance=[dict(id='open', text='editable', intent_ids=[], method='native_reopen', hard=True)],
+    )
+    canopy_proto = Prototype(
+        id='open_canopy',
+        authoring_mode='hero_code',
+        category='canopy',
+        brief='open umbrella canopy shell',
+        checks=['visible'],
+    )
+    canopy_node = RecursiveNode(
+        id='shade_0',
+        parent='yard',
+        region='yard',
+        depth=1,
+        layer='core',
+        accessible=True,
+        authoring_mode='hero_code',
+        prototype_id='open_canopy',
+        base=[0.0, 0.0, 0.0],
+        size=[4.0, 3.0, 4.0],
+        grounded=False,
+        volumes=[
+            dict(
+                id='shade_0/canopy',
+                kind='solid',
+                role='canopy',
+                base=[0.0, 2.1, 0.0],
+                size=[4.0, 0.8, 4.0],
+                grounded=False,
+            )
+        ],
+        brief='open umbrella canopy',
+        checks=['solid'],
+    )
+    style = StyleBible(
+        architecture_language='simple',
+        geometry_vocabulary=['cone'],
+        material_palette=['fabric'],
+        color_palette=['#e6d8c0'],
+        lighting='sun',
+        weather='clear',
+        age_and_weathering='new',
+        vegetation='none',
+    )
+    # Camera placed at (0.0, 1.2, 0.0) underneath open canopy at Y=2.2..2.8 (clearance = 1.0 m >= 0.35 m).
+    ir = WorldIR(
+        style='neutral',
+        prototypes=[canopy_proto],
+        nodes=[canopy_node],
+        camera_graph=[{'points': [[0.0, 1.2, 0.0]], 'target': [2.0, 1.2, 2.0], 'frames': [1]}],
+    )
+    canopy_src = """
+import bpy
+def build(instance_spec, collection, root_origin):
+    ident = instance_spec['id']
+    anchor = bpy.data.objects.new(ident, None)
+    collection.objects.link(anchor)
+    anchor.parent = root_origin
+    anchor.location = instance_spec['base']
+    anchor['coworld_id'] = ident
+    verts = [(0.0, 2.8, 0.0)]
+    import math
+    for i in range(8):
+        a = i * math.pi / 4.0
+        verts.append((math.cos(a) * 1.9, 2.2, math.sin(a) * 1.9))
+    faces = [(0, i + 1, (i + 1) % 8 + 1) for i in range(8)]
+    mesh = bpy.data.meshes.new('canopy')
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(ident + '_canopy', mesh)
+    collection.objects.link(obj)
+    obj.parent = anchor
+    obj['coworld_id'] = ident
+    return anchor
+"""
+    backend = BlenderNativeBackend(dict(size=[64, 48], samples=1))
+    ws_ok = tmp_path / 'canopy_ok'
+    backend.assemble(ir, plan, ws_ok, {'open_canopy': canopy_src})
+    g_ok = backend.validate_gates(ws_ok, tmp_path / 'g_ok', ir=ir)
+    assert g_ok.passed, f'Expected pass under open canopy shell, got: {g_ok.errors}'
+
+    # Closed solid containing the camera MUST still fail with explicit diagnostics.
+    ir_in = ir.model_copy(
+        update={
+            'camera_graph': [{'points': [[0.0, 1.5, 0.0]], 'target': [2.0, 1.5, 2.0], 'frames': [1]}],
+        }
+    )
+    box_proto = Prototype(
+        id='open_canopy',
+        authoring_mode='parametric',
+        category='box',
+        brief='solid closed box',
+        checks=['visible'],
+        parametric=dict(archetype='prop_solid'),
+    )
+    box_node = canopy_node.model_copy(
+        update={'authoring_mode': 'parametric', 'grounded': True, 'volumes': []}
+    )
+    ir_box = WorldIR(
+        style='neutral',
+        prototypes=[box_proto],
+        nodes=[box_node],
+        camera_graph=ir_in.camera_graph,
+    )
+    ws_in = tmp_path / 'box_in'
+    backend.assemble(ir_box, plan, ws_in)
+    g_in = backend.validate_gates(ws_in, tmp_path / 'g_in', ir=ir_box)
+    assert not g_in.passed
+    errs = g_in.checks['blender_reopen_and_bvh']['l4_mesh_check']['conflicts']
+    cam_err = next(e for e in errs if e['kind'] == 'camera_collision')
+    assert cam_err['ids'] == ['shade_0']
+    assert cam_err['reason'] == 'inside_closed_solid'
+
+

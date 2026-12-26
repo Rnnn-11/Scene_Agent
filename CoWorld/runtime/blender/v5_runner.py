@@ -96,7 +96,13 @@ def geometry(obj, graph):
                 )
             ).encode()
         ).hexdigest()
-        return tree, points, bounds, key, obj.name, triangles
+        edge_counts = {}
+        for a, b, c in triangles:
+            for u, v in ((a, b), (b, c), (c, a)):
+                e = (u, v) if u < v else (v, u)
+                edge_counts[e] = edge_counts.get(e, 0) + 1
+        is_closed = bool(edge_counts) and all(cnt >= 2 and cnt % 2 == 0 for cnt in edge_counts.values())
+        return tree, points, bounds, key, obj.name, triangles, is_closed
     finally:
         evaluated.to_mesh_clear()
 
@@ -494,10 +500,41 @@ def validate(data):
                 planned = path['points'][path['frames'].index(frame)]
                 if (world(planned) - p).length > 0.001:
                     errors.append(dict(kind='camera_mismatch', camera=i, frame=frame))
-            clearance = min(t[0].find_nearest(p)[3] for objects in parts.values() for t in objects)
+            nearest_dist = math.inf
+            nearest_nid = None
+            nearest_obj = None
+            inside_nid = None
+            inside_obj = None
+            for oid, objects in parts.items():
+                for t in objects:
+                    d = t[0].find_nearest(p)[3]
+                    if d < nearest_dist:
+                        nearest_dist = d
+                        nearest_nid = oid
+                        nearest_obj = t[4]
+                    if inside_nid is None and t[6] and _in_bbox(p, t[2]):
+                        parities = [_ray_parity(t[0], p, ray_dir) for ray_dir in PARITY_DIRS]
+                        valid_p = [val for val in parities if val is not None]
+                        if valid_p and all(valid_p):
+                            inside_nid = oid
+                            inside_obj = t[4]
+            clearance = nearest_dist
             sample['cameras'][str(i)] = dict(position=list(logical(p)), clearance_m=clearance)
-            if clearance < 0.35 or any(inside(t[0], p) for objects in parts.values() for t in objects):
-                errors.append(dict(kind='camera_collision', camera=i, frame=frame))
+            if clearance < 0.35 or inside_nid is not None:
+                is_inside = inside_nid is not None
+                culprit = inside_nid if is_inside else nearest_nid
+                errors.append(
+                    dict(
+                        kind='camera_collision',
+                        camera=i,
+                        frame=frame,
+                        ids=[culprit] if culprit else [],
+                        mesh=inside_obj if is_inside else nearest_obj,
+                        clearance_m=round(clearance, 4),
+                        position=[round(float(c), 4) for c in logical(p)],
+                        reason='inside_closed_solid' if is_inside else 'clearance',
+                    )
+                )
         samples.append(sample)
     for track in data['motion']:
         if not any(

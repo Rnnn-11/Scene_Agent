@@ -103,7 +103,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_requirements.md': '5d7b41b624981b1fa1028cea72e16a20a227cf97e6102ee599b4fc36f7c54896',
     'v5_wm0_plan.md': 'f735e64d9ce20d021292d4f6fb41c88bb2e588410fd26d281573be18ad5b99fd',
     'v5_build.md': '226a9f9825a14ff27dd583f42be610008c0c25b9da9048699dad0ac66bce138f',
-    'v5_runner.py': 'b687607713d0b3be571b69b1048865c9d86deb3eb7c7fb872134d63e3b303cfd',
+    'v5_runner.py': '3bccefd25b98101a9a35784218adb2e94b2dd9c872b5d2b353da872462dc55e0',
     'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
@@ -113,6 +113,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_active_query.md': 'ef9dd5ee66671884c5c1c92933f269a446b6e4dc8c17aaede8947c45371443be',
 }
 
+_OPEN_SHELL_CAM_PRIOR_V5_RUNNER_SHA = 'b687607713d0b3be571b69b1048865c9d86deb3eb7c7fb872134d63e3b303cfd'
 _CYCLES_BOUNCE_PRIOR_V5_RUNNER_SHA = '4ee553dbae90538fdbc3c42aa7e3ae2db11e8c60da94f579ba7deb10d2abd9a3'
 _CYCLES_BOUNCE_PRIOR_V5_ACTIVE_QUERY_SHA = '8186385aeba6a81719ccca8ba215e4eb39d350d15d386460fe85da8c3931ef1c'
 _AABB_MIST_PRIOR_V5_RUNNER_SHA = '95b362c8cc133a644f9dfb01166f2348f5fccf1d7ebad9e8899bba5cfe427b00'
@@ -130,12 +131,15 @@ _PRIOR_V5_FINAL_SHA = '938a8ddc5afa5f11142b4ad800ed1d58d075e917b7d8cd9b46d3e0f4d
 _R3_V5_FINAL_SHA = '4accb35c095a87f10cecb6a4a0f87c707c500617563ee11ff4331e02dc40eed5'
 
 _PRE_P3_PROMPTS = {
+    'v5_runner.py': _OPEN_SHELL_CAM_PRIOR_V5_RUNNER_SHA,
     'v5_plan.md': '336624129fd0c6930b6017596b5b64d0155974f1c68429d522c4f11ff4c5ef40',
     'v5_build.md': 'd154c103c55ae6ac519d5360ea6bfe2ad7d09dd798eb248c95d0201b750e2987',
     'v5_compare.md': 'bec3ec5d6b3bd3050c5d4620037658a0cf00c0f5561eb0deda3520023c4aa863',
 }
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last release before open-shell camera containment parity fix & camera_collision diagnostics.
+    {'v5_runner.py': _OPEN_SHELL_CAM_PRIOR_V5_RUNNER_SHA},
     _PRE_P3_PROMPTS,
     # Last release before Cycles bounce caps, adaptive sampling & cost-aware active query prompt.
     {
