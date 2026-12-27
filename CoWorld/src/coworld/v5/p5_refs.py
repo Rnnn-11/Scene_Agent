@@ -112,35 +112,27 @@ def audit_reference(
 
 
 def preferred_first_frame(
-    router,
-    target_id: str,
-    *,
-    fallback: Path | None = None,
+    router, target_id: str, *, fallback: Path | None = None,
+    revision: str | None = None, scope: str = 'hero_prototype',
 ) -> Path | None:
-    """Prefer an already-admitted image reference for the same target before falling back to global anchor."""
-    if router is not None and target_id:
-        for rec in reversed(getattr(router, 'receipts', ())):
-            if (
-                rec.requested_modality != 'image'
-                or not rec.allowed
-                or rec.outcome not in ('adopted', 'partially_adopted')
-            ):
-                continue
-            matches_target = (
-                getattr(rec, 'task', None) == target_id
-                or rec.request_id.endswith(f'-{target_id}')
-                or f'-{target_id}-' in rec.request_id
-            )
-            if not matches_target:
-                continue
-            candidates = list(reversed(rec.artifact_paths or ())) + [
-                p for p in reversed(list((rec.artifact_hashes or {}).keys())) if p.lower().endswith('.png')
-            ]
-            for ap in candidates:
-                cand = Path(ap)
-                png = cand if cand.suffix.lower() == '.png' else cand / 'target.png'
-                if png.is_file():
-                    expected = (rec.artifact_hashes or {}).get(str(png))
-                    if expected is None or filehash(png) == expected:
-                        return png
+    """Only a checksum-bound, admitted bundle for this target can seed a live video."""
+    from .pipeline import _selected_reference
+
+    for rec in reversed(getattr(router, 'receipts', ())):
+        if (rec.requested_modality != 'image' or not rec.allowed
+                or rec.outcome not in ('adopted', 'partially_adopted', 'reused')
+                or (revision is not None and rec.world_revision != revision)
+                or not rec.artifact_hashes):
+            continue
+        if not rec.artifact_paths or (revision is None and len(rec.artifact_hashes) == 1):
+            # Standalone historical diagnostics (never eligible for live conditioning).
+            if revision is None and rec.request_id == f'rq-wm2-sched-{target_id}' and len(rec.artifact_hashes) == 1:
+                path, sha = next(iter(rec.artifact_hashes.items()))
+                if Path(path).is_file() and filehash(path) == sha:
+                    return Path(path)
+            continue
+        result, _ = _selected_reference(rec)
+        if (result and result.admission.admitted and result.scope == result.prompt.scope == scope
+                and result.target_id == result.prompt.target_id == target_id):
+            return Path(result.bundle_dir) / 'target.png'
     return fallback

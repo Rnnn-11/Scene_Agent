@@ -60,9 +60,9 @@ def select_video_frames(
         return []
     candidates = [str(p) for p in (video_ref.get('keyframe_paths') or []) if p and Path(p).is_file()]
     mp4 = video_ref.get('output_video')
-    if mp4 and Path(mp4).is_file() and len(candidates) <= max_select:
+    if mp4 and Path(mp4).is_file() and len(candidates) < 12:
         extra_dir = Path(mp4).parent / 'decoded-p5-candidates'
-        decoded = decode_video_keyframes(mp4, extra_dir, max_frames=6)
+        decoded = decode_video_keyframes(mp4, extra_dir, max_frames=12)
         if len(decoded) > len(candidates):
             candidates = decoded
     if not candidates:
@@ -93,11 +93,14 @@ def select_video_frames(
             sel = VideoFrameSelection.model_validate(
                 call('p5_video_frames', payload, VideoFrameSelection, candidates, check=check, once=True)
             )
+            check(sel)
             chosen_idx = sorted(set(sel.indices))[:max_select]
             source = 'model'
             reason = sel.reason
-        except Exception:
-            pass
+        except Failure as exc:
+            if exc.code != 'invalid_response':
+                raise
+            reason += ' Model selection invalid.'
 
     selected = [candidates[i] for i in chosen_idx]
     if out_dir is not None:
@@ -125,7 +128,8 @@ def _top_level_names(source: str) -> dict[str, str]:
     lines = source.splitlines(keepends=True)
     names: dict[str, str] = {}
     for node in tree.body:
-        seg = ''.join(lines[node.lineno - 1 : node.end_lineno])
+        start = min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', []))])
+        seg = ''.join(lines[start - 1 : node.end_lineno])
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             names[node.name] = seg
         elif isinstance(node, ast.Assign):
@@ -164,6 +168,13 @@ def independent_helpers(parent_src: str, cand_src: str, keep: list[str]) -> bool
         c_names = _top_level_names(cand_src)
     except SyntaxError:
         return False
+    # Imports, destructuring, decorators and conditional module bindings can
+    # silently change resolution of a retained function. Splice only if the
+    # non-function context is unchanged, including aliases and future imports.
+    def context(src):
+        return [ast.dump(n) for n in ast.parse(src).body if not isinstance(n, ast.FunctionDef)]
+    if context(parent_src) != context(cand_src):
+        return False
     changed = set(changed_top_level_helpers(parent_src, cand_src))
     keep_set = set(keep)
     if not keep_set <= changed:
@@ -180,7 +191,7 @@ def independent_helpers(parent_src: str, cand_src: str, keep: list[str]) -> bool
         # Verify the helper signature remains compatible with parent callers (same parameter names/counts).
         p_args = p_defs[fn_name][0].args
         c_args = fn_node.args
-        if [a.arg for a in p_args.args] != [a.arg for a in c_args.args] or len(p_args.kwonlyargs) != len(c_args.kwonlyargs):
+        if ast.dump(p_args) != ast.dump(c_args):
             return False
         # Reject if the retained helper references any unretained changed/new module-level symbol or mutates globals.
         for sub in ast.walk(fn_node):

@@ -109,6 +109,7 @@ def build_inspection_cameras(
     *,
     interior: bool = False,
     hero_target: str | None = None,
+    legacy_bounds: bool = False,
 ) -> tuple[Literal['exterior', 'interior_ring', 'hero_multiview'], list[CameraSpec]]:
     """Generate scene-agnostic camera rigs for Hero 4-view, indoor ring-capture, or exterior multi-view."""
     leaves = [n for n in ir.nodes if n.authoring_mode != 'group']
@@ -170,7 +171,7 @@ def build_inspection_cameras(
     # Exclude oversized outer background/terrain shells when framing exterior overviews so
     # distant hills or horizon skirts do not push overview cameras hundreds of metres away.
     non_bg = [n for n in leaves if n.layer != 'background']
-    frame_leaves = non_bg or leaves
+    frame_leaves = leaves if legacy_bounds else (non_bg or leaves)
     xs = limits(frame_leaves, 0)
     ys = [n.base[1] + n.effective_size()[1] for n in frame_leaves]
     y_mins = [n.base[1] for n in frame_leaves]
@@ -208,7 +209,7 @@ def build_inspection_cameras(
         for n in frame_leaves
         if max(n.effective_size()[0], n.effective_size()[2]) / max(n.effective_size()[1], 0.1) < 12.0
     ]
-    if focal_leaves and len(focal_leaves) < len(frame_leaves):
+    if not legacy_bounds and focal_leaves and len(focal_leaves) < len(frame_leaves):
         fxs, fzs = limits(focal_leaves, 0), limits(focal_leaves, 2)
         fys = [n.base[1] + n.effective_size()[1] for n in focal_leaves]
         fy_mins = [n.base[1] for n in focal_leaves]

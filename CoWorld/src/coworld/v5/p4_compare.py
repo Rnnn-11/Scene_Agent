@@ -6,9 +6,10 @@ from collections import Counter
 from pathlib import Path
 
 from ..workspace import Failure, filehash, read
-from .evidence import verify_final_evidence
+from .evidence import paired_cameras, verify_final_evidence
+from ..world.ir import WorldIR
 from .paired_q import audit_holdout_isolation, load_and_verify_shared_s3_baseline
-from .pipeline import _resolve_paired_limits
+from .pipeline import _load, _resolve_paired_limits
 from .state import V5Config
 
 
@@ -37,7 +38,7 @@ def summarize(path, *, matched=True):
     if matched:
         if not cfg.shared_s3_baseline or cfg.enable_wm0:
             raise Failure("invalid_comparison", "require neutral S3 forks without WM0")
-        s3, *_ = load_and_verify_shared_s3_baseline(Path(cfg.shared_s3_baseline))
+        s3, original, *_ = load_and_verify_shared_s3_baseline(Path(cfg.shared_s3_baseline))
         limits = _resolve_paired_limits(cfg)
         if (
             s3.s3_baseline_hash != paired["s3_baseline_hash"]
@@ -78,6 +79,20 @@ def summarize(path, *, matched=True):
             raise Failure(
                 "invalid_comparison", "final evidence or holdout check failed"
             )
+    fixed_score = None
+    if matched and "fixed-verdict" in state["checkpoints"]:
+        fixed = _load(path, state["checkpoints"]["fixed-atlas"])
+        poses = [c.model_dump() for c in paired_cameras(WorldIR.model_validate(original))]
+        fixed_score = _load(path, state["checkpoints"]["fixed-verdict"])
+        if (fixed["capture"]["cameras"] != poses
+                or list(fixed["capture"]["rgb_paths"]) != [c["name"] for c in poses]
+                or fixed_score != read(path / "independent/fixed-verdict.json")
+                or fixed_score["overall"] != paired["fixed_camera_overall"]
+                or fixed_score.get("deliverable_blend_sha256") != filehash(blend)
+                or any(filehash(p) != h for p,h in fixed["hashes"].items())
+                or (not mock and not all(verify_final_evidence(
+                    path, state["checkpoints"], brief, fixed_score, fixed=True)))):
+            raise Failure("invalid_comparison", "invalid fixed-camera evidence")
     usage = read(path / "usage_summary.json")["overall"]
     edits = state["refinement_outcomes"]
     refs = report.get("reference_router") or {}
@@ -101,6 +116,7 @@ def summarize(path, *, matched=True):
         ),
         "run": path.name,
         "profile": profile,
+        "fixed_camera_overall": fixed_score["overall"] if fixed_score else None,
         "overall": score["overall"],
         "passed": score["passed"],
         "scores": score.get("scores"),
@@ -141,7 +157,11 @@ def compare(paths):
     if not ({"p3", "p4-D"} & set(profiles)) or len(profiles) != len(set(profiles)) or len(profiles) < 2:
         raise Failure("invalid_comparison", "need a P3 or P4-D control and distinct profiles")
     base = rows[profiles.index("p3" if "p3" in profiles else "p4-D")][1]
+    if "p5" in profiles and any(row.get("fixed_camera_overall") is None for _,row in rows):
+        raise Failure("invalid_comparison", "P5 pairs require fixed-camera evidence on both runs")
     for _, row in rows:
+        if base.get("fixed_camera_overall") is not None and row.get("fixed_camera_overall") is not None:
+            row["delta_fixed_camera"] = round(row["fixed_camera_overall"] - base["fixed_camera_overall"], 5)
         row["delta_overall"] = round(row["overall"] - base["overall"], 5)
         row["elapsed_ratio"] = (
             row["elapsed_s"] / base["elapsed_s"] if base["elapsed_s"] else None

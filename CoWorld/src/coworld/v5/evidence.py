@@ -485,7 +485,23 @@ def validate_verdict(verdict, brief, views):
         raise Failure('invalid_score', 'failed mandatory item')
     return verdict
 
-def verify_final_evidence(run, checkpoints, brief, score):
+def paired_cameras(baseline):
+    """World-space poses from the neutral S3 only. No final layout or camera replanning."""
+    cameras = build_inspection_cameras(baseline, interior=baseline.interior)[1][:4]
+    frames = sorted({f for track in baseline.motion_graph
+                     for f in track.get('frames', [1+24*i for i in range(len(track['points']))])})
+    if frames:
+        for frame in sorted({frames[0], frames[len(frames)//2], frames[-1]}):
+            cameras.append(cameras[0].model_copy(update={'name': f'shot_fixed_{frame}', 'frame': frame}))
+    return cameras
+
+
+def paired_samples(cap, samples):
+    frames = {c.frame for c in cap.cameras if c.name.startswith('shot_fixed_')}
+    return [dict(frame=s['frame'], motion=s['motion'], cameras={}) for s in samples if s['frame'] in frames]
+
+
+def verify_final_evidence(run, checkpoints, brief, score, *, fixed=False):
     """Replay the anonymous judge inputs from immutable Blender evidence, without invoking a model."""
     from ..backends import CaptureBundle
     from .visual_calls import sheets
@@ -532,7 +548,7 @@ def verify_final_evidence(run, checkpoints, brief, score):
 
     labels, temporal_ok = set(), False
     try:
-        atlas = checkpoint('atlas')
+        atlas = checkpoint('fixed-atlas' if fixed else 'atlas')
         cap = CaptureBundle.model_validate(atlas['capture'])
         if not cap.cameras or not cap.rgb_paths or cap.backend != 'blender':
             return labels, False, False
@@ -548,10 +564,10 @@ def verify_final_evidence(run, checkpoints, brief, score):
                            and samples == gate['checks']['blender_reopen_and_bvh']['samples']
                            and all(type(x['frame']) is int and isinstance(x['motion'], dict)
                                    and isinstance(x['cameras'], dict) for x in samples))
-        if not temporal_ok or not score or checkpoint('verdict') != score:
+        if not temporal_ok or not score or checkpoint('fixed-verdict' if fixed else 'verdict') != score:
             return labels, temporal_ok, False
         expected_score = judge_final(
-            replay, brief, cap, samples, require_scene_v2=True,
+            replay, brief, cap, paired_samples(cap, samples) if fixed else samples, require_scene_v2=True,
             deliverable_blend_sha256=filehash(run / 'deliverable/scene.blend'),
             case_sha256=read(run / 'case.json')['content_sha256'],
         )

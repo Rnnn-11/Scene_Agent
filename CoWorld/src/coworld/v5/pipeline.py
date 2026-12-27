@@ -1376,7 +1376,6 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             return requirements.Inventory.model_validate(receipt('inventory-' + digest(canonical(ctx)), extract))
 
         from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene
-        from .agent_decisions import LookdevAdjustment
         risks = {}
         p5_optional: set[str] = (
             set(_load(run, state.checkpoints['p5-optional']))
@@ -1407,6 +1406,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             else None
         )
 
+        def slots(*, final=False, reserve=0):
+            return p5_art.capacity(paired_limits, state.refinement_outcomes, final=final, reserve=reserve)
+
         def promote_p5_scene(target_ws: Path, trial: WorldIR, *, layout=None, lighting=None):
             nonlocal ir, inventory
             ir = trial
@@ -1423,20 +1425,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 for nid in layout.remove:
                     p5_optional.discard(nid)
                 state.checkpoints['p5-optional'] = _store(run, sorted(p5_optional))
-                if cfg.p3:
-                    inventory = inventory_for(ir)
+                # A layout cannot reinterpret or drop the original count obligations.
+                # Publish the resulting graph, inventory and outcome in one state save.
+                ctx = requirements.mapping_context(ir, brief)
+                inventory.validate_ids(ctx)
+                state.checkpoints['inventory-' + digest(canonical(ctx))] = _store(run, inventory.model_dump())
 
         def run_p5_scene_proposal(key: str, *, layout=None, lighting=None):
             if key in state.checkpoints:
                 return _load(run, state.checkpoints[key]).get('outcome')
-            if is_paired_arm:
-                used_repairs = len(state.refinement_outcomes)
-                used_commits = sum(1 for o in state.refinement_outcomes if o.get('accepted'))
-                if (
-                    used_repairs >= paired_limits.max_repair_rounds
-                    or used_commits >= paired_limits.max_candidate_commits
-                ):
-                    return None
+            if not slots(final=key.startswith('p5-final-')):
+                return None
             wd = run / 'optimization' / key
             parent = state.workspace_hash
             result = p5_scene.propose(
@@ -1503,9 +1502,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     adaptive = paired_limits.reserved_repair_rounds_after('stage5_region')
                     regions = sum(e.editable and e.target_kind == 'region' for e in qm.entries.values())
                     stage_reserve = min(stage_reserve, adaptive + regions)
+                if cfg.p5 and name.startswith('p5-final-'):
+                    stage_reserve = 0
                 effective_repair_limit = max(1, paired_limits.max_repair_rounds - stage_reserve)
                 if (
-                    used_repairs >= effective_repair_limit
+                    (cfg.p5 and not slots(final=name.startswith('p5-final-')))
+                    or used_repairs >= effective_repair_limit
                     or used_commits >= paired_limits.max_candidate_commits
                 ):
                     return
@@ -1746,6 +1748,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
         def checked_cap(key):
             item = _load(run, state.checkpoints[key])
+            if key in ('atlas', 'fixed-atlas') and item.get('revision', state.workspace_hash) != state.workspace_hash:
+                raise Failure('stale_revision', 'atlas revision mismatch')
             if any(filehash(path) != sha for path, sha in item['hashes'].items()):
                 raise Failure('stale_revision', 'capture changed')
             return CaptureBundle.model_validate(item['capture'])
@@ -1754,10 +1758,60 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             state.checkpoints[key] = _store(
                 run,
                 dict(
+                    revision=state.workspace_hash,
                     capture=cap.model_dump(),
                     hashes={p: filehash(p) for p in [*cap.rgb_paths.values(), *cap.mask_paths.values()]},
                 ),
             )
+
+        def art_capture(extra=()):
+            # Never reuse a render captured before an accepted batch, even on resume.
+            cameras = p4_views.regression(ir, overviews=p5_overviews)
+            known = {c.name for c in cameras}
+            cameras.extend(CameraSpec.model_validate(c) for c in extra if c['name'] not in known)
+            key = 'p5-render-' + digest(canonical([state.workspace_hash, [c.model_dump() for c in cameras]]))
+            if key not in state.checkpoints:
+                cap = backend.capture_views_and_masks(
+                    Path(state.workspace), run / 'inspection' / key, ir=ir,
+                    cameras=cameras, interior=ir.interior)
+                keep_cap(key, cap)
+                save()
+            return checked_cap(key)
+
+        def direct(key, phase, prior, *, final=False):
+            folder = run / ('stage5' if final else 'stage3') / key
+
+            def evaluate():
+                cap = diagnostic(folder / 'views') if final else art_capture()
+                wm0 = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
+                result = p5_art.review(
+                    ir, plan, cap, inventory, brief, wm0, drivers.observation_fn, folder,
+                    phase, prior, p5_optional, _resolve_lookdev(ir))
+                cited = {t['view'] for t in result['direction']['treatments']}
+                return dict(result, revision=state.workspace_hash,
+                            cameras=[c.model_dump() for c in cap.cameras if c.name in cited])
+
+            result = receipt(key, evaluate)
+            # Older P5 reports predate version binding. Never reapply an already committed edit.
+            return dict(result, revision=result.get('revision', state.workspace_hash))
+
+        def craft(prefix, report, *, final=False, reserve=0):
+            direction = p5_art.Direction.model_validate(report['direction'])
+            batches = p5_art.batches(direction, report['families'])
+            for idx, batch in enumerate(batches):
+                name = f'{prefix}-batch-{idx}'
+                if name in state.checkpoints:
+                    continue
+                if not slots(final=final, reserve=reserve):
+                    break
+                allowed = {state.prototype_refs[t.prototype]['source_ref'] for t in batch}
+                cited = {t.view for t in batch}
+                before = art_capture([c for c in report.get('cameras', []) if c['name'] in cited])
+                edit(name, transact, stage='global_refine', target=prefix,
+                     before=before, allowed=allowed, author=drivers.author_global_fn,
+                     packet=p5_art.author_packet(ir, before, batch), tier='code_only')
+                if name not in state.checkpoints:
+                    break
 
         try:
             state.status, state.error = 'running', None
@@ -2414,10 +2468,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         if real_solar and exp_policy.group == 'E3' and first_frame is None:
                             raise Failure('missing_guidance', 'E3 requires an admitted first-frame anchor')
                         use_ff = None if exp_policy.group == 'E2' else first_frame
+                        if cfg.p5 and (str(use_ff) if use_ff else None) != req.first_frame_ref:
+                            raise Failure('stale_revision', 'video first frame does not match its request')
                         locked_start_cam = None
                         if use_ff is not None:
                             for cand in (
                                 Path(use_ff).parent / 'image-camera-plan.json',
+                                Path(use_ff).parent.with_name(Path(use_ff).parent.name.rsplit('-repair-', 1)[0])
+                                / 'image-camera-plan.json',
                                 Path(use_ff).parent.parent / 'image-camera-plan.json',
                             ):
                                 if cand.is_file():
@@ -2518,6 +2576,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     source_image_ref: str | None,
                     issues: list[str],
                     score: float | None,
+                    first_frame_ref: str | None,
+                    instance_id: str,
                 ):
                     if drivers.active_query_fn is None:
                         return None
@@ -2585,6 +2645,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         remaining_image_budget=rem_img,
                         remaining_video_budget=rem_vid,
                     )
+                    if cfg.p5:
+                        all_kwargs.update(first_frame_ref=first_frame_ref, instance_id=instance_id)
                     sig = py_inspect.signature(drivers.active_query_fn)
                     if any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                         return drivers.active_query_fn(**all_kwargs)
@@ -2593,119 +2655,77 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
                 if state.current_stage == 'stage3_anchor':
                     coarse = checked_cap('coarse')
-                    if cfg.p5 and drivers.observation_fn:
-                        orig_ws = run / 'stage2/coarse-original'
-                        if not orig_ws.exists():
-                            shutil.copytree(Path(state.workspace), orig_ws)
+                    if cfg.p5:
+                        if not drivers.observation_fn or not drivers.author_global_fn:
+                            raise Failure('missing_driver', 'P5 requires visual review and asset authoring')
                         if 'coarse-original' not in state.checkpoints:
+                            orig_ws = run / 'stage2/coarse-original'
+                            if not orig_ws.exists():
+                                shutil.copytree(Path(state.workspace), orig_ws)
                             keep_cap('coarse-original', coarse)
                             save()
-                        ov_report = receipt(
-                            'p5-overview-cameras',
-                            lambda: p5_overview.qualify_overview_cameras(
-                                ir=ir,
-                                plan=plan,
-                                backend=backend,
-                                ws=Path(state.workspace),
-                                out_dir=run / 'stage3/p5-overview',
-                                brief=brief,
-                                call=drivers.observation_fn,
-                                max_rounds=3,
-                            )[2],
-                        )
-                        p5_overviews = [
-                            CameraSpec.model_validate(c) for c in ov_report.get('cameras', [])
-                        ] or None
-                        if 'p5-pre-anchor-views' in state.checkpoints:
-                            pre_cap = checked_cap('p5-pre-anchor-views')
-                        else:
-                            pre_cap = backend.capture_views_and_masks(
-                                Path(state.workspace),
-                                run / 'stage3/p5-pre-anchor-views',
-                                ir=ir,
-                                cameras=p4_views.regression(ir, overviews=p5_overviews),
-                                interior=ir.interior,
-                            )
-                            keep_cap('p5-pre-anchor-views', pre_cap)
+
+                        def qualify():
+                            report = p5_overview.qualify_overview_cameras(
+                                ir=ir, plan=plan, backend=backend, ws=Path(state.workspace),
+                                out_dir=run / 'stage3/p5-overview', brief=brief,
+                                call=drivers.observation_fn, max_rounds=3,
+                            )[2]
+                            if not report['qualified']:
+                                raise Failure('invalid_inspection', 'P5 overview cameras failed review')
+                            return report
+
+                        if 'p5-overview-cameras' in state.checkpoints:
+                            old_report = _load(run, state.checkpoints['p5-overview-cameras'])
+                            if not old_report.get('qualified'):
+                                del state.checkpoints['p5-overview-cameras']
+                        ov_report = receipt('p5-overview-cameras', qualify)
+                        if not ov_report.get('qualified'):
+                            raise Failure('invalid_inspection', 'unqualified overview checkpoint')
+                        p5_overviews = [CameraSpec.model_validate(c) for c in ov_report['cameras']]
+                        if 'p5-art-ready' not in state.checkpoints and 'anchor' in state.checkpoints:
+                            # A pre-upgrade anchor is immutable. Do not edit its inputs on replay.
+                            keep_cap('p5-art-ready', art_capture())
                             save()
-                        wm0_data_pre = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
-                        pre = receipt(
-                            'p5-pre-anchor',
-                            lambda: p5_art.review(
-                                ir,
-                                plan,
-                                pre_cap,
-                                inventory,
-                                brief,
-                                wm0_data_pre,
-                                drivers.observation_fn,
-                                run / 'stage3/p5-pre-anchor',
-                                'pre_anchor',
-                                None,
-                                p5_optional,
-                                _resolve_lookdev(ir),
-                            ),
-                        )
-                        p5_families.clear()
-                        p5_families.update(pre['families'])
-                        p5_placeholders.clear()
-                        p5_placeholders.update(
-                            t['prototype'] for t in pre['direction'].get('treatments', []) if t.get('placeholder')
-                        )
-                        state.checkpoints['p5-families'] = _store(run, p5_families)
-                        state.checkpoints['p5-placeholders'] = _store(run, sorted(p5_placeholders))
-                        save()
-                        pre_dir = p5_art.Direction.model_validate(pre['direction'])
-                        pre_rev_before = state.workspace_hash
-                        pre_cap_rev = state.workspace_hash
-                        if pre_dir.layout is not None and drivers.author_global_fn:
-                            run_p5_scene_proposal('p5-pre-layout', layout=pre_dir.layout)
-                        if drivers.author_global_fn:
-                            pre_batches = p5_art.batches(pre_dir, pre['families'])[:2]
-                            for b_idx, batch in enumerate(pre_batches):
-                                allowed = {
-                                    state.prototype_refs[t.prototype]['source_ref']
-                                    for t in batch
-                                    if t.prototype in state.prototype_refs
-                                    and all(n.editable for n in ir.nodes if n.prototype_id == t.prototype)
-                                }
-                                if not allowed:
-                                    continue
-                                if state.workspace_hash != pre_cap_rev:
-                                    pre_cap = backend.capture_views_and_masks(
-                                        Path(state.workspace),
-                                        run / f'stage3/p5-pre-batch-{b_idx}-before',
-                                        ir=ir,
-                                        cameras=p4_views.regression(ir, overviews=p5_overviews),
-                                        interior=ir.interior,
-                                    )
-                                    pre_cap_rev = state.workspace_hash
-                                pkt = p5_art.author_packet(ir, pre_cap, batch)
-                                edit(
-                                    f'p5-pre-batch-{b_idx}',
-                                    transact,
-                                    stage='global_refine',
-                                    target='p5_pre_anchor',
-                                    before=pre_cap,
-                                    allowed=allowed,
-                                    author=drivers.author_global_fn,
-                                    packet=pkt,
-                                    tier='code_only',
-                                )
-                        if state.workspace_hash != pre_rev_before:
-                            if 'p5-pre-anchor-coarse' in state.checkpoints:
-                                pre_cap = checked_cap('p5-pre-anchor-coarse')
-                            else:
-                                pre_cap = backend.capture_views_and_masks(
-                                    Path(state.workspace),
-                                    run / 'stage3/p5-pre-anchor-coarse',
-                                    ir=ir,
-                                    cameras=p4_views.regression(ir, overviews=p5_overviews),
-                                    interior=ir.interior,
-                                )
-                                keep_cap('p5-pre-anchor-coarse', pre_cap)
+                        if 'p5-art-ready' not in state.checkpoints:
+                            pre = direct('p5-pre-anchor', 'pre_anchor', None)
+                            pre_dir = p5_art.Direction.model_validate(pre['direction'])
+                            # Budget grows with measured work, bounded by downstream reserves.
+                            craft('p5-pre', pre, reserve=1)
+                            if pre_dir.layout is not None:
+                                run_p5_scene_proposal('p5-pre-layout', layout=pre_dir.layout)
+                            if pre_dir.lighting and not pre_dir.lighting.keep_current:
+                                run_p5_scene_proposal('p5-pre-lighting', lighting=pre_dir.lighting)
+                            if pre_dir.treatments or pre_dir.layout or pre_dir.lighting:
+                                pre = direct('p5-pre-check', 'pre_check', pre['direction'])
+                                check_dir = p5_art.Direction.model_validate(pre['direction'])
+                                if p5_art.critical(check_dir, pre['families']) and (
+                                    slots() or 'p5-rebuild-batch-0' in state.checkpoints
+                                ):
+                                    craft('p5-rebuild', pre)
+                                    pre = direct('p5-pre-recheck', 'pre_recheck', pre['direction'])
+                            check_dir = p5_art.Direction.model_validate(pre['direction'])
+                            remaining = p5_art.critical(check_dir, pre['families'])
+                            # Explicit recovery gets another budgeted attempt. A resume
+                            # after a crash in the middle of the attempt replays its keys.
+                            if remaining and resume and 'p5-needs-rebuild' in state.checkpoints:
+                                craft('p5-resume', pre)
+                                pre = direct('p5-resume-check', 'pre_recheck', pre['direction'])
+                                check_dir = p5_art.Direction.model_validate(pre['direction'])
+                                remaining = p5_art.critical(check_dir, pre['families'])
+                            if remaining:
+                                state.checkpoints['p5-needs-rebuild'] = _store(run, remaining)
                                 save()
-                        coarse = pre_cap
+                                raise Failure('p5_unresolved_placeholder', ', '.join(remaining))
+                            p5_families.clear()
+                            p5_families.update(pre['families'])
+                            p5_placeholders.clear()
+                            p5_placeholders.update(t.prototype for t in check_dir.treatments if t.placeholder)
+                            state.checkpoints['p5-families'] = _store(run, p5_families)
+                            state.checkpoints['p5-placeholders'] = _store(run, sorted(p5_placeholders))
+                            keep_cap('p5-art-ready', art_capture())
+                            save()
+                        coarse = checked_cap('p5-art-ready')
                     main = coarse.cameras[0].name
                     run_wm1 = (
                         control.use_wm1 and exp_policy.query_policy in ('scheduled', 'hybrid')
@@ -2941,8 +2961,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 packet=global_packet,
                                 tier=global_tier,
                             )
-                            if not state.refinement_outcomes[-1]['accepted']:
-                                coarse = checked_cap('coarse')
+                            if 'global' not in state.checkpoints or not _load(run, state.checkpoints['global'])['outcome']['accepted']:
+                                coarse = checked_cap('p5-art-ready' if cfg.p5 else 'coarse')
                             elif cfg.active_views:
                                 pass  # Initial review captures the committed revision below.
                             elif 'global-after' in state.checkpoints:
@@ -2954,6 +2974,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 keep_cap('global-after', coarse)
                                 save()
                     if (cfg.p4 == 'D' and drivers.observation_fn and 'camera-polish' not in state.checkpoints
+                            and (not cfg.p5 or slots())
                             and any(len(t['points']) >= 3 for t in ir.camera_graph)):
                         from .p4_camera import refine as refine_camera
                         parent = state.workspace_hash
@@ -2966,7 +2987,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         trials = refine_camera(
                             ir, backend, Path(state.workspace), run/'optimization/camera-polish', brief,
                             drivers.observation_fn, judge,
-                            min(3, paired_limits.max_repair_rounds - len(state.refinement_outcomes)),
+                            min(3, slots() if cfg.p5 else paired_limits.max_repair_rounds - len(state.refinement_outcomes)),
                             promote_camera)
                         for i, trial in enumerate(trials):
                             outcome = trial.model_dump()
@@ -3048,7 +3069,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             else None
                         )
                         hero_first_frame = (
-                            p5_refs.preferred_first_frame(router, pid, fallback=anchor_first_frame)
+                            p5_refs.preferred_first_frame(router, pid, revision=state.workspace_hash, fallback=anchor_first_frame)
                             if cfg.p5
                             else anchor_first_frame
                         )
@@ -3056,7 +3077,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         hero_issues = list(hero_entry.unresolved_issues) if hero_entry else []
                         hero_ctx_views: dict[str, str] = {'hero_front': front_img}
                         if 'coarse' in state.checkpoints:
-                            for k_v, v_p in list(checked_cap('coarse').rgb_paths.items())[:3]:
+                            context_cap = art_capture() if cfg.p5 else checked_cap('coarse')
+                            for k_v, v_p in list(context_cap.rgb_paths.items())[:3]:
                                 hero_ctx_views.setdefault(k_v, v_p)
                         img_exec = (
                             _make_routed_image_executor(
@@ -3078,16 +3100,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         )
 
                         def _hero_vid_exec():
-                            ff = (
-                                p5_refs.preferred_first_frame(router, pid, fallback=anchor_first_frame)
-                                if cfg.p5
-                                else anchor_first_frame
-                            )
                             return _make_routed_video_executor(
                                 dest_dir=ref_dir,
                                 source_image=front_img,
                                 prompt_text=proto.brief,
-                                first_frame=ff,
+                                first_frame=hero_first_frame,
                                 target_node_id=first_node.id,
                                 purpose='WM2',
                                 issues=hero_issues,
@@ -3123,8 +3140,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 source_image_ref=front_img if modality == 'image' else None,
                                 structure_video_ref=front_img if modality == 'video' else None,
                                 first_frame_ref=(
-                                    str(anchor_first_frame)
-                                    if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                    str(hero_first_frame)
+                                    if (modality == 'video' and exp_policy.group == 'E3' and hero_first_frame)
                                     else None
                                 ),
                                 exported_conditions=['rgb', 'instance_mask']
@@ -3154,7 +3171,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if control.allow_image and control.allow_video and exp_policy.group == 'E3' and vid_exec is not None:
                                 if cfg.p5:
                                     hero_first_frame = p5_refs.preferred_first_frame(
-                                        router, pid, fallback=anchor_first_frame
+                                        router, pid, revision=state.workspace_hash, fallback=anchor_first_frame
                                     )
                                     vid_exec = _hero_vid_exec()
                                 wm2_vid_req = ReferenceRequest(
@@ -3212,6 +3229,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     readiness=readiness,
                                     image_executor=img_exec,
                                     video_executor=None if joint_ready else vid_exec,
+                                    first_frame_ref=str(hero_first_frame) if hero_first_frame else None,
+                                    instance_id=first_node.id,
                                     source_image_ref=front_img,
                                     issues=issues,
                                     score=cur_score,
@@ -3244,8 +3263,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     source_image_ref=front_img if modality == 'image' else None,
                                     structure_video_ref=front_img if modality == 'video' else None,
                                     first_frame_ref=(
-                                        str(anchor_first_frame)
-                                        if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                        str(hero_first_frame)
+                                        if (modality == 'video' and exp_policy.group == 'E3' and hero_first_frame)
                                         else None
                                     ),
                                     exported_conditions=['rgb', 'instance_mask']
@@ -3387,7 +3406,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         )
                         reg_ctx_views: dict[str, str] = {'region_view': main_img}
                         if 'coarse' in state.checkpoints:
-                            for k_v, v_p in list(checked_cap('coarse').rgb_paths.items())[:3]:
+                            context_cap = art_capture() if cfg.p5 else checked_cap('coarse')
+                            for k_v, v_p in list(context_cap.rgb_paths.items())[:3]:
                                 reg_ctx_views.setdefault(k_v, v_p)
                         img_exec = (
                             _make_routed_image_executor(
@@ -3408,7 +3428,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             else None
                         )
                         region_first_frame = (
-                            p5_refs.preferred_first_frame(router, rid, fallback=anchor_first_frame)
+                            p5_refs.preferred_first_frame(router, rid, revision=state.workspace_hash, scope='region', fallback=anchor_first_frame)
                             if cfg.p5
                             else anchor_first_frame
                         )
@@ -3448,8 +3468,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             source_image_ref=main_img if modality == 'image' else None,
                             structure_video_ref=main_img if modality == 'video' else None,
                             first_frame_ref=(
-                                str(anchor_first_frame)
-                                if (modality == 'video' and exp_policy.group == 'E3' and anchor_first_frame)
+                                str(region_first_frame)
+                                if (modality == 'video' and exp_policy.group == 'E3' and region_first_frame)
                                 else None
                             ),
                             concrete_defect=concrete_defect,
@@ -3516,6 +3536,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         ids = receipt('heroes', lambda: _hero_queue(ir, qm, state.promoted_heroes))
                         remaining = list(ids)
                         for idx in range(len(ids)):
+                            if cfg.p5 and not slots():
+                                break
                             periodic_review()
                             if cfg.p3:
                                 pid = receipt(f'hero-choice-{idx}', lambda: max(
@@ -3530,6 +3552,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 if state.current_stage == 'stage5_region':
                     if control.use_region_refine and ext_cfg.switches.contextual_refinement and drivers.author_region_fn:
                         for idx, reg in enumerate(plan.regions):
+                            if cfg.p5 and not slots():
+                                break
                             if 'region/' + reg.id in qm.entries:
                                 periodic_review()
                                 region('region-' + reg.id, reg.id, 200 + idx)
@@ -3560,6 +3584,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 return [pid for pid in targets if pid in qm.entries and qm.entries[pid].editable
                                         and qm.entries[pid].failed_repairs < cfg.max_failed_repairs][:3]
                             for idx, pid in enumerate(receipt('proof-targets', eligible)):
+                                if cfg.p5 and not slots():
+                                    break
                                 hero(f'adaptive-proof-{idx}', pid, 300 + idx)
 
                     if control.use_quality_map_loop:
@@ -3568,11 +3594,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             if key in state.checkpoints:
                                 continue
                             if cfg.p3 and (
-                                len(state.refinement_outcomes) >= (
-                                    max(1, paired_limits.max_repair_rounds - 2)
-                                    if cfg.p5
-                                    else paired_limits.max_repair_rounds
-                                )
+                                (cfg.p5 and not slots())
+                                or len(state.refinement_outcomes) >= paired_limits.max_repair_rounds
                                 or sum(o['accepted'] for o in state.refinement_outcomes) >= paired_limits.max_candidate_commits
                             ):
                                 break
@@ -3638,43 +3661,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             )
                         write(run / 'optimization/stop-decision.json', state.stop_decision)
                     if cfg.p5 and drivers.observation_fn and 'p5-final-review-done' not in state.checkpoints:
-                        final_cap = (
-                            diagnostic(run / 'stage5/p5-final-views')
-                            if cfg.active_views
-                            else inspect_views(backend, Path(state.workspace), run / 'stage5/p5-final-views', ir, cfg)
-                        )
-                        wm0_data_fin = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
-                        prior_pre = (
-                            _load(run, state.checkpoints['p5-pre-anchor']).get('direction')
-                            if 'p5-pre-anchor' in state.checkpoints
-                            else None
-                        )
-                        fin = receipt(
-                            'p5-final-review',
-                            lambda: p5_art.review(
-                                ir,
-                                plan,
-                                final_cap,
-                                inventory,
-                                brief,
-                                wm0_data_fin,
-                                drivers.observation_fn,
-                                run / 'stage5/p5-final-review',
-                                'final_review',
-                                prior_pre,
-                                p5_optional,
-                                _resolve_lookdev(ir),
-                            ),
-                        )
+                        prior_pre = _load(run, state.checkpoints['p5-pre-anchor'])['direction']
+                        fin = direct('p5-final-review', 'final_review', prior_pre, final=True)
                         p5_families.clear()
                         p5_families.update(fin['families'])
                         state.checkpoints['p5-families'] = _store(run, p5_families)
-                        save()
                         fin_dir = p5_art.Direction.model_validate(fin['direction'])
-                        fin_rev_before = state.workspace_hash
+                        fin_rev_before = fin['revision']
+                        lighting = fin_dir.lighting and not fin_dir.lighting.keep_current
+                        craft('p5-final', fin, final=True,
+                              reserve=int(bool(fin_dir.layout)) + int(bool(lighting)))
                         if fin_dir.layout is not None and drivers.author_global_fn:
                             run_p5_scene_proposal('p5-final-layout', layout=fin_dir.layout)
-                        if fin_dir.lighting is not None:
+                        if lighting:
                             run_p5_scene_proposal('p5-final-lighting', lighting=fin_dir.lighting)
                         if state.workspace_hash != fin_rev_before and cfg.p3 and any(inventory.rules()):
                             folder = run / 'inspection/p5-final-counts'
@@ -3792,6 +3791,13 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 samples = gate.checks['blender_reopen_and_bvh']['samples']
                 write(run / 'atlas/temporal.json', samples)
                 keep_cap('atlas', final)
+                if cfg.shared_s3_baseline and cfg.p3 and not cfg.external_final:
+                    from .evidence import paired_cameras
+                    _, baseline_ir, *_ = load_and_verify_shared_s3_baseline(Path(cfg.shared_s3_baseline))
+                    fixed = backend.capture_views_and_masks(
+                        dest, run / 'atlas/fixed', ir=ir,
+                        cameras=paired_cameras(WorldIR.model_validate(baseline_ir)), interior=ir.interior)
+                    keep_cap('fixed-atlas', fixed)
                 state.checkpoints['samples'] = _store(run, samples)
                 write(run / 'completion/delivery.json', state.deliverable)
                 # Rebind visibility to the selected version, even when the last edit changed occlusion.
@@ -3858,6 +3864,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         ),
                     )
                     write(run / 'independent/verdict.json', state.independent_score)
+                if 'fixed-atlas' in state.checkpoints and not cfg.external_final:
+                    from .evidence import paired_samples
+                    fixed_cap = checked_cap('fixed-atlas')
+                    fixed_score = receipt('fixed-verdict', lambda: judge_final(
+                        drivers.independent_judge_fn, brief, fixed_cap,
+                        paired_samples(fixed_cap, samples_data),
+                        coworld_root=source_root.parents[1],
+                        deliverable_blend_sha256=blend_sha, case_sha256=case_sha,
+                        require_scene_v2=bool(cfg.case and is_paired_arm)))
+                    write(run / 'independent/fixed-verdict.json', fixed_score)
                 from .evidence import verify_final_evidence
                 view_ids, temporal_ok, isolated = verify_final_evidence(
                     run, state.checkpoints, brief, state.independent_score
@@ -3917,6 +3933,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     guidance_label = 'offline_mock' if (cfg.qwen_mock or cfg.video_mock) else 'local_weights'
 
                 paired_report = {
+                    **(dict(fixed_camera_overall=fixed_score['overall'])
+                       if 'fixed-verdict' in state.checkpoints and not cfg.external_final else {}),
                     'profile': 'p5' if cfg.p5 else (f'p4-{cfg.p4}' if cfg.p4 else paired_limits.profile_name),
                     **(dict(p5_scene_changes=p5_scene_changes, p5_optional_additions=sorted(p5_optional))
                        if cfg.p5 else {}),

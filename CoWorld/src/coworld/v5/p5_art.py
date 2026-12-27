@@ -1,6 +1,5 @@
 """Production design from observed scale, before reference synthesis and after refinement."""
 import math
-from pathlib import Path
 from typing import Literal
 
 from PIL import Image
@@ -107,6 +106,16 @@ def review(ir,plan,cap,inventory,brief,wm0,call,folder,phase,prior,optional,look
         contacts=[[r.subject,r.relation,r.target] for r in ir.spatial_relations],
         measured={k:{n:v for n,v in row['per_view'].items() if n in names and v>=64}
                   for k,row in cap.coverage.items()})
+    if phase in ('pre_check','pre_recheck'):
+        payload['review_instruction'] = (
+            'Re-evaluate the fresh post-edit renders, including the previous treatments. '
+            'Report every visible unresolved placeholder. Do not repeat resolved issues. '
+            'Propose only outstanding asset treatments, no lighting or layout. '
+            'An intentional simplified style alone is not a placeholder.')
+    elif phase == 'final_review':
+        payload['review_instruction'] = (
+            'Inspect the current whole scene. Prioritize remaining visible craft issues, '
+            'then suggest only useful, independent layout and lighting adjustments.')
     images=[cap.rgb_paths[n] for n in names]+[s['path'] for s in concepts]
     def check(direction):
         seen=set()
@@ -128,7 +137,7 @@ def review(ir,plan,cap,inventory,brief,wm0,call,folder,phase,prior,optional,look
 
 def batches(direction,families):
     work=[item for item in direction.treatments if families[item.prototype]['editable']]
-    work.sort(key=lambda t:(not t.placeholder,t.grade,-families[t.prototype]['rank']))
+    work.sort(key=lambda t:(not t.placeholder,'SABCD'.index(t.grade),-families[t.prototype]['rank']))
     return [work[i:i+3] for i in range(0,len(work),3)]
 
 
@@ -145,3 +154,17 @@ def author_packet(ir,cap,batch):
             'Do not merely change palette, subdivide a box or increase polygon counts. Respect style. '
             'S means close hero craft, A full structural detail, B recognizable construction, C economical '
             'but convincing silhouette, D minimal off-screen geometry. Implement the explicit treatments.'))
+
+def capacity(limits, outcomes, *, final=False, reserve=0):
+    """All P5 proposal paths share both ceilings. Hold slots for craft, layout and lighting."""
+    slots = min(limits.max_repair_rounds - len(outcomes),
+                limits.max_candidate_commits - sum(bool(o.get('accepted')) for o in outcomes))
+    if not final:
+        reserve = max(reserve, min(3, limits.max_repair_rounds // 3, limits.max_candidate_commits // 3))
+    return max(0, slots - reserve)
+
+
+def critical(direction, families):
+    return [t.prototype for t in direction.treatments if t.placeholder and (
+        t.grade in ('S', 'A') or families[t.prototype]['rank'] >= .22
+    )]

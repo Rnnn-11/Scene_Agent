@@ -587,3 +587,57 @@ def test_r3_p1_5_live_drivers_wire_real_diagnose_and_joint_edit_hooks(tmp_path):
         coordinator=JointTransactionCoordinator(run_dir=tmp_path / 'j_off', enabled=False),
         backend=backend,
     ) is None
+
+
+@pytest.mark.skipif(not all(shutil.which(x) for x in ('blender', 'ffmpeg', 'ffprobe')),
+                    reason='needs Blender and ffmpeg')
+def test_p5_e3_repaired_local_first_frame(tmp_path):
+    """The selected WM2 retry, including its own camera, must reach the video adapter."""
+    from coworld.workspace import canonical, digest
+
+    audits = []
+
+    def observe(stage, data, schema, images, **opts):
+        if stage == 'p5_overview_camera':
+            return schema(approved=True, summary='well framed',
+                          verdicts=[dict(name=v['name'], qualified=True) for v in data['cameras']])
+        if stage == 'p5_direct':
+            return schema(assessment='suitable')
+        if stage == 'p5_ref_audit':
+            audits.append(data['scope'])
+            ok = data['scope'] != 'hero_prototype' or audits.count('hero_prototype') > 1
+            return schema(approved=ok, craft_score=0.9 if ok else 0.1, reason='craft check')
+        if stage == 'p4_inspection_plan':
+            return schema(priority='material')
+        if stage == 'p4_inspection_review':
+            return schema(action='accept')
+        if stage == 'p4_visual_gap':
+            return opts['check'](schema(gaps=[]))
+        if stage == 'p5_video_frames':
+            return schema(indices=[0, 2], reason='distinct poses')
+        raise AssertionError(stage)
+
+    cfg = V5Config(arm='E3', p5=True, qwen_mock=True, video_backend='solar_single_gpu',
+                   video_mock=True, blender_capture_size=[128, 96], blender_capture_samples=1,
+                   max_capture_attempts=1)
+    drivers = V5Drivers(
+        plan_fn=lambda *_: (_plan(), _ir(), _style()),
+        requirements_fn=lambda ctx: {'requirements': [{'index': 0, 'rules': []}]},
+        coarse_hero_fn=lambda *_: {'hero_beacon': HERO_V1},
+        inspect_fn=lambda *_: {'hero_beacon': {'geometry': .95, 'material': .95, 'spatial': .95}},
+        author_global_fn=lambda *_: None, author_hero_fn=lambda *_: None,
+        observation_fn=observe, independent_judge_fn=_ok_judge,
+        backend_cfg={'sandbox': 'landlock', 'timeout_s': 60},
+    )
+    state = run_v5(tmp_path, PROMPT, cfg, drivers)
+    assert state['status'] == 'scored'
+    receipts = {r['request_id']: r for f in (tmp_path/'v531/reference-receipts').glob('*.json')
+                for r in [read(f)]}
+    image = receipts['rq-wm2-sched-hero_beacon']
+    video = receipts['rq-wm2-sched-video-hero_beacon']
+    target = next(Path(p) for p in image['artifact_hashes'] if p.endswith('/target.png'))
+    assert 'repair-' in target.parent.name
+    with Image.open(target) as frame:
+        rgb = frame.convert('RGB')
+        checksum = digest(canonical([list(rgb.size), digest(rgb.tobytes())]))
+    assert video['used_first_frame'] and video['input_hashes']['first_frame'] == checksum

@@ -955,6 +955,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         wm1_coverage_summary=None,
         remaining_image_budget=None,
         remaining_video_budget=None,
+        first_frame_ref=None,
+        instance_id=None,
         **_extra,
     ):
         """Decision-driven active ReferenceRequest hook for live Q2/Q3/E1-E3 runs (routed strictly via ReferenceRouter)."""
@@ -963,7 +965,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         needs_ref = bool(issues) or (score is not None and score < target_score)
         if not needs_ref:
             return None
-        node = next((n for n in ir.nodes if n.prototype_id == target_id or n.id == target_id), None)
+        node = next((n for n in ir.nodes if (n.prototype_id == target_id or n.id == target_id)
+                     and (instance_id is None or n.id == instance_id)), None)
         if node is None:
             return None
 
@@ -1033,7 +1036,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             if decision.requested_views:
                 req_views = list(decision.requested_views)
 
+        if modality != 'video' or router.policy.group != 'E3':
+            first_frame_ref = None
         req = ReferenceRequest(
+            first_frame_ref=first_frame_ref,
             request_id=f'rq-live-active-{stage.lower()}-{target_id}',
             task=node.id,
             world_revision=readiness.current_world_revision,
@@ -1054,7 +1060,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             structure_video_ref=source_image_ref if modality == 'video' else None,
             concrete_defect=', '.join(issues) if (purpose == 'WM3' and issues) else ('below_target_score' if purpose == 'WM3' else None),
             exported_conditions=(
-                ['structure_video', 'prompt']
+                ['structure_video', 'prompt'] + (['first_frame'] if first_frame_ref else [])
                 if modality == 'video'
                 else (['rgb'] if source_image_ref else [])
             ),

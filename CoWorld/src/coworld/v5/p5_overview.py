@@ -10,7 +10,7 @@ from pydantic import Field
 
 from ..backends.base import CameraSpec, CaptureBundle, build_inspection_cameras
 from ..contracts import Strict
-from ..workspace import Failure, write
+from ..workspace import Failure, read, write
 from .evidence import _apply_post_render_gate, _recompute_row
 from .inspector import verify_rendered_frame
 from .p4_views import compact
@@ -116,15 +116,23 @@ def qualify_overview_cameras(
 
     history: list[dict[str, Any]] = []
     prior_failures: list[dict[str, Any]] = []
-    qualified = call is None
+    previous = out / 'cameras.json'
+    if previous.is_file():
+        last = read(previous)
+        if not last.get('qualified'):
+            prior_failures = last.get('history', [])[-1:]
+    qualified = False
 
     if call is not None:
         scene = compact(ir)
         regions = [r.model_dump() for r in plan.regions]
-        for rnd in range(1, max(1, int(max_rounds)) + 1):
+        # Each modification must have a subsequent review, including the last one.
+        for rnd in range(1, max_rounds + 2):
             payload = {
                 'round': rnd,
-                'max_rounds': max_rounds,
+                'max_rounds': max_rounds + 1,
+                'review_only': rnd > max_rounds,
+                'validation_rule': 'Return exactly one verdict per view. Approval requires all views qualified and no updates.',
                 'brief': {k: brief[k] for k in ('prompt', 'must_have') if brief and k in brief},
                 'cameras': [c.model_dump() for c in cameras],
                 'scene': scene,
@@ -153,8 +161,27 @@ def qualify_overview_cameras(
                 'applied_updates': [],
                 'rejected_updates': [],
             }
-            if review.approved or not review.updates:
-                qualified = bool(review.approved)
+            names = {c.name for c in cameras}
+            judged = {v.name for v in review.verdicts}
+            rejected = {v.name for v in review.verdicts if not v.qualified}
+            requested = [u.name for u in review.updates]
+            coherent = (
+                names == judged and len(names) == len(review.verdicts)
+                and review.approved == (not rejected)
+                and len(requested) == len(set(requested))
+                and set(requested) <= rejected
+                and all(c.name in cap.rgb_paths and
+                    verify_rendered_frame(Path(cap.rgb_paths[c.name]), camera_name=c.name,
+                        formal=False).status not in ('capture_failure', 'scene_defect')
+                    for c in cameras if c.name not in rejected)
+            )
+            if not coherent:
+                round_rec['error'] = 'Return one consistent verdict per rendered view and update failed views only.'
+                prior_failures = [{'round': rnd, 'reason': round_rec['error']}]
+                history.append(round_rec)
+                continue
+            if review.approved or not requested or rnd > max_rounds:
+                qualified = review.approved
                 history.append(round_rec)
                 break
 

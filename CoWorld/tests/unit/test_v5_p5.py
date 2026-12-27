@@ -9,11 +9,10 @@ from PIL import Image
 from pydantic import ValidationError
 
 from coworld.backends import BlenderNativeBackend
-from coworld.backends.base import build_inspection_cameras
+from coworld.backends.base import build_inspection_cameras, CameraSpec, CaptureBundle
 from coworld.guidance import (
     QwenDaemonClient,
     ReferenceReceipt,
-    ReferenceRouter,
     run_visual_guidance,
 )
 from coworld.optimization.hero_refine import BlindABVerdict, transact
@@ -21,13 +20,13 @@ from coworld.scene_records import ScenePlan
 from coworld.v5 import V5Config, V5Drivers, p4_compare, p5_art, p5_overview, p5_refine, p5_refs, p5_scene, run_v5
 from coworld.v5.agent_decisions import LookdevAdjustment
 from coworld.v5.p4_judge import Comparison, aggregate, reasons_for, weights
-from coworld.v5.p4_review import EditReview, references
+from coworld.v5.p4_review import EditReview
 from coworld.v5.p4_views import regression
 from coworld.v5.pipeline import _resolve_paired_limits
 from coworld.v5.requirements import Inventory
 from coworld.workspace import Failure, filehash, read, write
 from coworld.world.ir import ParametricStyle, Prototype, RecursiveNode, WorldIR
-from coworld.world.lookdev import ColorManagementSpec, LookdevSnapshot, lookdev_from_intent
+from coworld.world.lookdev import LookdevSnapshot, lookdev_from_intent
 from coworld.world.style import StyleBible
 
 
@@ -340,6 +339,16 @@ def test_p5_refs_mode_audit_guards_and_first_frame(tmp_path):
     )
     assert p5_refs.preferred_first_frame(router, "block", fallback=global_img) == hero_img
     assert p5_refs.preferred_first_frame(router, "other_proto", fallback=global_img) == global_img
+    chosen = Path(res.bundle_dir)
+    rec = router.receipts[0]
+    rec.artifact_paths = [str(tmp_path / "guide"), str(chosen)]
+    rec.artifact_hashes = {str(f): filehash(f) for f in (chosen / "target.png", chosen / "guidance-result.json")}
+    assert p5_refs.preferred_first_frame(router, "block", revision="rev1") == chosen / "target.png"
+    assert p5_refs.preferred_first_frame(router, "block", revision="rev2") is None
+    assert p5_refs.preferred_first_frame(router, "block", revision="rev1", scope="region") is None
+    (chosen / "target.png").write_bytes(b"changed")
+    with pytest.raises(Failure, match="invalid reference"):
+        p5_refs.preferred_first_frame(router, "block", revision="rev1")
 
 
 def test_p5_refine_video_frames_and_ast_partial_retention(tmp_path):
@@ -698,6 +707,8 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("coworld.optimization.hero_refine.secrets.choice", lambda _: "A")
 
+    phases = []
+
     def make_drivers():
         palette = ["#c81818", "#1859c8", "#209c44", "#c89018", "#8838c8"]
         author_idx = [0]
@@ -742,6 +753,9 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
             if stage == "p5_ref_audit":
                 return schema(approved=True, craft_score=0.9, reason="clean edit")
             if stage == "p5_direct":
+                phases.append(payload["phase"])
+                if phases == ["pre_anchor", "pre_check"]:
+                    raise RuntimeError("crash after first accepted batch")
                 if payload["phase"] == "pre_anchor":
                     view = next(iter(payload["measured"]["left"]))
                     res = schema(
@@ -761,7 +775,10 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
                 else:
                     res = schema(
                         assessment="lift exposure slightly in final review",
-                        treatments=[],
+                        treatments=[p5_art.Treatment(
+                            prototype="block", instance="left", view=next(iter(payload["measured"]["left"])),
+                            grade="A", defect="insufficient contrast", design="painted stone with contrasting trim"
+                        )] if payload["phase"] == "final_review" else [],
                         lighting=LookdevAdjustment(
                             keep_current=False,
                             sun_energy=4.2,
@@ -851,7 +868,16 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
         max_capture_attempts=1,
     )
     out_p4 = run_v5(p4_run, "exhibition studio", p4_cfg, make_drivers())
-    out_p5 = run_v5(p5_run, "exhibition studio", p5_cfg, make_drivers())
+    drivers = make_drivers()
+    with pytest.raises(RuntimeError, match="crash after first accepted batch"):
+        run_v5(p5_run, "exhibition studio", p5_cfg, drivers)
+    out_p5 = run_v5(p5_run, "exhibition studio", p5_cfg, drivers, resume=True)
+    assert phases == ["pre_anchor", "pre_check", "pre_check", "final_review"]
+    assert "p5-final-batch-0" in out_p5["checkpoints"]
+    def saved(key):
+        return read(p5_run / "receipts" / (out_p5["checkpoints"][key] + ".json"))
+    assert saved("p5-pre-batch-0")["version"] != saved("p5-pre-anchor")["revision"]
+    assert saved("p5-pre-batch-0")["version"] == saved("p5-art-ready")["revision"]
 
     assert out_p4["status"] == "scored" and out_p5["status"] == "scored"
     assert (p5_run / "stage2/coarse-original/scene.blend").is_file()
@@ -870,6 +896,8 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
 
     table = p4_compare.compare([p4_run, p5_run])
     assert [r["profile"] for r in table["runs"]] == ["p4-D", "p5"]
+    assert table["runs"][1]["delta_fixed_camera"] == 0
+    assert read(p4_run/"atlas/fixed/capture-bundle.json")["cameras"] == saved("fixed-atlas")["capture"]["cameras"]
 
 
 def test_core_bounds_overview_ignores_huge_background_and_slab():
@@ -975,3 +1003,124 @@ def test_real_blender_per_track_sampling_avoids_cartesian_explosion(tmp_path):
         "shot_3_501",
     ])
 
+
+def test_overview_approval_requires_consistency(tmp_path):
+    ir, plan = _scene()
+    def capture(*args, cameras, **kw):
+        paths = {}
+        for c in cameras:
+            path = tmp_path / (c.name + ".png")
+            Image.new("RGB", (64, 64), "gray").save(path)
+            paths[c.name] = str(path)
+        return CaptureBundle(backend="blender", capture_mode="exterior", cameras=cameras,
+                             rgb_paths=paths, out_dir=str(tmp_path))
+    def call(stage, ctx, schema, images, **kw):
+        return schema(approved=True, verdicts=[dict(name="overview_main", qualified=False,
+                      issue="occluded")], summary="inconsistent")
+    try:
+        _, _, report = p5_overview.qualify_overview_cameras(
+            ir=ir, plan=plan, backend=SimpleNamespace(capture_views_and_masks=capture), ws=tmp_path,
+            out_dir=tmp_path, brief={}, call=call)
+    except Failure as exc:
+        assert exc.code in ("invalid_response", "invalid_inspection")
+        return
+    assert not report["qualified"]
+
+
+def test_splice_missing_import():
+    parent = "def draw(x): return x\ndef build(): return draw(2)\n"
+    candidate = "import math\ndef draw(x): return math.sin(x)\ndef build(): return draw(3)\n"
+    assert not p5_refine.independent_helpers(parent, candidate, ["draw"])
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="needs Blender")
+def test_previous_default_camera_reopen(tmp_path):
+    ir, plan = _scene()
+    ir.nodes.append(RecursiveNode(id="backdrop", parent="east", region="east", depth=1,
+        layer="background", accessible=False, authoring_mode="parametric", prototype_id="block",
+        base=[0,0,-5], size=[15,2,1], brief="Backdrop", checks=["grounded"]))
+    # Exact default camera returned by 64e9097 for this fixture.
+    old = CameraSpec(name="overview_main", position=[0,8.7,18.335], target=[0,1,-5])
+    b = BlenderNativeBackend(dict(sandbox="landlock", size=[128,96], samples=1, timeout_s=60))
+    ws = tmp_path / "scene"
+    from unittest.mock import patch
+    with patch("coworld.backends.blender.build_inspection_cameras", return_value=("exterior", [old])):
+        b.assemble(ir, plan, ws)
+    b._ensure(ws, ir)
+    meta = read(ws / "world-ir-meta.json")
+    assert meta["default_view"] == old.model_dump()
+    meta["default_view"]["position"][1] += 0.5
+    write(ws / "world-ir-meta.json", meta)
+    with pytest.raises(Failure, match="inconsistent scene metadata"):
+        b._ensure(ws, ir)
+
+
+def test_budget_priority_and_reservation():
+    items = [SimpleNamespace(prototype=str(i), grade=g, placeholder=True)
+             for i, g in enumerate("SAAABBB")]
+    families = {t.prototype: dict(editable=True, rank=1) for t in items}
+    batches = p5_art.batches(SimpleNamespace(treatments=items), families)
+    assert [t.grade for group in batches for t in group] == list("SAAABBB")
+    limits = _resolve_paired_limits(V5Config(arm="E3", p5=True))
+    for n, win in [(limits.max_repair_rounds, False), (limits.max_candidate_commits, True)]:
+        edits = [{"accepted": win}] * (n - 3)
+        assert not p5_art.capacity(limits, edits)
+        assert p5_art.capacity(limits, edits, final=True, reserve=2) == 1
+        assert p5_art.capacity(limits, edits, final=True) == 3
+
+
+def test_select_from_whole_video(tmp_path, monkeypatch):
+    mp4 = tmp_path / "test.mp4"
+    mp4.touch()
+    frames = []
+    for i in range(12):
+        path = tmp_path / f"f{i}.png"
+        Image.new("RGB", (16, 16), (i*20, 12, 8)).save(path)
+        frames.append(str(path))
+    monkeypatch.setattr(p5_refine, "decode_video_keyframes",
+                        lambda video, dest, max_frames: frames[:max_frames])
+    selected = p5_refine.select_video_frames(
+        {"keyframe_paths": frames[:4], "output_video": str(mp4)})
+    assert frames[-1] in selected and len(selected) == 3
+
+
+def test_last_camera_update_needs_another_vote(tmp_path):
+    ir, plan = _scene()
+    calls = []
+
+    def capture(*args, cameras, **kwargs):
+        rgb = {}
+        for c in cameras:
+            path = tmp_path / (c.name + ".png")
+            Image.new("RGB", (48, 48), "gray").save(path)
+            rgb[c.name] = str(path)
+        return CaptureBundle(backend="blender", capture_mode="exterior", cameras=cameras,
+                             rgb_paths=rgb, out_dir=str(tmp_path))
+
+    def review(stage, packet, schema, images, **kwargs):
+        calls.append(packet["review_only"])
+        return schema(approved=False, summary="main view blocked",
+                      verdicts=[dict(name=c["name"], qualified=c["name"] != "overview_main")
+                                for c in packet["cameras"]],
+                      updates=[dict(name="overview_main", position=[0, 2, 6],
+                                    target=[0, 1, 0], reason="move closer")])
+
+    _, _, report = p5_overview.qualify_overview_cameras(
+        ir=ir, plan=plan, backend=SimpleNamespace(capture_views_and_masks=capture),
+        ws=tmp_path, out_dir=tmp_path, brief={}, call=review, max_rounds=1)
+    assert calls == [False, True]
+    assert report["history"][0]["applied_updates"] == ["overview_main"]
+    assert not report["qualified"] and not report["history"][1]["applied_updates"]
+
+
+def test_fixed_motion_views_ignore_final_camera_paths():
+    from coworld.v5.evidence import paired_cameras, paired_samples
+
+    ir, _ = _scene()
+    ir.motion_graph = [dict(node_id="left", frames=[1, 40, 90], points=[[0, 0, x] for x in range(3)])]
+    cameras = paired_cameras(ir)
+    samples = [dict(frame=n, cameras={"edited": {}}, motion={"left": {}}) for n in [1, 20, 40, 90]]
+    selected = paired_samples(SimpleNamespace(cameras=cameras), samples)
+    assert [s["frame"] for s in selected] == [1, 40, 90]
+    assert all(not s["cameras"] for s in selected)
+    assert all(c.track is None for c in cameras)

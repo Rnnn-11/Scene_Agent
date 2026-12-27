@@ -95,7 +95,7 @@ def _mesh_feedback(conflicts, scene):
     return dict(counts=dict(counts), examples=examples)
 
 
-def _metadata(ir, plan):
+def _metadata(ir, plan, *, legacy_bounds=False):
     ordered = ir.validate_tree(plan)
     bound = {t['node_id'] for t in ir.motion_graph}
     if any(n.authoring_mode == 'motion_code' and n.id not in bound for n in ordered):
@@ -168,7 +168,7 @@ def _metadata(ir, plan):
         cameras=cameras,
         motion=motion,
         frames=frames,
-        default_view=build_inspection_cameras(ir)[1][0].model_dump(),
+        default_view=build_inspection_cameras(ir, legacy_bounds=legacy_bounds)[1][0].model_dump(),
     )
     if isinstance(ir.environment, dict) and 'lookdev' in ir.environment and ir.environment['lookdev']:
         snap = LookdevSnapshot.model_validate(ir.environment['lookdev'])
@@ -468,7 +468,10 @@ class BlenderNativeBackend:
         meta = read(ws / 'world-ir-meta.json')
         plan = ScenePlan.model_validate(meta['plan'])
         stored = WorldIR.model_validate(meta['ir'])
-        if meta != _metadata(stored, plan):
+        # Replay pre-core-framing workspaces byte-for-byte. Verify the full legacy
+        # metadata as well, never bypass integrity checks on an arbitrary default_view.
+        legacy = meta != _metadata(stored, plan)
+        if legacy and meta != _metadata(stored, plan, legacy_bounds=True):
             raise Failure('stale_revision', 'inconsistent scene metadata')
         scene = ir or stored
         originals = stored.prototype_map()
@@ -505,7 +508,7 @@ class BlenderNativeBackend:
             if rel not in hashes:
                 raise Failure('missing_source', rel)
             bound.append(proto.model_copy(update=dict(source_ref=rel, source_sha256=hashes[rel])))
-        requested = _metadata(scene.model_copy(update=dict(prototypes=bound)), plan)
+        requested = _metadata(scene.model_copy(update=dict(prototypes=bound)), plan, legacy_bounds=legacy)
         if meta != requested:
             meta = requested
             write(ws / 'world-ir-meta.json', meta)
