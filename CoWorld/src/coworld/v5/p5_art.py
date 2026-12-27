@@ -83,10 +83,27 @@ def review(ir,plan,cap,inventory,brief,wm0,call,folder,phase,prior,optional,look
     # Sample across tracks instead of truncating the last production camera.
     names=[names[round(i*(len(names)-1)/15)] for i in range(16)] if len(names)>16 else names
     concepts=wm0_shot_entries(wm0)
+    locked_angles=sorted((lookdev.shared_state.get('declared_sun_angles') or {}).keys())
+    protocol_locked=bool(lookdev.color_management.protocol_locked)
+    locked_fields=(['exposure'] if protocol_locked else [])+locked_angles
+    editable_fields=[
+        f for f in (
+            'sun_color_rgb','sun_energy','sun_elevation_deg','sun_azimuth_deg','sun_angle_deg',
+            'sky_mode','sky_zenith_rgba','sky_horizon_rgba','sky_strength',
+            'view_transform','exposure',
+            'atmosphere_enabled','atmosphere_density','atmosphere_color_rgb','atmosphere_horizon_haze',
+        )
+        if f not in locked_fields and (not lookdev.interior or not f.startswith('atmosphere_'))
+    ]
     payload=dict(phase=phase,brief=brief,scene=compact(ir),regions=[r.model_dump() for r in plan.regions],
         families=families, optional_additions=sorted(optional),prior=prior,views=names,
         cameras=[c.model_dump() for c in cap.cameras if c.name in names],
         concept_count=len(concepts), lookdev=lookdev.model_dump(),
+        lookdev_constraints=dict(
+            protocol_locked=protocol_locked,
+            locked_fields=locked_fields,
+            editable_fields=editable_fields,
+        ),
         contacts=[[r.subject,r.relation,r.target] for r in ir.spatial_relations],
         measured={k:{n:v for n,v in row['per_view'].items() if n in names and v>=64}
                   for k,row in cap.coverage.items()})

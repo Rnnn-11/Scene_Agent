@@ -145,7 +145,7 @@ def invariant(parent,after,touched,lighting):
     return timeline(parent)==timeline(after)
 
 
-def propose(*,ir,plan,inventory,optional,backend,ws,root,brief,author,judge,lighting,layout,lookdev,promote):
+def propose(*,ir,plan,inventory,optional,backend,ws,root,brief,author,judge,lighting,layout,lookdev,promote,overviews=None):
     out=RefinementOutcome(stage='global_refine',target_id='scene/lighting' if lighting else 'scene/layout',
                            status='reverted_gate',accepted=False,reverted=True)
     root.mkdir(parents=True,exist_ok=True)
@@ -155,7 +155,7 @@ def propose(*,ir,plan,inventory,optional,backend,ws,root,brief,author,judge,ligh
     base=backend.validate_gates(ws,root/'parent-check',ir=ir)
     if not base.passed:
         raise Failure('invalid_parent',str(base.errors))
-    cameras=regression(ir)
+    cameras=regression(ir,overviews=overviews)
     before=backend.capture_views_and_masks(ws,root/'before',ir=ir,cameras=cameras)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         target=Path(tmp)/'scene'

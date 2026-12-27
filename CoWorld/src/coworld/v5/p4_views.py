@@ -58,9 +58,13 @@ def compact(ir, ids=None):
     }
 
 
-def regression(ir):
+def regression(ir, *, overviews=None):
     """Overview plus chronological start, middle and end poses from authored tracks."""
-    cameras = build_inspection_cameras(ir, interior=ir.interior)[1][:4]
+    cameras = (
+        [c.model_copy(deep=True) for c in overviews]
+        if overviews
+        else build_inspection_cameras(ir, interior=ir.interior)[1][:4]
+    )
     for i, track in enumerate(ir.camera_graph[:4]):
         frames = track.get("frames") or [
             1 + i * 24 for i in range(len(track["points"]))
@@ -165,14 +169,14 @@ def observe(backend, ws, folder, ir, call, brief, *, persistent=False, **kwargs)
     return _observe(backend, ws, folder, ir, call, brief, **kwargs)
 
 
-def _observe(backend, ws, folder, ir, call, brief, *, seed=None, focus=(), local=False):
+def _observe(backend, ws, folder, ir, call, brief, *, seed=None, focus=(), local=False, overviews=None):
     """One planning call, one review, one optional reshoot. Fixed views cannot be removed."""
     folder = Path(folder)
     cap = (
         seed.model_copy(deep=True)
         if seed is not None
         else backend.capture_views_and_masks(
-            ws, folder / "fixed", ir=ir, cameras=regression(ir)
+            ws, folder / "fixed", ir=ir, cameras=regression(ir, overviews=overviews)
         )
     )
     checks = []

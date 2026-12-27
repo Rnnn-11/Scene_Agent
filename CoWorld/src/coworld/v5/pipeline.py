@@ -1375,7 +1375,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 ).validate_ids(ctx).model_dump()
             return requirements.Inventory.model_validate(receipt('inventory-' + digest(canonical(ctx)), extract))
 
-        from . import p4_views, p4_quality, p4_review, p5_art, p5_refs, p5_scene
+        from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene
         from .agent_decisions import LookdevAdjustment
         risks = {}
         p5_optional: set[str] = (
@@ -1397,6 +1397,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             list(_load(run, state.checkpoints['p5-scene-changes']))
             if 'p5-scene-changes' in state.checkpoints
             else []
+        )
+        p5_overviews: list[CameraSpec] | None = (
+            [
+                CameraSpec.model_validate(c)
+                for c in _load(run, state.checkpoints['p5-overview-cameras']).get('cameras', [])
+            ]
+            if 'p5-overview-cameras' in state.checkpoints
+            else None
         )
 
         def promote_p5_scene(target_ws: Path, trial: WorldIR, *, layout=None, lighting=None):
@@ -1448,6 +1456,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 promote=lambda target_ws, trial: promote_p5_scene(
                     target_ws, trial, layout=layout, lighting=lighting
                 ),
+                overviews=p5_overviews,
             )
             outcome = result.model_dump()
             if cfg.p3:
@@ -1650,12 +1659,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     seed = checked_cap(fixed)
                 else:
                     seed = backend.capture_views_and_masks(
-                        Path(state.workspace), folder / 'fixed', ir=ir, cameras=p4_views.regression(ir))
+                        Path(state.workspace),
+                        folder / 'fixed',
+                        ir=ir,
+                        cameras=p4_views.regression(ir, overviews=p5_overviews),
+                    )
                     keep_cap(fixed, seed)
                     save()
             cap, _ = p4_views.observe(
                 backend, Path(state.workspace), folder, ir, drivers.observation_fn, brief,
-                seed=seed, focus=focus, persistent=incremental)
+                seed=seed, focus=focus, persistent=incremental, overviews=p5_overviews)
             return cap
 
         def refresh(cap, key, *, focus=()):
@@ -2587,13 +2600,41 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         if 'coarse-original' not in state.checkpoints:
                             keep_cap('coarse-original', coarse)
                             save()
+                        ov_report = receipt(
+                            'p5-overview-cameras',
+                            lambda: p5_overview.qualify_overview_cameras(
+                                ir=ir,
+                                plan=plan,
+                                backend=backend,
+                                ws=Path(state.workspace),
+                                out_dir=run / 'stage3/p5-overview',
+                                brief=brief,
+                                call=drivers.observation_fn,
+                                max_rounds=3,
+                            )[2],
+                        )
+                        p5_overviews = [
+                            CameraSpec.model_validate(c) for c in ov_report.get('cameras', [])
+                        ] or None
+                        if 'p5-pre-anchor-views' in state.checkpoints:
+                            pre_cap = checked_cap('p5-pre-anchor-views')
+                        else:
+                            pre_cap = backend.capture_views_and_masks(
+                                Path(state.workspace),
+                                run / 'stage3/p5-pre-anchor-views',
+                                ir=ir,
+                                cameras=p4_views.regression(ir, overviews=p5_overviews),
+                                interior=ir.interior,
+                            )
+                            keep_cap('p5-pre-anchor-views', pre_cap)
+                            save()
                         wm0_data_pre = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
                         pre = receipt(
                             'p5-pre-anchor',
                             lambda: p5_art.review(
                                 ir,
                                 plan,
-                                coarse,
+                                pre_cap,
                                 inventory,
                                 brief,
                                 wm0_data_pre,
@@ -2616,10 +2657,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         save()
                         pre_dir = p5_art.Direction.model_validate(pre['direction'])
                         pre_rev_before = state.workspace_hash
+                        pre_cap_rev = state.workspace_hash
                         if pre_dir.layout is not None and drivers.author_global_fn:
                             run_p5_scene_proposal('p5-pre-layout', layout=pre_dir.layout)
                         if drivers.author_global_fn:
-                            for b_idx, batch in enumerate(p5_art.batches(pre_dir, pre['families'])[:2]):
+                            pre_batches = p5_art.batches(pre_dir, pre['families'])[:2]
+                            for b_idx, batch in enumerate(pre_batches):
                                 allowed = {
                                     state.prototype_refs[t.prototype]['source_ref']
                                     for t in batch
@@ -2628,39 +2671,41 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 }
                                 if not allowed:
                                     continue
-                                pkt = p5_art.author_packet(ir, coarse, batch)
+                                if state.workspace_hash != pre_cap_rev:
+                                    pre_cap = backend.capture_views_and_masks(
+                                        Path(state.workspace),
+                                        run / f'stage3/p5-pre-batch-{b_idx}-before',
+                                        ir=ir,
+                                        cameras=p4_views.regression(ir, overviews=p5_overviews),
+                                        interior=ir.interior,
+                                    )
+                                    pre_cap_rev = state.workspace_hash
+                                pkt = p5_art.author_packet(ir, pre_cap, batch)
                                 edit(
                                     f'p5-pre-batch-{b_idx}',
                                     transact,
                                     stage='global_refine',
                                     target='p5_pre_anchor',
-                                    before=coarse,
+                                    before=pre_cap,
                                     allowed=allowed,
                                     author=drivers.author_global_fn,
                                     packet=pkt,
                                     tier='code_only',
                                 )
-                                if state.refinement_outcomes and state.refinement_outcomes[-1].get('accepted'):
-                                    coarse = backend.capture_views_and_masks(
-                                        Path(state.workspace),
-                                        run / f'stage3/p5-pre-batch-{b_idx}-after',
-                                        ir=ir,
-                                        cameras=coarse.cameras,
-                                        interior=ir.interior,
-                                    )
                         if state.workspace_hash != pre_rev_before:
                             if 'p5-pre-anchor-coarse' in state.checkpoints:
-                                coarse = checked_cap('p5-pre-anchor-coarse')
+                                pre_cap = checked_cap('p5-pre-anchor-coarse')
                             else:
-                                coarse = backend.capture_views_and_masks(
+                                pre_cap = backend.capture_views_and_masks(
                                     Path(state.workspace),
                                     run / 'stage3/p5-pre-anchor-coarse',
                                     ir=ir,
-                                    cameras=coarse.cameras,
+                                    cameras=p4_views.regression(ir, overviews=p5_overviews),
                                     interior=ir.interior,
                                 )
-                                keep_cap('p5-pre-anchor-coarse', coarse)
+                                keep_cap('p5-pre-anchor-coarse', pre_cap)
                                 save()
+                        coarse = pre_cap
                     main = coarse.cameras[0].name
                     run_wm1 = (
                         control.use_wm1 and exp_policy.query_policy in ('scheduled', 'hybrid')
@@ -2850,7 +2895,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     Path(state.workspace),
                                     run / 'stage3/global-before',
                                     ir=ir,
-                                    **({'cameras': p4_views.regression(ir)} if cfg.active_views else {}),
+                                    **(
+                                        {'cameras': p4_views.regression(ir, overviews=p5_overviews)}
+                                        if cfg.active_views
+                                        else {}
+                                    ),
                                     interior=ir.interior,
                                 )
                                 keep_cap('global-before', coarse)
@@ -3720,7 +3769,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if ext_cfg.switches.active_exploration
                     else cfg.model_copy(update={'max_capture_attempts': 0})
                 )
-                final = inspect_views(backend, dest, run / 'atlas', ir, atlas_cfg)
+                final = inspect_views(
+                    backend, dest, run / 'atlas', ir, atlas_cfg, overview_cameras=p5_overviews
+                )
                 if cfg.p3:
                     requirements.supplement(backend, dest, run / 'atlas/groups', ir, inventory, final)
                     if cfg.active_views:

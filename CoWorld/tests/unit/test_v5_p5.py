@@ -9,6 +9,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from coworld.backends import BlenderNativeBackend
+from coworld.backends.base import build_inspection_cameras
 from coworld.guidance import (
     QwenDaemonClient,
     ReferenceReceipt,
@@ -17,7 +18,7 @@ from coworld.guidance import (
 )
 from coworld.optimization.hero_refine import BlindABVerdict, transact
 from coworld.scene_records import ScenePlan
-from coworld.v5 import V5Config, V5Drivers, p4_compare, p5_art, p5_refine, p5_refs, p5_scene, run_v5
+from coworld.v5 import V5Config, V5Drivers, p4_compare, p5_art, p5_overview, p5_refine, p5_refs, p5_scene, run_v5
 from coworld.v5.agent_decisions import LookdevAdjustment
 from coworld.v5.p4_judge import Comparison, aggregate, reasons_for, weights
 from coworld.v5.p4_review import EditReview, references
@@ -773,6 +774,34 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
                 return schema(indices=[0], reason="best frame")
             if stage == "p5_partial":
                 return schema(retain=[], reason="none")
+            if stage == "p5_overview_camera":
+                if payload["round"] == 1:
+                    return schema(
+                        approved=False,
+                        verdicts=[
+                            p5_overview.ViewVerdict(name=c["name"], qualified=(c["name"] != "overview_main"))
+                            for c in payload["cameras"]
+                        ],
+                        updates=[
+                            p5_overview.OverviewCameraUpdate(
+                                name="overview_main",
+                                position=[0.0, 2.4, 7.2],
+                                target=[0.0, 0.5, 0.0],
+                                fov=52.0,
+                                reason="bring establishing view closer to plinths",
+                            )
+                        ],
+                        summary="tighten overview_main framing",
+                    )
+                return schema(
+                    approved=True,
+                    verdicts=[
+                        p5_overview.ViewVerdict(name=c["name"], qualified=True)
+                        for c in payload["cameras"]
+                    ],
+                    updates=[],
+                    summary="all overview cameras qualified",
+                )
             raise AssertionError(stage)
 
         return V5Drivers(
@@ -826,8 +855,14 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
 
     assert out_p4["status"] == "scored" and out_p5["status"] == "scored"
     assert (p5_run / "stage2/coarse-original/scene.blend").is_file()
+    assert (p5_run / "stage3/p5-overview/cameras.json").is_file()
     assert (p5_run / "stage3/p5-pre-anchor/direction.json").is_file()
     assert (p5_run / "stage5/p5-final-review/direction.json").is_file()
+    ov_data = read(p5_run / "stage3/p5-overview/cameras.json")
+    assert ov_data["qualified"] and ov_data["rounds"] == 2
+    atlas_bundle = read(p5_run / "atlas/capture-bundle.json")
+    atlas_main = next(c for c in atlas_bundle["cameras"] if c["name"] == "overview_main")
+    assert atlas_main["position"] == pytest.approx([0.0, 2.4, 7.2])
     scene_changes = read(p5_run / "v531/p5-scene-changes.json")
     assert any(c["kind"] == "lighting" and c["accepted"] for c in scene_changes)
     rep_p5 = read(p5_run / "experiment-report.json")
@@ -835,3 +870,108 @@ def test_real_blender_p5_matched_with_p4_d_end_to_end(tmp_path, monkeypatch):
 
     table = p4_compare.compare([p4_run, p5_run])
     assert [r["profile"] for r in table["runs"]] == ["p4-D", "p5"]
+
+
+def test_core_bounds_overview_ignores_huge_background_and_slab():
+    ir, _ = _scene()
+    ir.prototypes.append(
+        Prototype(
+            id="hills",
+            authoring_mode="parametric",
+            category="terrain",
+            brief="Distant hills",
+            checks=["grounded"],
+            parametric=ParametricStyle(archetype="prop_solid"),
+        )
+    )
+    ir.nodes.append(
+        RecursiveNode(
+            id="outer_hills",
+            parent="east",
+            region="east",
+            depth=1,
+            layer="background",
+            accessible=False,
+            authoring_mode="parametric",
+            prototype_id="hills",
+            base=[0.0, 0.0, 0.0],
+            size=[300.0, 12.0, 300.0],
+            brief="Outer hills",
+            checks=["grounded"],
+        )
+    )
+    ir.nodes.append(
+        RecursiveNode(
+            id="long_slab",
+            parent="east",
+            region="east",
+            depth=1,
+            layer="core",
+            accessible=False,
+            authoring_mode="parametric",
+            prototype_id="block",
+            base=[0.0, 0.0, 0.0],
+            size=[100.0, 0.5, 100.0],
+            brief="Flat base slab",
+            checks=["grounded"],
+        )
+    )
+    _, cams = build_inspection_cameras(ir, interior=False)
+    main = cams[0]
+    # Must stay anchored near the core plinths (~8m away), NOT 250m+ out in orbit.
+    assert abs(main.position[2]) < 20.0 and main.position[1] < 12.0
+
+
+def test_p5_lookdev_constraints_exposed_to_director(tmp_path):
+    ir, plan = _scene()
+    img = tmp_path / "v0.png"
+    Image.new("RGB", (64, 64), (100, 100, 100)).save(img)
+    cap = SimpleNamespace(
+        cameras=[SimpleNamespace(name="v0", track=0, model_dump=lambda: {"name": "v0", "track": 0})],
+        rgb_paths={"v0": str(img)},
+        coverage={"left": {"per_view": {"v0": 1000}}, "right": {"per_view": {"v0": 800}}},
+    )
+    inv = Inventory(requirements=[{"index": 0, "rules": []}])
+    ld = lookdev_from_intent("exhibition studio", interior=False)
+    ld = ld.model_copy(
+        update={
+            "color_management": ld.color_management.model_copy(update={"protocol_locked": True}),
+            "shared_state": {"declared_sun_angles": {"sun_elevation_deg": 20.0}},
+        }
+    )
+    seen = {}
+
+    def cap_call(stage, payload, schema, images, check=None):
+        seen.update(payload["lookdev_constraints"])
+        res = schema(assessment="ok", treatments=[])
+        return check(res) if check else res
+
+    p5_art.review(ir, plan, cap, inv, {}, None, cap_call, tmp_path / "dir", "final_review", None, set(), ld)
+    assert seen["protocol_locked"] is True
+    assert "exposure" in seen["locked_fields"] and "sun_elevation_deg" in seen["locked_fields"]
+    assert "exposure" not in seen["editable_fields"] and "sun_elevation_deg" not in seen["editable_fields"]
+    assert "sun_energy" in seen["editable_fields"] and "sky_strength" in seen["editable_fields"]
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="needs Blender")
+def test_real_blender_per_track_sampling_avoids_cartesian_explosion(tmp_path):
+    ir, plan = _scene()
+    ir.camera_graph = [
+        {"points": [[0.0, 2.0, 7.0], [0.0, 2.5, 5.5]], "target": [0.0, 0.5, 0.0], "frames": [1, 121]},
+        {"points": [[4.0, 2.0, 6.0]], "target": [0.0, 0.5, 0.0], "frames": [1]},
+        {"points": [[-4.0, 2.0, 6.0], [-4.0, 2.5, 5.0]], "target": [0.0, 0.5, 0.0], "frames": [501, 641]},
+        {"points": [[0.0, 2.0, -7.0]], "target": [0.0, 0.5, 0.0], "frames": [501]},
+    ]
+    b = BlenderNativeBackend({"sandbox": "landlock", "size": [128, 96], "samples": 1, "timeout_s": 60})
+    ws = tmp_path / "ws"
+    b.assemble(ir, plan, ws)
+    cap = b.capture_views_and_masks(ws, tmp_path / "cap", ir=ir)
+    shot_names = sorted(c.name for c in cap.cameras if c.name.startswith("shot_"))
+    # Track 0: [1, 61, 121]; Track 1 (static): [1]; Track 2: [501, 571, 641]; Track 3 (static): [501] -> 8 shots (not 4*7=28!).
+    assert shot_names == sorted([
+        "shot_0_1", "shot_0_61", "shot_0_121",
+        "shot_1_1",
+        "shot_2_501", "shot_2_571", "shot_2_641",
+        "shot_3_501",
+    ])
+

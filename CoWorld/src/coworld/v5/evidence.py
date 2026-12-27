@@ -72,7 +72,9 @@ def _apply_post_render_gate(cap, *, post_checks: list[dict], dark_scene_expected
     return invalid_auto_views
 
 
-def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float = 0.10):
+def inspect_views(
+    backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float = 0.10, overview_cameras=None
+):
     def capture(folder, **kwargs):
         for attempt in range(cfg.max_capture_attempts + 1):
             dest = folder if not attempt else folder / f'recapture-{attempt}'
@@ -89,7 +91,10 @@ def inspect_views(backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float
                 write(dest / 'capture-error.json', {'reason': exc.code, 'detail': str(exc)})
 
     post_checks: list[dict] = []
-    cap = capture(out, interior=ir.interior)
+    cap_kw: dict = {'interior': ir.interior}
+    if overview_cameras is not None and 'overview_cameras' in py_inspect.signature(backend.capture_views_and_masks).parameters:
+        cap_kw['overview_cameras'] = overview_cameras
+    cap = capture(out, **cap_kw)
     _apply_post_render_gate(cap, post_checks=post_checks)
     width, height = cfg.blender_capture_size
     total = width * height * len(cap.cameras)

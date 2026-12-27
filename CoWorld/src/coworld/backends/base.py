@@ -160,17 +160,21 @@ def build_inspection_cameras(
             )
         ]
 
-    def limits(axis):
+    def limits(nodes, axis):
         return [
             n.base[axis] + side * max(n.effective_size()[0], n.effective_size()[2]) / 2
-            for n in leaves
+            for n in nodes
             for side in (-1, 1)
         ]
 
-    xs = limits(0)
-    ys = [n.base[1] + n.effective_size()[1] for n in leaves]
-    y_mins = [n.base[1] for n in leaves]
-    zs = limits(2)
+    # Exclude oversized outer background/terrain shells when framing exterior overviews so
+    # distant hills or horizon skirts do not push overview cameras hundreds of metres away.
+    non_bg = [n for n in leaves if n.layer != 'background']
+    frame_leaves = non_bg or leaves
+    xs = limits(frame_leaves, 0)
+    ys = [n.base[1] + n.effective_size()[1] for n in frame_leaves]
+    y_mins = [n.base[1] for n in frame_leaves]
+    zs = limits(frame_leaves, 2)
     cx = (min(xs) + max(xs)) / 2.0
     cz = (min(zs) + max(zs)) / 2.0
     cy = (min(y_mins) + max(ys)) / 2.0
@@ -196,6 +200,25 @@ def build_inspection_cameras(
                 )
             )
         return 'interior_ring', cams
+
+    # If a wide thin ground/water slab dominates `frame_leaves` while taller vertical structures
+    # define the focal district, anchor framing to the focal structures so the town isn't tiny.
+    focal_leaves = [
+        n
+        for n in frame_leaves
+        if max(n.effective_size()[0], n.effective_size()[2]) / max(n.effective_size()[1], 0.1) < 12.0
+    ]
+    if focal_leaves and len(focal_leaves) < len(frame_leaves):
+        fxs, fzs = limits(focal_leaves, 0), limits(focal_leaves, 2)
+        fys = [n.base[1] + n.effective_size()[1] for n in focal_leaves]
+        fy_mins = [n.base[1] for n in focal_leaves]
+        focal_radius = max(3.0, math.hypot(max(fxs) - min(fxs), max(fzs) - min(fzs)) * 0.5)
+        if focal_radius < radius * 0.85:
+            cx = (min(fxs) + max(fxs)) / 2.0
+            cz = (min(fzs) + max(fzs)) / 2.0
+            cy = (min(fy_mins) + max(fys)) / 2.0
+            radius = focal_radius
+            ys, y_mins = fys, fy_mins
 
     dist = max(8.0, radius * 2.2, (max(ys) - min(y_mins)) * 1.65)
     elev = max(max(ys) + 1.0, cy + dist * 0.33)

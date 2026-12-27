@@ -687,6 +687,7 @@ class BlenderNativeBackend:
         denoise: bool = False,
         subframes: dict[str, float] | None = None,
         parallel: bool = True,
+        overview_cameras: list[CameraSpec] | None = None,
     ):
         ws, out = Path(workspace), Path(out_dir).resolve()
         self._require_blender()
@@ -695,18 +696,36 @@ class BlenderNativeBackend:
         meta = self._ensure(ws, ir)
         ir = ir or WorldIR.model_validate(meta['ir'])
         mode, default = build_inspection_cameras(ir, interior=interior, hero_target=hero_target)
-        cams = list(default if cameras is None else cameras)
+        base_default = (
+            [c.model_copy(deep=True) for c in overview_cameras]
+            if (overview_cameras and not hero_target)
+            else default
+        )
+        cams = list(base_default if cameras is None else cameras)
         if cameras is None and not hero_target:
+            motion_frames = sorted({f for t in meta['motion'] for f in t['frames']})
             for idx, t in enumerate(meta['cameras'] or ([{}] if meta['motion'] else [])):
-                for frame in meta['frames']:
+                t_frames = sorted(set(t.get('frames') or []))
+                if not t_frames:
+                    sample_frames = list(meta['frames'])
+                elif len(t.get('points') or []) > 1:
+                    mids = [(a + b) // 2 for a, b in zip(t_frames, t_frames[1:])]
+                    in_range_motion = [f for f in motion_frames if t_frames[0] <= f <= t_frames[-1]]
+                    sample_frames = sorted(set(t_frames + mids + in_range_motion))
+                elif motion_frames:
+                    m_pick = [motion_frames[0], motion_frames[len(motion_frames) // 2], motion_frames[-1]]
+                    sample_frames = sorted({t_frames[0], *m_pick})
+                else:
+                    sample_frames = [t_frames[0]]
+                for frame in sample_frames:
                     cams.append(
                         CameraSpec(
                             name=f'shot_{idx}_{frame}',
                             frame=frame,
                             track=idx if t else None,
-                            position=t['points'][0] if t else default[0].position,
-                            target=t.get('target', default[0].target),
-                            fov=t.get('fov', default[0].fov),
+                            position=t['points'][0] if t else base_default[0].position,
+                            target=t.get('target', base_default[0].target),
+                            fov=t.get('fov', base_default[0].fov),
                         )
                     )
         if hero_target and not any(

@@ -10,4 +10,4 @@ For `layout` (optional — return null unless clearly needed):
 - You may `add` free optional dressing in fresh families on valid supports, `place` movable secondary/background instances, `split` a proper subset of one shared family into a distinct variant family, or `remove` ONLY IDs listed in `optional_additions`. Never touch required count targets, contacts, motion tracks, or cameras.
 
 For `lighting` (optional — return null during `pre_anchor` unless readability is broken; use during `final_review` for holistic atmosphere, sky, sun angle/energy, color/exposure polish):
-- Respect `protocol_locked` and the scene brief's lighting mood. Output data only.
+- Inspect `lookdev_constraints`: ONLY adjust fields listed in `editable_fields`, and NEVER propose changes solely to `locked_fields` (locked fields are ignored by policy). Respect `protocol_locked` and the scene brief's lighting mood. Output data only.
