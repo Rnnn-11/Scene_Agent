@@ -149,8 +149,8 @@ def check_input(stage, payload):
 
 
 _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
-_AUX_DESIGN_STAGES = frozenset({'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
-_AUX_REVIEW_STAGES = frozenset({'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
+_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
+_AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
 
 
 def _effective_effort(stage: str, configured: str, *, judge: bool = False) -> str:
@@ -255,6 +255,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             ctx_copy['visual_attachments'] = rebuilt
                         for attempt in ctx_copy.get('prior_feedback', []):
                             attempt['views'] = {k: _remap_ref(v) for k, v in attempt['views'].items()}
+                        for ref in ctx_copy.get('reference_selection', []):
+                            ref['path'] = _remap_ref(ref['path'])
+                        trial = ctx_copy.get('visual_retry')
+                        if trial:
+                            trial['views'] = {k: _remap_ref(v) for k,v in trial['views'].items()}
                         if isinstance(ctx_copy.get('qwen_reference'), dict):
                             qref = ctx_copy['qwen_reference']
                             if 'target_image' in qref:
@@ -590,10 +595,19 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     raise Failure('bad_source', str(exc)) from exc
             return out.files
 
+        if getattr(cfg, 'p4', None) == 'D':
+            context = dict(context, craft_instruction=(
+                'Separate structure, interfaces, surface details and materials into small helpers. '
+                'Use deterministic instance_spec id variations where allowed. Preserve frozen '
+                'contact faces, animation, occupancy, lighting and world boundaries. Use named '
+                'visual gaps and authorized paths. Never change requirements to improve framing.'))
         return call(
             'v5_build',
             dict(
-                context, allowed_paths=sorted(allowed), kit=PARAMETRIC_KIT_PY, require_all=required
+                context, allowed_paths=sorted(allowed), require_all=required,
+                **({} if getattr(cfg, 'p4', None) == 'D' and context.get('sources')
+                   and all('parametric' not in src for src in context['sources'].values())
+                   else dict(kit=PARAMETRIC_KIT_PY))
             ),
             Modules,
             images,
@@ -650,7 +664,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         if not names:
             raise Failure('invalid_capture', 'inspection requires real renders')
         requirements = read(run / 'case.json').get('must_have', [])
-        scene = ir.model_dump()
+        from . import p4_quality, p4_views
+        active = getattr(cfg, 'active_views', False)
+        subjects = set(cap['subject_ids']) if 'subject_ids' in cap else None
+        scene = p4_views.compact(ir, subjects) if active else ir.model_dump()
 
         def validate(out):
             valid = (
@@ -664,7 +681,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
         batches = []
         # At most eight 3x3 sheets per request. Preserve every original view.
-        count = (len(names) + 71) // 72
+        batch_size = 12 if active else 72
+        count = (len(names) + batch_size - 1) // batch_size
         width = (len(names) + count - 1) // count
         for start in range(0, len(names), width):
             group = names[start : start + width]
@@ -678,6 +696,15 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             print(
                 f'[V5] inspection views {start + 1}-{start + len(group)}/{len(names)}', flush=True
             )
+            if active:
+                if subjects is not None:
+                    payload['coverage'] = {k:v for k,v in payload['coverage'].items() if k in subjects}
+                payload['cameras'] = [c for c in cap['cameras'] if c['name'] in group]
+                payload['temporal'] = {k: cap['temporal'].get(k) for k in group}
+                batches.append(call('p4_inspect', payload, p4_quality.Inspection,
+                                    [views[name] for name in group],
+                                    check=lambda out: p4_quality.measured(ir, cap, group, validate(out))))
+                continue
             batches.append(
                 call(
                     'v5_inspect',
@@ -687,6 +714,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     check=validate,
                 )
             )
+        if active:
+            return {k: p4_quality.combine([b[k] for b in batches if k in b])
+                    for k in sorted({k for b in batches for k in b})}
         return merge_inspections(batches)
 
     def author(packet, ws):
@@ -733,7 +763,24 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 prior.append(dict(attempt, views=refs))
             payload['prior_feedback'] = prior
 
-        if packet.get('qwen_reference'):
+        if packet.get('visual_retry'):
+            trial = packet['visual_retry']
+            values = {}
+            for label, item in trial['views'].items():
+                if filehash(item['path']) != item['sha256']:
+                    raise Failure('stale_revision', 'candidate feedback changed')
+                values[label] = 'attachment_' + str(_attach('candidate_' + label, item['path']))
+            payload['visual_retry'] = dict(trial, views=values)
+        if packet.get('reference_selection'):
+            payload.pop('qwen_reference', None)
+            payload.pop('video_reference', None)
+            payload['reference_selection'] = []
+            for entry in packet['reference_selection']:
+                if filehash(entry['path']) != entry['sha256']:
+                    raise Failure('stale_revision', 'selected reference changed')
+                idx = _attach(entry['role'], entry['path'])
+                payload['reference_selection'].append(dict(entry, path=f'attachment_{idx}'))
+        elif packet.get('qwen_reference'):
             ref = packet['qwen_reference']
             q_idx = _attach('qwen_reference', ref.get('target_image'))
             payload['qwen_reference'] = dict(
@@ -741,7 +788,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 target_image=f'attachment_{q_idx}' if q_idx is not None else ref.get('target_image'),
             )
 
-        if packet.get('video_reference'):
+        if packet.get('video_reference') and not packet.get('reference_selection'):
             vref = packet['video_reference']
             v_indices: list[str] = []
             p_idx = _attach('video_reference:preview', vref.get('preview_frame_png'))
@@ -771,13 +818,45 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload['visual_attachments'] = [
             {'role': a['role'], 'index': a['index']} for a in attachments_meta
         ]
-        _record_visual_consumption(run, stage='v5_build', attachments=attachments_meta)
-        for path, source in modules(payload, allowed, images).items():
+        if getattr(cfg, 'p4', None) == 'D':
+            for duplicate in ('current_source', 'whitebox_constraints', 'spatial_relations'):
+                payload.pop(duplicate, None)
+        if not getattr(cfg, 'p4', None):
+            _record_visual_consumption(run, stage='v5_build', attachments=attachments_meta)
+        updates = modules(payload, allowed, images)
+        if getattr(cfg, 'p4', None):
+            _record_visual_consumption(run, stage='v5_build', attachments=attachments_meta)
+        for path, source in updates.items():
             (ws / path).write_text(source)
+        if getattr(cfg, 'p4', None):
+            return [a['sha256'] for a in attachments_meta]
 
     def compare(a, b, meta):
         if not a or list(a) != list(b):
             raise Failure('invalid_capture', 'A/B view keys must match in order')
+
+        if 'weights' in meta:
+            from .p4_judge import Comparison, aggregate, assessable_motion
+            keys = list(a)
+            rows = []
+            for start in range(0, len(keys), 8):
+                group = keys[start:start + 8]
+                frames = meta.get('frames', [])[start:start+8]
+                sequences = meta.get('sequences', [])[start:start+8]
+                motion = assessable_motion(frames, sequences)
+
+                def validate(row):
+                    if [pair.view for pair in row.pairs] != group:
+                        raise Failure('invalid_score', 'missing or reordered pairs')
+                    for i, pair in enumerate(row.pairs):
+                        if i not in motion:
+                            pair.A.motion = pair.B.motion = None
+                    return row
+                rows.append(call('p4_compare', dict(A=group, B=group, weights=meta['weights'],
+                                                   frames=frames, sequences=sequences),
+                                 Comparison, [views[k] for views in (a, b) for k in group],
+                                 check=validate, judge=True))
+            return aggregate(rows, keys, meta['weights'])
 
         def compare_group(keys):
             return call(
@@ -838,6 +917,12 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 stage='v5_lookdev',
                 attachments=[{'role': f's3_coarse:{i}', 'index': i, 'path': str(p)} for i, p in enumerate(imgs)],
             )
+        if getattr(cfg, 'p4', None) == 'D':
+            ctx['environment_review'] = (
+                'Use the actual wide and authored views to evaluate sky-ground transitions, '
+                'scale cues and layered depth. Preserve brief lighting and temporal readability. '
+                'Where supported adjust atmosphere, exposure and sky before lighting is locked. '
+                'Do not use haze to conceal geometry or mask missing subjects.')
         adj = call('v5_lookdev', ctx, LookdevAdjustment, images=imgs, once=True)
         updated = apply_lookdev_adjustment(trial, adj)
         write(
@@ -882,6 +967,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         if node is None:
             return None
 
+        allow_video = bool(router.policy.allow_video)
+        if getattr(cfg, 'p4', None) == 'D' and remaining_video_budget == 0:
+            allow_video = False
+            if not router.policy.allow_image:
+                return None
         purpose = 'WM3' if stage == 'S10' else 'WM2'
         default_modality = 'video' if (router.policy.allow_video and not router.policy.allow_image) else 'image'
         question = f'Resolve visual & material defects on {target_id}: {", ".join(issues) or "below target quality"}'
@@ -898,7 +988,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 score=score,
                 target_score=target_score,
                 allow_image=bool(router.policy.allow_image),
-                allow_video=bool(router.policy.allow_video),
+                allow_video=allow_video,
                 remaining_image_budget=remaining_image_budget,
                 remaining_video_budget=remaining_video_budget,
                 wm1_coverage_summary=wm1_coverage_summary,
@@ -914,7 +1004,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
             modality = resolve_active_query_modality(
                 decision,
                 allow_image=bool(router.policy.allow_image),
-                allow_video=bool(router.policy.allow_video),
+                allow_video=allow_video,
             )
             log_path = run / 'v531/active-query-decisions.jsonl'
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1317,6 +1407,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         author_hero_fn=author,
         author_region_fn=author,
         author_boundary_fn=author,
+        observation_fn=call,
         inspect_fn=inspect,
         ab_judge_fn=compare,
         independent_judge_fn=final,

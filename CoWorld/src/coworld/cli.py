@@ -63,6 +63,8 @@ def parser():
     gen.add_argument("--extension", choices=("Q3_WM0", "W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7", "H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"), default=None, help="Tier-2 extension profile (strictly reported separately from Tier-1 main table).")
     gen.add_argument("--enable-diagnosis", action="store_true", help="Enable Wave 3 gated counterfactual diagnosis (Tier-2 extension).")
     gen.add_argument("--enable-joint-tx", action="store_true", help="Enable Wave 3 multi-object joint transactions (Tier-2 extension).")
+    gen.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
+                      help='P4 A active views, B graded review, C both, D both with incremental review')
     gen.add_argument("--p3", action="store_true", help="Use bounded P3 feedback, quantity evidence and blind swap audits.")
     gen.add_argument("--enable-wm0", "--wm0", action="store_true", help="Enable dynamic multi-shot FLUX.1-dev WM0 concept ideation before planning.")
     gen.add_argument("--flux-weights", help="Path to local FLUX.1-dev checkpoint for Q3_WM0 extension.")
@@ -238,6 +240,7 @@ def execute(a):
                 enable_counterfactual_diagnosis=a.enable_diagnosis or frozen.get("enable_counterfactual_diagnosis", False),
                 enable_joint_transactions=a.enable_joint_tx or frozen.get("enable_joint_transactions", False),
                 p3=a.p3 or frozen.get("p3", False),
+                p4=a.p4 or frozen.get("p4"),
                 enable_wm0=a.enable_wm0 or frozen.get("enable_wm0", False),
                 flux_weights=a.flux_weights or frozen.get("flux_weights"),
                 flux_python=a.flux_python or frozen.get("flux_python"),

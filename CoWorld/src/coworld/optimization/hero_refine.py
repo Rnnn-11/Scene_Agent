@@ -104,14 +104,22 @@ def guidance_view(capture, target_ids):
     return fallback
 
 
-def _blind(before, after, judge, wd, *, audit=False):
+def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_track=None):
     names = [c.name for c in before.cameras]
+    matching = before.cameras == after.cameras and before.temporal == after.temporal
+    if camera_track is not None:
+        # Camera-only transaction. Positions are the sole experimental variable.
+        def schedule(cap):
+            return [(c.model_dump(exclude={'position'}),
+                     {k:v for k,v in cap.temporal[c.name].items() if k!='position'})
+                    for c in cap.cameras]
+        matching = (all(c.track == camera_track for c in before.cameras + after.cameras)
+                    and schedule(before) == schedule(after))
     if (
         not names
         or list(before.rgb_paths) != names
         or list(after.rgb_paths) != names
-        or before.cameras != after.cameras
-        or before.temporal != after.temporal
+        or not matching
     ):
         raise Failure('invalid_capture', 'camera mismatch')
     from ..v5.inspector import verify_rendered_frame
@@ -157,7 +165,13 @@ def _blind(before, after, judge, wd, *, audit=False):
                     frame.save(path)
                 pair[label] = dict(path=str(path), sha256=filehash(path))
             write(wd / 'feedback-pair.json', pair)
-        verdict = BlindABVerdict.model_validate(judge(left, right, {}))
+        meta = {}
+        if importance:
+            from ..v5.p4_judge import camera_sequences
+            paired = [c for c in before.cameras if c.name in usable]
+            meta = dict(weights=importance, frames=[c.frame for c in paired],
+                        sequences=camera_sequences(paired))
+        verdict = BlindABVerdict.model_validate(judge(left, right, meta))
         write(wd / 'ab-verdict.json', verdict.model_dump())
         reasons = []
         if verdict.winner != candidate:
@@ -169,19 +183,31 @@ def _blind(before, after, judge, wd, *, audit=False):
         if verdict.gain <= 0:
             reasons.append('nonpositive_gain')
         reasons.extend(verdict.paired_losses())
-        if audit and not reasons:
+        if importance:
+            from ..v5.p4_judge import reasons_for
+            reasons = reasons_for(verdict, candidate, importance)
+        if audit and (not reasons or (importance and (verdict.regression or verdict.winner in (candidate, 'tie')))):
             # Re-encode anonymous labels so the judge cannot infer the previous ordering.
             swapped = BlindABVerdict.model_validate(judge(
                 anonymous_views({n: b.rgb_paths[n] for n in usable}, Path(tmp), 'swapA'),
-                anonymous_views({n: a.rgb_paths[n] for n in usable}, Path(tmp), 'swapB'), {},
+                anonymous_views({n: a.rgb_paths[n] for n in usable}, Path(tmp), 'swapB'), meta,
             ))
             write(wd / 'ab-swapped.json', swapped.model_dump())
             expected = 'B' if candidate == 'A' else 'A'
-            if (swapped.winner != expected or not swapped.accepted or swapped.regression
+            if importance:
+                reverse = reasons_for(swapped, expected, importance)
+                if bool(reverse) != bool(reasons) or (not reasons and abs(swapped.gain-verdict.gain) > .10):
+                    reasons.append('inconsistent_swap')
+                elif reverse:
+                    reasons.extend('swap_' + r for r in reverse)
+            elif (swapped.winner != expected or not swapped.accepted or swapped.regression
                     or swapped.gain <= 0 or swapped.paired_losses()):
                 reasons.append('inconsistent_swap')
         write(wd / 'ab-decision.json', dict(
             candidate=candidate, winner=verdict.winner, paired_views=usable,
+            **(dict(weights=importance, losses=verdict.paired_losses(),
+                    margin_class='clear' if verdict.gain >= .05 else 'small' if verdict.gain >= .02 else 'uncertain')
+               if importance else {}),
             excluded_views=[n for n in names if n not in usable], reasons=reasons,
         ))
         return verdict, reasons
@@ -205,6 +231,8 @@ def transact(
     tier='code_only',
     max_repairs=0,
     audit_swap=False,
+    p4=None,
+    seed_sources=None,
 ):
     """Author and rebuild a disposable copy. Only a verified winner replaces the parent."""
     wd.mkdir(parents=True, exist_ok=True)
@@ -262,7 +290,15 @@ def transact(
                 'prior_attempts': entry.repair_attempts,
                 'verified_views': entry.view_count,
             }
-        author(packet, candidate)
+        if p4:
+            before = p4.prepare(packet, backend, ws, wd, ir, before, stage, target, qm)
+        if seed_sources:
+            for path, source in seed_sources.items():
+                (candidate / path).write_text(source)
+            if packet.get('source_ref') in seed_sources:
+                packet['current_source'] = seed_sources[packet['source_ref']]
+        if not packet.get('retain_only'):
+            author(packet, candidate)
         links = [
             str(p.relative_to(candidate))
             for p in candidate.rglob('*')
@@ -281,7 +317,7 @@ def transact(
             return finish('reverted_ab', ['no edits'])
         gate = backend.validate_gates(candidate, wd / 'after-gates', ir=ir)
         if not gate.passed:
-            if max_repairs and all((candidate / path).is_file() for path in changed):
+            if max_repairs and not packet.get('retain_only') and all((candidate / path).is_file() for path in changed):
                 # Only checked in-scope sources enter the repair request. Start again from parent.
                 feedback = {
                     'gate_errors': gate.errors,
@@ -293,7 +329,7 @@ def transact(
                     ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'repair',
                     packet=dict(packet, repair=feedback), allowed=allowed, author=author,
                     judge=judge, before=before, stage=stage, target=target, qm=qm, tier=tier,
-                    max_repairs=max_repairs - 1, audit_swap=audit_swap,
+                    max_repairs=max_repairs - 1, audit_swap=audit_swap, p4=p4,
                 )
             return finish('reverted_gate', gate.errors)
         left, right = (g.checks['blender_reopen_and_bvh'] for g in (parent, gate))
@@ -362,19 +398,49 @@ def transact(
             return finish('reverted_ab', ['no mesh or material change'])
         try:
             after = backend.capture_views_and_masks(
-                candidate, wd / 'after-views', ir=ir, cameras=before.cameras
+                candidate, wd / 'after-views', ir=ir,
+                cameras=[c.model_copy(deep=True) for c in before.cameras]
             )
         except Failure as exc:
             return finish('reverted_gate', [str(exc)])
-        if not any(after.coverage[n]['pixels'] for n in diffs):
+        if not p4 and not any(after.coverage[n]['pixels'] for n in diffs):
             return finish('reverted_ab', ['changed geometry invisible'])
-        if any(
-            not after.coverage[n]['pixels'] and before.coverage[n]['pixels'] for n in before.coverage
-        ):
-            lost = [n for n in before.coverage if before.coverage[n]['pixels'] and not after.coverage[n]['pixels']]
-            return finish('reverted_gate', ['lost visibility', *lost])
-        verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap)
+        lost = [n for n in before.coverage if before.coverage[n]['pixels'] and not after.coverage[n]['pixels']]
+        if p4 and p4.cfg.graded_ab:
+            from ..v5.p4_views import formal_losses, resolve_visibility
+            lost = sorted(set(lost) | formal_losses(before, after))
+        if lost:
+            if not (p4 and p4.cfg.graded_ab and resolve_visibility(
+                    backend, ws, candidate, wd / 'visibility', ir, before, after, lost)):
+                if (p4 and p4.cfg.graded_ab and max_repairs and not p4.visual_retry
+                        and all((candidate / path).is_file() for path in changed)):
+                    p4.visual_retry = True
+                    loss = {nid: before.coverage[nid]['per_view'] for nid in lost}
+                    feedback = dict(lost_visibility=loss, instruction=(
+                        'The current candidate obscures these subjects. Restore their visibility '
+                        'from the same views. Keep contacts, dimensions, appearance gains and '
+                        'unrelated geometry intact. Do not move any cameras.'))
+                    write(wd / 'visibility-retry.json', feedback)
+                    return transact(
+                        ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'visibility-repair',
+                        packet=dict(packet, repair=feedback), allowed=allowed, author=author,
+                        judge=judge, before=before, stage=stage, target=target, qm=qm, tier=tier,
+                        max_repairs=max_repairs-1, audit_swap=audit_swap, p4=p4,
+                        seed_sources={path:(candidate/path).read_text() for path in changed})
+                return finish('reverted_gate', ['lost visibility', *lost])
+        if p4 and not any(after.coverage[n]['pixels'] for n in diffs):
+            return finish('reverted_ab', ['changed geometry invisible'])
+        verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap,
+                                  importance=p4.importance if p4 else None)
         if reasons:
+            if (p4 and p4.cfg.graded_ab and verdict and max_repairs and not seed_sources
+                    and not p4.visual_retry and all((candidate / path).is_file() for path in changed)):
+                p4.visual_retry = True
+                retry, seed = p4.recovery(wd, packet, candidate, changed, reasons, verdict, ir)
+                return transact(ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'visual-repair',
+                                packet=retry, allowed=allowed, author=author, judge=judge,
+                                before=before, stage=stage, target=target, qm=qm, tier=tier,
+                                max_repairs=max_repairs-1, audit_swap=audit_swap, p4=p4, seed_sources=seed)
             return finish('reverted_ab', verdict=verdict, reasons=reasons)
         backup = Path(tmp) / 'previous'
         ws.rename(backup)
@@ -484,6 +550,7 @@ def refine_hero_prototype(
     quality_map=None,
     max_repairs=0,
     audit_swap=False,
+    p4=None,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute Stage 4 Hero multi-view refinement with anti-diffusion, L4 gate check and real-3D blind A/B."""
@@ -558,6 +625,7 @@ def refine_hero_prototype(
         target=prototype_id,
         qm=quality_map,
         audit_swap=audit_swap,
+        p4=p4,
         max_repairs=max_repairs,
         tier=guidance.tier if guidance else ('Video' if video_reference else 'code_only'),
     )

@@ -236,7 +236,7 @@ def measure(ir, inventory, coverage, samples):
     return results
 
 
-def cameras(ir, inventory, limit=16):
+def cameras(ir, inventory, limit=16, *, gaps=None):
     """Alternate contextual and close views. Fit along the long axis of each cluster."""
     nodes = {n.id: n for n in ir.nodes}
     groups, details = [], []
@@ -259,9 +259,28 @@ def cameras(ir, inventory, limit=16):
                 )
                 ordered = sorted(cluster, key=lambda n: n.base[axis])
                 groups.extend(ordered[i : i + 3] for i in range(0, len(ordered) - 1, 2))
+    clusters = groups[: limit // 2] + details + groups[limit // 2 :]
+    if gaps is not None:
+        # Fill missing links between groups, then acquire missing individual detail.
+        # Never use the internal author's cameras, scores or text for final selection.
+        pairs, individuals = [], []
+        for row in gaps:
+            if row['status'] != 'unverified':
+                continue
+            missing = [item for item in row['instances'] if 'no_shared_view' in item['issues']]
+            connected = [nodes[item['id']] for item in row['instances'] if item not in missing]
+            for item in missing:
+                node = nodes[item['id']]
+                if connected:
+                    neighbor = min(connected, key=lambda n: math.dist(n.base, node.base))
+                    pairs.append([neighbor, node])
+                connected.append(node)
+            individuals.extend([nodes[item['id']]] for item in row['instances']
+                               if 'detail_unverified' in item['issues'])
+        clusters = pairs[:limit//2] + individuals + pairs[limit//2:]
     seen = set()
     rigs = {}
-    for cluster in groups[: limit // 2] + details + groups[limit // 2 :]:
+    for cluster in clusters:
         key = tuple(sorted(n.id for n in cluster))
         if key in seen:
             continue
@@ -310,10 +329,14 @@ def cameras(ir, inventory, limit=16):
     return list(rigs.values())
 
 
-def supplement(backend, ws, out, ir, inventory, cap):
+def supplement(backend, ws, out, ir, inventory, cap, *, gaps=None):
     from .evidence import _apply_post_render_gate, _merge
 
-    rigs = cameras(ir, inventory)
+    rigs = cameras(ir, inventory) if gaps is None else cameras(ir, inventory, 12, gaps=gaps)
+    if gaps is not None:
+        for _, rig in rigs:
+            for cam in rig:
+                cam.name = 'focus_count_' + cam.name
     if not rigs:
         return
     selected = []

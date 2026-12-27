@@ -253,6 +253,8 @@ def main():
     parser.add_argument('--case')
     parser.add_argument('--arm', choices=[*'CDEFG', 'Q3', 'E2', 'E3'])
     parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
+    parser.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
+                      help='P4 A active views, B graded review, C both, D both with incremental review')
     parser.add_argument('--p3', action='store_true', help='Enable P3 feedback and count evidence')
     parser.add_argument('--wm0', '--enable-wm0', action='store_true', help='Enable dynamic multi-shot FLUX.1-dev WM0 concept ideation before planning')
     args = parser.parse_args()
@@ -295,18 +297,24 @@ def main():
     case = frozen.get('case') or load_case(args.case or 'scn_hard_canal_town')
     if args.case and args.case != case['case_id']:
         raise SystemExit('Cannot change the case on resume')
-    if args.baseline_run and (arm not in ('E2', 'E3') or args.action not in ('start', 'check')):
-        raise SystemExit('--baseline-run is for E2 or E3 start/check only. Resume uses the frozen baseline.')
+    if args.baseline_run and (arm not in ('Q3', 'E2', 'E3') or args.action not in ('start', 'check')):
+        raise SystemExit('--baseline-run is for Q3, E2 or E3 start/check only. Resume uses the frozen baseline.')
     if arm == 'E2' and args.action == 'check-qwen':
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
     if resume and ((args.p3 and not frozen.get('p3')) or (args.wm0 and not frozen.get('enable_wm0'))):
         raise SystemExit('Cannot enable P3 or WM0 on resume')
+    if resume and args.p4 and args.p4 != frozen.get('p4'):
+        raise SystemExit('Cannot change P4 on resume')
+    if args.p4 and arm not in ('Q3', 'E3'):
+        raise SystemExit('--p4 requires Q3 or E3')
     if args.p3 and arm not in ('Q3', 'E3'):
         raise SystemExit('--p3 requires Q3 or E3')
     if args.wm0 and (args.baseline_run or arm not in ('Q3', 'G', 'E3')):
         raise SystemExit('--wm0 requires fresh Q3, G or E3 planning')
     opts = guidance(arm, frozen)
-    if args.p3 or frozen.get('p3'):
+    if args.p4 or frozen.get('p4'):
+        opts.extend(['--p4', args.p4 or frozen['p4']])
+    elif args.p3 or frozen.get('p3'):
         opts.append('--p3')
     if args.wm0 or frozen.get('enable_wm0'):
         flux_weights = os.environ.get('FLUX_WEIGHTS', '/mnt/images-ks3-hd/models/vae/FLUX_1-dev')

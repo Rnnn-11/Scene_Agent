@@ -93,6 +93,7 @@ def coordinate_boundary(
     quality_map=None,
     max_repairs=0,
     audit_swap=False,
+    p4=None,
 ) -> RefinementOutcome:
     """Execute Stage 5.5 cross-region seam/alignment repair with dual-region & whole-scene revalidation."""
     contract = issue_boundary_contract(ir, region_a, region_b, prototype_refs)
@@ -104,7 +105,9 @@ def coordinate_boundary(
     wd.mkdir(parents=True, exist_ok=True)
     write(wd / 'boundary-contract.json', contract.model_dump())
 
-    before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, interior=ir.interior)
+    from ..v5.p4_views import regression
+    before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, interior=ir.interior,
+        **({'cameras': regression(ir)} if p4 and p4.cfg.active_views else {}))
     packet = {
         'contract': contract.model_dump(),
         'relations': [r.model_dump() for r in ir.spatial_relations if r.id in contract.relation_ids],
@@ -127,5 +130,6 @@ def coordinate_boundary(
         target=contract.contract_id,
         qm=quality_map,
         audit_swap=audit_swap,
+        p4=p4,
         max_repairs=max_repairs,
     )

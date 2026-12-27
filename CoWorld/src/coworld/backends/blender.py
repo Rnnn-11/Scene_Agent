@@ -1,6 +1,9 @@
 """Blender-only assembly, isolated compilation and measured Cycles evidence."""
 
 import copy
+import json
+import time
+from contextlib import contextmanager
 import os
 import re
 import shutil
@@ -195,6 +198,7 @@ class BlenderNativeBackend:
 
     def __init__(self, cfg=None):
         self.cfg = cfg or {}
+        self._diagnostic = threading.local()
         self.blender_bin = shutil.which(self.cfg.get('blender_binary', 'blender'))
         self._validate_cache: dict[tuple[str, str, str], tuple[dict, dict]] = {}
         self._validate_lock = threading.Lock()
@@ -209,10 +213,171 @@ class BlenderNativeBackend:
             raise Failure('missing_sandbox', 'bubblewrap required')
         return str(Path(self.blender_bin).resolve())
 
+    def _command(self, tmp, blender, runner, action):
+        inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
+        resources = [
+            Path(p) for p in ('/usr/share', '/usr/lib', '/lib', '/lib64') if Path(p).is_dir()
+        ]
+        binary = Path(blender)
+        # Preserve the portable Blender distribution's relative resource layout.
+        bundled = []
+        if binary.parent != Path('/usr/bin'):
+            bundled = [
+                d
+                for d in binary.parent.iterdir()
+                if d.is_dir() and (d.name == 'lib' or re.fullmatch(r'\d+\.\d+', d.name))
+            ]
+        raw_threads = self.cfg.get('threads', os.environ.get('COWORLD_BLENDER_THREADS', '4'))
+        try:
+            threads = max(1, min(16, int(raw_threads)))
+        except (TypeError, ValueError):
+            threads = 4
+        home = '/tmp'
+        if self.cfg.get('sandbox') == 'landlock':
+            scratch = Path(tmp) / 'scratch'
+            scratch.mkdir()
+            home = str(scratch)
+            cmd = [
+                sys.executable,
+                '-I',
+                '-S',
+                str(RUNTIME / 'v5_landlock.py'),
+                blender,
+                str(runner),
+                str(inputs),
+                str(outputs),
+                home,
+                action,
+                *map(str, resources + bundled),
+            ]
+        else:
+            cmd = [
+                shutil.which('bwrap'),
+                '--unshare-all',
+                '--die-with-parent',
+                '--new-session',
+                '--cap-drop',
+                'ALL',
+                '--dev',
+                '/dev',
+                '--proc',
+                '/proc',
+                '--tmpfs',
+                '/tmp',
+            ]
+            for path in [
+                *map(str, resources),
+                '/usr/bin',
+                '/etc/alternatives',
+                '/etc/ld.so.cache',
+            ]:
+                if Path(path).exists():
+                    cmd += ['--ro-bind', path, path]
+            if binary.parent != Path('/usr/bin'):
+                cmd += ['--ro-bind', blender, '/runtime/blender']
+                for folder in bundled:
+                    cmd += ['--ro-bind', str(folder), '/runtime/' + folder.name]
+                blender = '/runtime/blender'
+            cmd += [
+                '--ro-bind',
+                str(inputs),
+                '/work',
+                '--ro-bind',
+                str(runner),
+                '/worker.py',
+                '--bind',
+                str(outputs),
+                '/out',
+                '--chdir',
+                '/work',
+                blender,
+                '-b',
+                '-noaudio',
+                '-t',
+                str(threads),
+                '--factory-startup',
+                '--disable-autoexec',
+                '--python-exit-code',
+                '1',
+                '--python',
+                '/worker.py',
+                '--',
+                '/work',
+                '/out',
+                action,
+            ]
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'HOME': home,
+            'TMPDIR': home,
+            'LANG': 'C.UTF-8',
+            'OMP_NUM_THREADS': str(threads),
+            'OPENBLAS_NUM_THREADS': '1',
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'PYTHONHASHSEED': '0',
+            'PYTHONUNBUFFERED': '1',
+            'COWORLD_BLENDER_THREADS': str(threads),
+        }
+        return cmd, env
+
+    @contextmanager
+    def diagnostic_session(self, ws, ir, folder):
+        """Reuse a sandbox only for serial read-only requests on one verified revision."""
+        ws = Path(ws)
+        self._ensure(ws, ir)
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp, (folder/'worker.log').open('w') as log:
+            inputs, outputs = Path(tmp)/'in', Path(tmp)/'out'
+            inputs.mkdir()
+            outputs.mkdir()
+            files = ('scene.blend', 'world-ir-meta.json')
+            for rel in files:
+                shutil.copyfile(ws / rel, inputs / rel)
+            hashes = [filehash(inputs / rel) for rel in files]
+            shutil.copyfile(BLENDER_RUNNER, inputs / 'runner.py')
+            cmd, env = self._command(tmp, self._require_blender(), RUNTIME/'p4_worker.py', 'diagnostic')
+            proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+            count = 0
+
+            def execute(action, root, out, request):
+                nonlocal count
+                if root != ws or hashes != [filehash(ws / rel) for rel in files]:
+                    raise Failure('stale_revision', 'diagnostic workspace changed')
+                count += 1
+                message = json.dumps([action, request], allow_nan=False).encode() + b'\n'
+                proc.stdin.write(message)
+                proc.stdin.flush()
+                deadline = time.monotonic() + self.cfg.get('timeout_s', 300)
+                batch = outputs / str(count)
+                while not (batch / 'done').is_file():
+                    if proc.poll() is not None:
+                        raise Failure('blender_failed', str(folder/'worker.log'))
+                    if time.monotonic() > deadline:
+                        raise Failure('blender_timeout', 'diagnostic session')
+                    time.sleep(.04)
+                if batch.is_symlink() or any(not f.is_file() or f.is_symlink() for f in batch.iterdir()):
+                    raise Failure('blender_failed', 'invalid worker output')
+                write(out / 'diagnostic-worker.json', dict(request=count, pid=proc.pid, revision=hashes))
+                return self._publish(action, ws, out, request, batch)
+
+            self._diagnostic.execute = execute
+            try:
+                yield
+            finally:
+                del self._diagnostic.execute
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=3)
+                except (BrokenPipeError, subprocess.TimeoutExpired):
+                    proc.kill()
+                    proc.wait()
+
     def _worker(self, action, ws, out, request=None):
         """Stage the required inputs only and run the worker under the configured sandbox."""
         blender = self._require_blender()
         out.mkdir(parents=True, exist_ok=True)
+        if action in ('precheck', 'capture') and hasattr(self._diagnostic, 'execute'):
+            return self._diagnostic.execute(action, ws, out, request)
         with tempfile.TemporaryDirectory() as tmp:
             inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
             inputs.mkdir()
@@ -227,97 +392,7 @@ class BlenderNativeBackend:
                 (inputs / rel).parent.mkdir(exist_ok=True)
                 shutil.copyfile(ws / rel, inputs / rel)
             write(inputs / 'request.json', request or {})
-            resources = [
-                Path(p) for p in ('/usr/share', '/usr/lib', '/lib', '/lib64') if Path(p).is_dir()
-            ]
-            binary = Path(blender)
-            # Preserve the portable Blender distribution's relative resource layout.
-            bundled = []
-            if binary.parent != Path('/usr/bin'):
-                bundled = [
-                    d
-                    for d in binary.parent.iterdir()
-                    if d.is_dir() and (d.name == 'lib' or re.fullmatch(r'\d+\.\d+', d.name))
-                ]
-            raw_threads = self.cfg.get('threads', os.environ.get('COWORLD_BLENDER_THREADS', '4'))
-            try:
-                threads = max(1, min(16, int(raw_threads)))
-            except (TypeError, ValueError):
-                threads = 4
-            home = '/tmp'
-            if self.cfg.get('sandbox') == 'landlock':
-                scratch = Path(tmp) / 'scratch'
-                scratch.mkdir()
-                home = str(scratch)
-                cmd = [
-                    sys.executable,
-                    '-I',
-                    '-S',
-                    str(RUNTIME / 'v5_landlock.py'),
-                    blender,
-                    str(BLENDER_RUNNER),
-                    str(inputs),
-                    str(outputs),
-                    home,
-                    action,
-                    *map(str, resources + bundled),
-                ]
-            else:
-                cmd = [
-                    shutil.which('bwrap'),
-                    '--unshare-all',
-                    '--die-with-parent',
-                    '--new-session',
-                    '--cap-drop',
-                    'ALL',
-                    '--dev',
-                    '/dev',
-                    '--proc',
-                    '/proc',
-                    '--tmpfs',
-                    '/tmp',
-                ]
-                for path in [
-                    *map(str, resources),
-                    '/usr/bin',
-                    '/etc/alternatives',
-                    '/etc/ld.so.cache',
-                ]:
-                    if Path(path).exists():
-                        cmd += ['--ro-bind', path, path]
-                if binary.parent != Path('/usr/bin'):
-                    cmd += ['--ro-bind', blender, '/runtime/blender']
-                    for folder in bundled:
-                        cmd += ['--ro-bind', str(folder), '/runtime/' + folder.name]
-                    blender = '/runtime/blender'
-                cmd += [
-                    '--ro-bind',
-                    str(inputs),
-                    '/work',
-                    '--ro-bind',
-                    str(BLENDER_RUNNER),
-                    '/worker.py',
-                    '--bind',
-                    str(outputs),
-                    '/out',
-                    '--chdir',
-                    '/work',
-                    blender,
-                    '-b',
-                    '-noaudio',
-                    '-t',
-                    str(threads),
-                    '--factory-startup',
-                    '--disable-autoexec',
-                    '--python-exit-code',
-                    '1',
-                    '--python',
-                    '/worker.py',
-                    '--',
-                    '/work',
-                    '/out',
-                    action,
-                ]
+            cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action)
             log = out / (action + '.log')
             timeout = self.cfg.get('timeout_s', 300)
             with log.open('w') as fh:
@@ -329,18 +404,7 @@ class BlenderNativeBackend:
                         stdout=fh,
                         stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL,
-                        env={
-                            'PATH': '/usr/bin:/bin',
-                            'HOME': home,
-                            'TMPDIR': home,
-                            'LANG': 'C.UTF-8',
-                            'OMP_NUM_THREADS': str(threads),
-                            'OPENBLAS_NUM_THREADS': '1',
-                            'PYTHONDONTWRITEBYTECODE': '1',
-                            'PYTHONHASHSEED': '0',
-                            'PYTHONUNBUFFERED': '1',
-                            'COWORLD_BLENDER_THREADS': str(threads),
-                        },
+                        env=env,
                         timeout=timeout,
                     )
                 except subprocess.TimeoutExpired as exc:
@@ -354,48 +418,50 @@ class BlenderNativeBackend:
                 not f.is_file() or f.is_symlink() for f in outputs.iterdir()
             ):
                 raise Failure('blender_failed', log.read_text(errors='replace')[-1200:])
-            report = outputs / 'report.json'
-            if not report.is_file():
-                raise Failure('blender_failed', 'missing worker report')
-            data = read(report)
-            if action == 'build':
-                blend = outputs / 'scene.blend'
-                if not blend.is_file() or blend.stat().st_size == 0:
-                    raise Failure('blender_failed', 'missing scene.blend')
-                shutil.copyfile(blend, ws / 'scene.blend')
-            if action == 'capture':
-                kinds = ('rgb',) if (request or {}).get('skip_masks') else ('rgb', 'mask')
-                for kind in kinds:
-                    for cam in request['cameras']:
-                        name = cam['name']
-                        rel = f'{name}_{kind}.png'
-                        with Image.open(outputs / rel) as img:
-                            if img.size != (request['width'], request['height']):
-                                raise Failure('invalid_capture', 'wrong resolution')
-                            img.verify()
-                        shutil.copyfile(outputs / rel, out / rel)
-                        data[kind + '_paths'][name] = str(out / rel)
-            elif action == 'preview':
-                if (request or {}).get('kind') == 'material_dual_light':
-                    for key, rel in (('primary_rgb', 'material_primary.png'), ('secondary_rgb', 'material_secondary.png')):
-                        src_img = outputs / rel
-                        with Image.open(src_img) as img:
-                            img.verify()
-                        shutil.copyfile(src_img, out / rel)
-                        data[key] = str(out / rel)
-                else:
-                    copied = {}
-                    for name, src_path in (data.get('image_paths') or {}).items():
-                        rel = Path(src_path).name
-                        src_img = outputs / rel
-                        with Image.open(src_img) as img:
-                            img.verify()
-                        shutil.copyfile(src_img, out / rel)
-                        copied[name] = str(out / rel)
-                    data['image_paths'] = copied
-            write(out / f'blender-{action}.json', data)
-            return data
+            return self._publish(action, ws, out, request, outputs)
 
+    def _publish(self, action, ws, out, request, outputs):
+        report = outputs / 'report.json'
+        if not report.is_file():
+            raise Failure('blender_failed', 'missing worker report')
+        data = read(report)
+        if action == 'build':
+            blend = outputs / 'scene.blend'
+            if not blend.is_file() or blend.stat().st_size == 0:
+                raise Failure('blender_failed', 'missing scene.blend')
+            shutil.copyfile(blend, ws / 'scene.blend')
+        if action == 'capture':
+            kinds = ('rgb',) if (request or {}).get('skip_masks') else ('rgb', 'mask')
+            for kind in kinds:
+                for cam in request['cameras']:
+                    name = cam['name']
+                    rel = f'{name}_{kind}.png'
+                    with Image.open(outputs / rel) as img:
+                        if img.size != (request['width'], request['height']):
+                            raise Failure('invalid_capture', 'wrong resolution')
+                        img.verify()
+                    shutil.copyfile(outputs / rel, out / rel)
+                    data[kind + '_paths'][name] = str(out / rel)
+        elif action == 'preview':
+            if (request or {}).get('kind') == 'material_dual_light':
+                for key, rel in (('primary_rgb', 'material_primary.png'), ('secondary_rgb', 'material_secondary.png')):
+                    src_img = outputs / rel
+                    with Image.open(src_img) as img:
+                        img.verify()
+                    shutil.copyfile(src_img, out / rel)
+                    data[key] = str(out / rel)
+            else:
+                copied = {}
+                for name, src_path in (data.get('image_paths') or {}).items():
+                    rel = Path(src_path).name
+                    src_img = outputs / rel
+                    with Image.open(src_img) as img:
+                        img.verify()
+                    shutil.copyfile(src_img, out / rel)
+                    copied[name] = str(out / rel)
+                data['image_paths'] = copied
+        write(out / f'blender-{action}.json', data)
+        return data
     def _ensure(self, ws, ir=None, log_dir: Path | None = None):
         self._require_blender()
         hashes = source_hashes(ws)
@@ -662,7 +728,7 @@ class BlenderNativeBackend:
         )
         write(out / 'capture-request.json', req)
         workers = 1
-        if parallel and len(cam_payload) >= 16:
+        if parallel and len(cam_payload) >= 16 and not hasattr(self._diagnostic, 'execute'):
             try:
                 max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
             except (TypeError, ValueError):

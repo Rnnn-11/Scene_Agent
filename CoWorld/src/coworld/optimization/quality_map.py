@@ -50,6 +50,8 @@ class QualityEntry(Strict):
     failed_repairs: int = Field(default=0, ge=0)
     unresolved_issues: list[str] = Field(default_factory=list)
 
+    instance_evidence: dict[str, dict] = Field(default_factory=dict, exclude_if=lambda v: not v)
+
     def _active_dimensions(self) -> list[DimensionState]:
         dims = [self.geometry, self.material, self.spatial]
         if self.is_motion or self.motion is not None:

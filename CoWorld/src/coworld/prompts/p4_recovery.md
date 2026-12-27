@@ -1,0 +1,1 @@
+Return JSON only. The two real frames are A and B in that order. Given this rejected attempt and its evidence, return a strict subset of changed paths to retain only for clearly independent visible improvements. If separation is uncertain return retain=[] to repair the candidate directly. Every subset will face full gates and matched blind comparison again.

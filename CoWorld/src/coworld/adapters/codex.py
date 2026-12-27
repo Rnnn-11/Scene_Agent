@@ -64,7 +64,7 @@ def _inspection_timed_out(log, key):
         if not (
             invocation.get("key") == pending.get("key") == key
             and pending.get("status") == "pending"
-            and invocation.get("stage") == "v5_inspect"
+            and invocation.get("stage") in ("v5_inspect", "p4_inspect")
             and invocation.get("shell_tool") is False
             and invocation.get("status") == "uncertain"
             and invocation.get("error_type") == "TimeoutExpired"
@@ -165,7 +165,7 @@ class CodexAgent:
             # directory gives the explicitly requested retry its own ledger key.
             retry = log / "timeout-retry"
             if (
-                stage == "v5_inspect" and not edit and self.cfg.get("shell_tool") is False
+                stage in ("v5_inspect", "p4_inspect") and not edit and self.cfg.get("shell_tool") is False
                 and log.name != "timeout-retry"
                 and (os.environ.get("COWORLD_RETRY_INSPECT_KEY") == key or (retry / "receipt.json").is_file())
                 and _inspection_timed_out(log, key)

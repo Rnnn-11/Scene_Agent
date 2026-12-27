@@ -256,6 +256,10 @@ def quality_map(ir, cfg, cap, updates):
                 is_motion=any(n.id in motion or n.authoring_mode == 'motion_code' for n in nodes),
             )
         )
+        if getattr(cfg, 'active_views', False):
+            from .p4_quality import populate
+            populate(qm, key, nodes, cap, updates)
+            continue
         # A missing instance assessment can inherit a prototype inspection, never its visibility.
         rows = [
             updates.get(key) or updates.get(n.id) or updates.get(n.prototype_id, {}) for n in nodes

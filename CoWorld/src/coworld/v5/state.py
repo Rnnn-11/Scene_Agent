@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..contracts import Strict
 
@@ -238,6 +238,23 @@ class V5Config(Strict):
     enable_counterfactual_diagnosis: bool = False
     enable_joint_transactions: bool = False
     p3: bool = False
+    # Keep the serialized configuration and fingerprints of pre-P4 runs unchanged.
+    p4: Literal['A', 'B', 'C', 'D'] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode='after')
+    def p4_controls(self):
+        if self.p4:
+            self.p3 = True
+        return self
+
+    @property
+    def active_views(self):
+        return self.p4 in ('A', 'C', 'D')
+
+    @property
+    def graded_ab(self):
+        return self.p4 in ('B', 'C', 'D')
+
     enable_wm0: bool = False
     flux_weights: str | None = None
     flux_python: str | None = None
