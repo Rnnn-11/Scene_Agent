@@ -565,6 +565,12 @@ class BlenderNativeBackend:
             shared_library='assets/parametric_kit.py',
         )
 
+    def bind_layout(self, workspace, ir, plan):
+        """Bind a newly validated registry in a disposable P5 candidate only."""
+        ws = Path(workspace)
+        ir.validate_tree(plan)
+        write(ws / 'world-ir-meta.json', _metadata(ir, plan))
+
     def assemble(
         self,
         ir: WorldIR,

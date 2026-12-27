@@ -239,10 +239,15 @@ class V5Config(Strict):
     enable_joint_transactions: bool = False
     p3: bool = False
     # Keep the serialized configuration and fingerprints of pre-P4 runs unchanged.
+    p5: bool = Field(default=False, exclude_if=lambda v: not v)
     p4: Literal['A', 'B', 'C', 'D'] | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode='after')
     def p4_controls(self):
+        if self.p5:
+            if self.p4 not in (None, 'D') or self.arm not in ('Q3', 'E3'):
+                raise ValueError('P5 requires Q3 or E3 and includes P4 D')
+            self.p4 = 'D'
         if self.p4:
             self.p3 = True
         return self

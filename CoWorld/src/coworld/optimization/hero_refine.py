@@ -104,7 +104,7 @@ def guidance_view(capture, target_ids):
     return fallback
 
 
-def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_track=None):
+def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_track=None, flexible=False):
     names = [c.name for c in before.cameras]
     matching = before.cameras == after.cameras and before.temporal == after.temporal
     if camera_track is not None:
@@ -170,7 +170,7 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
             from ..v5.p4_judge import camera_sequences
             paired = [c for c in before.cameras if c.name in usable]
             meta = dict(weights=importance, frames=[c.frame for c in paired],
-                        sequences=camera_sequences(paired))
+                        sequences=camera_sequences(paired), flexible=bool(flexible))
         verdict = BlindABVerdict.model_validate(judge(left, right, meta))
         write(wd / 'ab-verdict.json', verdict.model_dump())
         reasons = []
@@ -185,7 +185,7 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
         reasons.extend(verdict.paired_losses())
         if importance:
             from ..v5.p4_judge import reasons_for
-            reasons = reasons_for(verdict, candidate, importance)
+            reasons = reasons_for(verdict, candidate, importance, flexible=bool(flexible))
         if audit and (not reasons or (importance and (verdict.regression or verdict.winner in (candidate, 'tie')))):
             # Re-encode anonymous labels so the judge cannot infer the previous ordering.
             swapped = BlindABVerdict.model_validate(judge(
@@ -195,7 +195,7 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
             write(wd / 'ab-swapped.json', swapped.model_dump())
             expected = 'B' if candidate == 'A' else 'A'
             if importance:
-                reverse = reasons_for(swapped, expected, importance)
+                reverse = reasons_for(swapped, expected, importance, flexible=bool(flexible))
                 if bool(reverse) != bool(reasons) or (not reasons and abs(swapped.gain-verdict.gain) > .10):
                     reasons.append('inconsistent_swap')
                 elif reverse:
@@ -431,12 +431,13 @@ def transact(
         if p4 and not any(after.coverage[n]['pixels'] for n in diffs):
             return finish('reverted_ab', ['changed geometry invisible'])
         verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap,
-                                  importance=p4.importance if p4 else None)
+                                  importance=p4.importance if p4 else None,
+                                  flexible=bool(p4 and getattr(p4.cfg, 'p5', False)))
         if reasons:
             if (p4 and p4.cfg.graded_ab and verdict and max_repairs and not seed_sources
                     and not p4.visual_retry and all((candidate / path).is_file() for path in changed)):
                 p4.visual_retry = True
-                retry, seed = p4.recovery(wd, packet, candidate, changed, reasons, verdict, ir)
+                retry, seed = p4.recovery(wd, packet, candidate, changed, reasons, verdict, ir, parent_ws=ws)
                 return transact(ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'visual-repair',
                                 packet=retry, allowed=allowed, author=author, judge=judge,
                                 before=before, stage=stage, target=target, qm=qm, tier=tier,
@@ -551,6 +552,7 @@ def refine_hero_prototype(
     max_repairs=0,
     audit_swap=False,
     p4=None,
+    focus_instance: str | None = None,
     seed: int = 0,
 ) -> RefinementOutcome:
     """Execute Stage 4 Hero multi-view refinement with anti-diffusion, L4 gate check and real-3D blind A/B."""
@@ -564,7 +566,11 @@ def refine_hero_prototype(
         raise Failure('missing_source', f'Hero prototype source not found: {target_file}')
 
     # 1. Capture real 4-view (front/back/side/top) renders + masks BEFORE editing.
-    focus = next(n.id for n in ir.nodes if n.prototype_id == prototype_id)
+    focus = (
+        focus_instance
+        if focus_instance and any(n.id == focus_instance and n.prototype_id == prototype_id for n in ir.nodes)
+        else next(n.id for n in ir.nodes if n.prototype_id == prototype_id)
+    )
     before_cap = backend.capture_views_and_masks(ws, wd / 'before-views', ir=ir, hero_target=focus)
 
     # 2. Optional visual guidance (routed strictly through ReferenceRouter when guidance_executor is provided).

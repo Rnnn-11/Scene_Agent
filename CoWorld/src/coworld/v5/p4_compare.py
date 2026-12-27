@@ -13,10 +13,11 @@ from .state import V5Config
 
 
 def summarize(path, *, matched=True):
+    path = Path(path)
     cfg = V5Config.model_validate(read(path / "v5-config.json"))
     report, state = read(path / "experiment-report.json"), read(path / "v5-state.json")
     paired = report["paired_q"]
-    profile = "p4-" + cfg.p4 if cfg.p4 else "p3"
+    profile = "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
     if not cfg.p3 or profile != paired["profile"] or cfg.arm != report["ablation_arm"]:
         raise Failure("invalid_comparison", "profile or arm mismatch")
     if (
@@ -125,7 +126,7 @@ def summarize(path, *, matched=True):
         if sent
         else None,
     }
-    frozen = cfg.model_dump(exclude={"p4", "shared_s3_baseline"})
+    frozen = cfg.model_dump(exclude={"p5", "p4", "shared_s3_baseline"})
     return (paired["s3_baseline_hash"], frozen, report["guidance"], protocol), metrics
 
 
@@ -137,9 +138,9 @@ def compare(paths):
             "different baseline, model, budget or experiment settings",
         )
     profiles = [row["profile"] for _, row in rows]
-    if "p3" not in profiles or len(profiles) != len(set(profiles)) or len(profiles) < 2:
-        raise Failure("invalid_comparison", "need one P3 and distinct P4 profiles")
-    base = rows[profiles.index("p3")][1]
+    if not ({"p3", "p4-D"} & set(profiles)) or len(profiles) != len(set(profiles)) or len(profiles) < 2:
+        raise Failure("invalid_comparison", "need a P3 or P4-D control and distinct profiles")
+    base = rows[profiles.index("p3" if "p3" in profiles else "p4-D")][1]
     for _, row in rows:
         row["delta_overall"] = round(row["overall"] - base["overall"], 5)
         row["elapsed_ratio"] = (

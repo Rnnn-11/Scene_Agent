@@ -44,7 +44,7 @@ def independent(ir, changed, retain):
     )
 
 
-def references(packet, wm0, anchor, zones, extras):
+def references(packet, wm0, anchor, zones, extras, *, p5: bool = False, call=None, target: str = '', wd: Path | None = None):
     refs = []
     seen = set()
 
@@ -55,13 +55,21 @@ def references(packet, wm0, anchor, zones, extras):
         if sha in seen:
             return
         seen.add(sha)
+        if p5:
+            from .p5_refs import spatial_permission_guards
+
+            uses, forbidden = spatial_permission_guards(
+                allowed_uses=list(uses),
+                forbidden_uses=list(forbidden),
+                geometric_verified=False,
+            )
         refs.append(
             {
                 "role": role,
                 "path": str(path),
                 "sha256": sha,
-                "allowed_uses": uses,
-                "forbidden_uses": forbidden,
+                "allowed_uses": list(uses),
+                "forbidden_uses": list(forbidden),
             }
         )
 
@@ -76,9 +84,24 @@ def references(packet, wm0, anchor, zones, extras):
     for extra in extras:
         add("scheduled", extra["path"], extra["allowed_uses"], extra["forbidden_uses"])
     video = packet.get("video_reference") or {}
-    frames = video.get("keyframe_paths") or [video.get("preview_frame_png")]
-    for i in sorted({0, len(frames) // 2, len(frames) - 1}):
-        add("video_reference", frames[i], ["continuity", "appearance"])
+    if p5 and video:
+        from .p5_refine import select_video_frames
+
+        chosen = select_video_frames(
+            video,
+            max_select=3,
+            call=call,
+            target_id=target,
+            allowed_paths=packet.get("allowed_paths", ()),
+            issues=packet.get("diagnostic_issues", ()),
+            out_dir=wd,
+        )
+        for frame_path in chosen:
+            add("video_reference", frame_path, ["continuity", "appearance"])
+    else:
+        frames = video.get("keyframe_paths") or [video.get("preview_frame_png")]
+        for i in sorted({0, len(frames) // 2, len(frames) - 1}):
+            add("video_reference", frames[i], ["continuity", "appearance"])
     if anchor and anchor.anchor_ref and anchor.anchor_sha256:
         path = Path(anchor.anchor_ref)
         if not path.is_file() or filehash(path) != anchor.anchor_sha256:
@@ -163,6 +186,10 @@ class EditReview:
                 ir.style_bible,
                 {n.region for n in ir.nodes if n.id in ids},
                 self.trace.get("extra_images", []),
+                p5=bool(getattr(self.cfg, "p5", False)),
+                call=self.call,
+                target=target,
+                wd=wd,
             )
             write(wd / "reference-selection.json", self.selected)
             if self.selected:
@@ -199,7 +226,7 @@ class EditReview:
                     write(wd / "visual-gap.json", packet["visual_gap"])
         return before
 
-    def recovery(self, wd, packet, candidate, changed, reasons, verdict, ir):
+    def recovery(self, wd, packet, candidate, changed, reasons, verdict, ir, *, parent_ws: Path | None = None):
         decision = read(wd / "ab-decision.json")
         feedback = {
             "candidate": decision["candidate"],
@@ -231,6 +258,35 @@ class EditReview:
             if independent(ir, changed, recovery.retain):
                 changed = recovery.retain
                 retry["retain_only"] = True
+        elif getattr(self.cfg, "p5", False) and self.call and len(changed) == 1 and parent_ws is not None:
+            from .p5_refine import PartialHelpers, changed_top_level_helpers, independent_helpers, splice_helpers
+
+            path = changed[0]
+            p_file, c_file = Path(parent_ws) / path, Path(candidate) / path
+            if p_file.is_file() and c_file.is_file():
+                parent_src, cand_src = p_file.read_text(encoding="utf-8"), c_file.read_text(encoding="utf-8")
+                helpers = changed_top_level_helpers(parent_src, cand_src)
+                if helpers:
+                    pdata = dict(
+                        feedback,
+                        views=["A", "B"],
+                        path=path,
+                        changed_helpers=sorted(helpers),
+                    )
+                    part = PartialHelpers.model_validate(
+                        self.call(
+                            "p5_partial",
+                            pdata,
+                            PartialHelpers,
+                            [feedback["views"][k]["path"] for k in ("A", "B")],
+                            once=True,
+                        )
+                    )
+                    write(wd / "partial-helpers.json", part.model_dump())
+                    if independent_helpers(parent_src, cand_src, part.retain_functions):
+                        spliced = splice_helpers(parent_src, cand_src, part.retain_functions)
+                        retry["retain_only"] = True
+                        return retry, {path: spliced}
         return retry, {path: (candidate / path).read_text() for path in changed}
 
 

@@ -1,0 +1,3 @@
+Return only JSON matching response_schema. The two attached renders are A and B in that order from a rejected single-file edit. Inspect the changed top-level helper functions in `changed_helpers` and the A/B verdict feedback.
+
+If a strict subset of independent top-level helper functions clearly improved visible parts while other changed helpers caused the regression, return those function names in `retain_functions`. If the changes are tightly coupled or separation is uncertain, return `retain_functions: []`. Never include `build` unless explicitly listed. Output data only.

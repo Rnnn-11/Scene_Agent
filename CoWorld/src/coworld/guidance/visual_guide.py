@@ -54,13 +54,27 @@ def build_four_slot_prompt(
     visible_context: str,
     refinement_focus: str,
     style_fallback: str = '',
+    reference_mode: Literal['concept', 'redesign', 'appearance'] = 'appearance',
 ) -> PromptSpec:
     """Build a deterministic 4-slot edit prompt locking layout/camera while enriching visual detail."""
-    slot1 = (
-        'Edit this 3D scene render in place while strictly preserving the exact camera viewpoint, '
-        'framing, perspective, object count, spatial layout, footprints, and major silhouettes. '
-        'Do not add or remove major structures, do not change building floor counts, and do not move objects.'
-    )
+    if reference_mode == 'redesign':
+        slot1 = (
+            'Refine this 3D scene render while strictly preserving the exact camera viewpoint, '
+            'framing, object count, footprints, building storey counts, spatial topology, and physical contacts. '
+            'Replace crude placeholder or blocky secondary silhouettes (such as foliage crowns, fixture trim, '
+            'furniture craft, window details, roof ornaments, and surface micro-dressing) with realistic, well-crafted forms.'
+        )
+    elif reference_mode == 'concept':
+        slot1 = (
+            'Explore high-craft architectural and environmental visual design inspired by this framing '
+            'while keeping the core zone layout, lighting mood, and required subjects recognizable.'
+        )
+    else:
+        slot1 = (
+            'Edit this 3D scene render in place while strictly preserving the exact camera viewpoint, '
+            'framing, perspective, object count, spatial layout, footprints, and major silhouettes. '
+            'Do not add or remove major structures, do not change building floor counts, and do not move objects.'
+        )
     if style_bible is not None:
         forbidden = (
             f" Avoid: {', '.join(style_bible.forbidden_features)}."
@@ -113,11 +127,21 @@ def check_cross_view_consistency(view_a_path: Path | str, view_b_path: Path | st
     }
 
 
-def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
+def run_visual_guidance(
+    daemon,
+    *,
+    dest_dir,
+    seed=0,
+    max_repairs=0,
+    reference_mode: Literal['concept', 'redesign', 'appearance'] = 'appearance',
+    p5_audit_fn=None,
+    **kwargs,
+):
     """Keep every rejected reference separate and reuse its receipt after interruption."""
     focus = kwargs['refinement_focus']
     dest = Path(dest_dir)
-    result = _generate_reference(daemon, dest_dir=dest, seed=seed, **kwargs)
+    kwargs['reference_mode'] = reference_mode
+    result = _generate_reference(daemon, dest_dir=dest, seed=seed, p5_audit_fn=p5_audit_fn, **kwargs)
     total_execs = 0 if result.generation_metrics.get('cache_hit') else 1
     internal_retries = 0
     attempt_dirs = [str(dest)]
@@ -126,8 +150,10 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
         return {
             'admitted': item.admitted,
             'tier': getattr(item.admission, 'tier', 'unknown'),
+            'reference_mode': reference_mode,
             'rejection_codes': list(getattr(item.admission, 'rejection_codes', [])),
             'reasons': list(item.admission.reasons),
+            'p5_audit': item.generation_metrics.get('p5_audit'),
         }
 
     corrections = {
@@ -137,6 +163,7 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
         'identity': 'Preserve each existing part, its outline, scale and attachment points.',
         'composition': 'Edit only surface finishes in place. Keep the background and camera fixed.',
         'exposure': 'Preserve input luminance, contrast, shadows and white balance.',
+        'p5_ref_audit': 'Preserve every original visible object, avoid inventing unrequested heroes, and replace blocky placeholders with natural detailed geometry.',
     }
     attempts = [summary(result)]
     for attempt in range(1, max_repairs + 1):
@@ -144,9 +171,10 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
             break
         retry_dir = dest.with_name(f'{dest.name}-repair-{attempt}')
         # Keep diagnostic scores and rejection messages in the audit trail.
+        audit_hint = ((attempts[-1].get('p5_audit') or {}).get('retry_hint') or '').strip()
         advice = ' '.join(corrections[code] for code in attempts[-1]['rejection_codes'] if code in corrections)
-        kwargs['refinement_focus'] = focus + ' ' + (advice or 'Preserve the original layout, framing and proportions.')
-        result = _generate_reference(daemon, dest_dir=retry_dir, seed=seed + attempt, **kwargs)
+        kwargs['refinement_focus'] = focus + ' ' + (audit_hint or advice or 'Preserve the original layout, framing and proportions.')
+        result = _generate_reference(daemon, dest_dir=retry_dir, seed=seed + attempt, p5_audit_fn=p5_audit_fn, **kwargs)
         internal_retries = attempt
         if not result.generation_metrics.get('cache_hit'):
             total_execs += 1
@@ -157,6 +185,7 @@ def run_visual_guidance(daemon, *, dest_dir, seed=0, max_repairs=0, **kwargs):
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs
     result.generation_metrics['admission_attempts'] = attempts
+    result.generation_metrics['reference_mode'] = reference_mode
     return result
 
 
@@ -180,6 +209,8 @@ def _generate_reference(
     seed: int = 0,
     extra_images: list[Path | str] | tuple[Path | str, ...] = (),
     lookdev_frozen: bool = False,
+    reference_mode: Literal['concept', 'redesign', 'appearance'] = 'appearance',
+    p5_audit_fn=None,
 ) -> GuidanceResult:
     """Run one context-aware Render-to-Edit cycle: 4-slot prompt -> Qwen daemon -> honest validation -> archive."""
     dest = Path(dest_dir)
@@ -191,6 +222,7 @@ def _generate_reference(
         visible_context=visible_context,
         refinement_focus=refinement_focus,
         style_fallback=style_fallback,
+        reference_mode=reference_mode,
     )
     target_out = dest / 'target.png'
     # Blender PNG timestamps change on recapture. Bind guidance to actual pixel content.
@@ -229,6 +261,40 @@ def _generate_reference(
         semantic_review=semantic_review,
         lookdev_frozen=lookdev_frozen,
     )
+    if p5_audit_fn is not None:
+        from ..v5.p5_refs import spatial_permission_guards
+
+        audit_res = p5_audit_fn(source_image, target_out, reference_mode, dest)
+        if isinstance(audit_res, dict):
+            metrics = dict(metrics, p5_audit=audit_res)
+            if not audit_res.get('approved', True):
+                rej_codes = list(admission.rejection_codes)
+                if 'p5_ref_audit' not in rej_codes:
+                    rej_codes.append('p5_ref_audit')
+                reasons = list(admission.reasons) + [f"P5 audit rejected: {audit_res.get('reason', '')}"]
+                admission = admission.model_copy(
+                    update={
+                        'admitted': False,
+                        'tier': 'Rejected',
+                        'geometry_authorized': False,
+                        'fallback_mode': 'code_only',
+                        'rejection_codes': rej_codes,
+                        'reasons': reasons,
+                    }
+                )
+        geom_verified = (
+            validation.silhouette_consistency.status == 'verified'
+            and validation.depth_order_consistency.status == 'verified'
+            and bool(admission.geometry_authorized)
+        )
+        allowed_g, forbidden_g = spatial_permission_guards(
+            allowed_uses=list(admission.allowed_uses),
+            forbidden_uses=list(admission.forbidden_uses),
+            geometric_verified=geom_verified,
+        )
+        admission = admission.model_copy(
+            update={'allowed_uses': allowed_g, 'forbidden_uses': forbidden_g}
+        )
     prompt_payload = {
         **prompt_spec.model_dump(),
         'seed': seed,
