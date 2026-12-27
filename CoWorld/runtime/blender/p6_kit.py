@@ -83,36 +83,39 @@ def window_recess(
     mullions=1,
     shutter_mat=None,
 ):
-    """Build a recessed glazed opening with jambs, sill, lintel, mullions and optional shutters."""
+    """Build a recessed glazed opening strictly inside (width, height, depth) around center."""
     nid = anchor['coworld_id']
     cx, cy, cz = center
     side = 1.0 if wall_side >= 0 else -1.0
+    w = max(0.06, float(width))
+    h = max(0.06, float(height))
     d = max(0.02, float(depth))
-    t = max(0.02, min(width, height) * 0.08)
+    opening_w = w * 0.64 if shutter_mat is not None else w
+    t = max(0.02, min(opening_w, h) * 0.08)
     parts = []
-    # Glazed pane set slightly behind the outer frame plane.
-    parts.append(_add_box(name + '_pane', (max(0.02, width - t), max(0.02, height - t), d * 0.35),
-                          (cx, cy, cz - side * d * 0.18), glass_mat, anchor, collection, nid))
-    # Jambs + top/bottom surround.
+    # Glazed pane set behind the outer frame plane, strictly inside [-d/2, +d/2].
+    parts.append(_add_box(name + '_pane', (max(0.02, opening_w - t), max(0.02, h - t), d * 0.30),
+                          (cx, cy, cz - side * d * 0.25), glass_mat, anchor, collection, nid))
+    # Jambs + top/bottom surround strictly inside (opening_w, h, d).
     for sign, tag in ((-1, 'l'), (1, 'r')):
-        parts.append(_add_box(f'{name}_jamb_{tag}', (t, height, d * 0.7),
-                              (cx + sign * (width - t) * 0.5, cy, cz), frame_mat, anchor, collection, nid))
+        parts.append(_add_box(f'{name}_jamb_{tag}', (t, h, d * 0.70),
+                              (cx + sign * (opening_w - t) * 0.5, cy, cz), frame_mat, anchor, collection, nid))
     if sill:
-        parts.append(_add_box(name + '_sill', (width * 1.08, t * 0.9, d),
-                              (cx, cy - height * 0.5 + t * 0.45, cz + side * d * 0.12), frame_mat, anchor, collection, nid))
+        parts.append(_add_box(name + '_sill', (opening_w, t * 0.9, d),
+                              (cx, cy - h * 0.5 + t * 0.45, cz), frame_mat, anchor, collection, nid))
     if lintel:
-        parts.append(_add_box(name + '_lintel', (width * 1.06, t * 0.85, d * 0.85),
-                              (cx, cy + height * 0.5 - t * 0.425, cz + side * d * 0.08), frame_mat, anchor, collection, nid))
+        parts.append(_add_box(name + '_lintel', (opening_w, t * 0.85, d * 0.90),
+                              (cx, cy + h * 0.5 - t * 0.425, cz + side * d * 0.05), frame_mat, anchor, collection, nid))
     for i in range(max(0, int(mullions))):
         frac = (i + 1) / (int(mullions) + 1)
-        parts.append(_add_box(f'{name}_bar_{i}', (max(0.02, width - 2 * t), t * 0.45, d * 0.45),
-                              (cx, cy + (frac - 0.5) * (height - 2 * t), cz + side * d * 0.06),
+        parts.append(_add_box(f'{name}_bar_{i}', (max(0.02, opening_w - 2 * t), t * 0.45, d * 0.40),
+                              (cx, cy + (frac - 0.5) * (h - 2 * t), cz + side * d * 0.05),
                               frame_mat, anchor, collection, nid))
     if shutter_mat is not None:
-        sw = max(0.04, width * 0.22)
+        sw = w * 0.16
         for sign, tag in ((-1, 'l'), (1, 'r')):
-            parts.append(_add_box(f'{name}_shutter_{tag}', (sw, height * 0.94, d * 0.45),
-                                  (cx + sign * (width * 0.5 + sw * 0.52), cy, cz + side * d * 0.12),
+            parts.append(_add_box(f'{name}_shutter_{tag}', (sw, h * 0.94, d * 0.40),
+                                  (cx + sign * (w * 0.5 - sw * 0.5), cy, cz + side * d * 0.20),
                                   shutter_mat, anchor, collection, nid))
     return parts
 
@@ -161,9 +164,9 @@ def scatter_surface(
             u = instance_seed(nid, f'{seed_salt}-x-{i}')
             v = instance_seed(nid, f'{seed_salt}-z-{i}')
             s = instance_rand(nid, f'{seed_salt}-s-{i}', max(0.35, 1.0 - jitter), 1.0 + jitter)
-            sx = min(ix * s, max(0.01, bx1 - bx0))
-            sy = min(iy * s, max(0.01, by1 - by0))
-            sz = min(iz * s, max(0.01, bz1 - bz0))
+            sx = min(ix * s, bx1 - bx0) if bx1 > bx0 else ix * s
+            sy = min(iy * s, by1 - by0) if by1 > by0 else iy * s
+            sz = min(iz * s, bz1 - bz0) if bz1 > bz0 else iz * s
             x = (bx0 + sx * 0.5) + max(0.0, (bx1 - bx0) - sx) * u
             z = (bz0 + sz * 0.5) + max(0.0, (bz1 - bz0) - sz) * v
             y = by0 + sy * 0.5

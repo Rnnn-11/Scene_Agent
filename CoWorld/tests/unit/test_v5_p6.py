@@ -98,6 +98,148 @@ def test_p6_needs_evidence_and_reshoot(tmp_path,monkeypatch):
     assert read(tmp_path/"audit.json")["art_0"]["view"]=="detail"
 
 
+def test_p6_capture_falls_back_to_deterministic_closeup_on_precheck_failure(tmp_path, monkeypatch):
+    from coworld.v5 import p4_views
+
+    ir = _ir(1)
+    cap = _cap(tmp_path, ir)
+    shot = p4_views.Shot(
+        subject="obj_0", position=[0.0, 0.5, 0.0], target=[0.0, 1.0, 0.0],
+        fov=45.0, purpose="geometry", reason="close check"
+    )
+    precheck_calls = []
+
+    def fake_checked(backend, ws, folder, ir_arg, raw):
+        precheck_calls.append(len(raw))
+        # First call (GPT's single shot) fails precheck; second call (deterministic fallback) passes!
+        if len(precheck_calls) == 1:
+            return []
+        return [raw[0]]
+
+    monkeypatch.setattr(p4_views, "checked", fake_checked)
+    monkeypatch.setattr(p6, "_apply_post_render_gate", lambda extra, **kw: set())
+    monkeypatch.setattr(p4_views, "append_views", lambda c, e, u: None)
+
+    class DummyBackend:
+        def capture_views_and_masks(self, ws, out, *, ir, cameras, interior):
+            names = [c.name for c in cameras]
+            return SimpleNamespace(
+                cameras=cameras,
+                rgb_paths={n: cap.rgb_paths["test"] for n in names},
+                mask_paths={n: cap.rgb_paths["test"] for n in names},
+                temporal={},
+                coverage={"obj_0": {"per_view": {n: 1200 for n in names}}},
+            )
+
+    used = p6._capture([shot], cap, DummyBackend(), tmp_path, tmp_path / "extra", ir, 0)
+    assert len(precheck_calls) == 2 and len(used) == 1 and used[0].startswith("p6_fallback_0_0_")
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="Blender required")
+def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkeypatch):
+    """Regression test: batch 1 citing an overview already in regression() must not pass cameras=[] to Blender."""
+    from pathlib import Path
+    from coworld.optimization.hero_refine import BlindABVerdict
+    from coworld.scene_records import ScenePlan
+    from coworld.v5 import V5Drivers, run_v5
+    from coworld.world.style import StyleBible
+
+    ir = _ir(4)
+    plan = ScenePlan(
+        intent_sha256="test", capabilities=[], assumptions=[], spatial_relations=[],
+        edit_granularity="object",
+        regions=[{"id": "room", "zone": "Hall", "center": [3, 2, 0], "extents": [16, 6, 12],
+                  "editable_paths": [], "shared_resources": [], "neighbors": []}],
+        acceptance=[{"id": "open", "text": "reopen", "intent_ids": [], "method": "native_reopen", "hard": True}],
+    )
+    style = StyleBible(
+        architecture_language="studio", geometry_vocabulary=["forms"], material_palette=["wood"],
+        color_palette=["#886644"], lighting="daylight", weather="clear", detail_density="high",
+        age_and_weathering="light", vegetation="none", forbidden_features=[],
+    )
+    monkeypatch.setattr("coworld.optimization.hero_refine.secrets.choice", lambda _: "A")
+    palette = ["#c82020", "#2050c8", "#20a848", "#c88820"]
+    step = [0]
+
+    def author(packet, cand_ws):
+        col = palette[step[0] % len(palette)]
+        step[0] += 1
+        for rel in packet["allowed_paths"]:
+            p = cand_ws / rel
+            txt = p.read_text()
+            for old in ("#b89f87", *palette):
+                if old in txt and old != col:
+                    txt = txt.replace(old, col, 1)
+                    break
+            p.write_text(txt)
+
+    parity = [0]
+
+    def judge(*args):
+        w = "A" if parity[0] % 2 == 0 else "B"
+        parity[0] += 1
+        return BlindABVerdict(
+            winner=w, accepted=True, gain=0.14, geometry=0.92, material=0.94, spatial=0.92,
+            other_scores={"geometry": 0.78, "material": 0.80, "spatial": 0.78},
+        )
+
+    audit_calls = [0]
+
+    def observe(stage, data, schema, images, **kw):
+        if stage == "p6_design":
+            return schema(designs=[dict(prototype=p["id"], detail="standard", silhouette="tree",
+                components="trunk and crown", materials="bark", variation="seed") for p in data["prototypes"]])
+        if stage == "p5_overview_camera":
+            return schema(approved=True, summary="ok",
+                          verdicts=[dict(name=c["name"], qualified=True) for c in data["cameras"]])
+        if stage == "p6_environment":
+            return schema(assessment="ok")
+        if stage == "p6_audit":
+            audit_calls[0] += 1
+            # First pre_anchor pass marks all 4 families refine citing an existing overview view -> 2 batches (3 + 1)!
+            status = "refine" if data["phase"] == "pre_anchor" else "verified"
+            rows = []
+            for pid, fam in data["families"].items():
+                nid = fam["best"]
+                view = next(iter(data["measured"][nid]))
+                row = dict(prototype=pid, instance=nid, status=status, evidence="checked", view=view)
+                if status == "refine":
+                    row["design"] = "improve material tone"
+                rows.append(row)
+            return schema(findings=rows)
+        if stage == "p4_inspection_plan":
+            return schema(priority="material")
+        if stage == "p4_inspection_review":
+            return schema(action="accept")
+        if stage == "p4_visual_gap":
+            res = schema(gaps=[])
+            return kw["check"](res) if kw.get("check") else res
+        if stage == "p5_ref_audit":
+            return schema(approved=True, craft_score=0.9, reason="ok")
+        raise AssertionError(stage)
+
+    cfg = V5Config(arm="Q3", p6=True, qwen_mock=True, blender_capture_size=[128, 96],
+                   blender_capture_samples=1, max_failed_repairs=1, max_capture_attempts=1)
+    drivers = V5Drivers(
+        plan_fn=lambda *_: (plan, ir, style),
+        requirements_fn=lambda ctx: {"requirements": [{"index": 0, "rules": []}]},
+        observation_fn=observe,
+        author_global_fn=author,
+        author_hero_fn=author,
+        ab_judge_fn=judge,
+        inspect_fn=lambda *_: {k: {"geometry": 0.95, "material": 0.95, "spatial": 0.95}
+                               for k in ([p.id for p in ir.prototypes] + ["region/room"])},
+        independent_judge_fn=lambda brief, views, dynamic: {
+            "overall": 0.92, "passed": True,
+            "findings": [{"index": 0, "passed": True, "evidence": "ok", "views": [next(iter(views))]}],
+        },
+        backend_cfg={"sandbox": "landlock", "timeout_s": 90},
+    )
+    done = run_v5(tmp_path / "run", "Four display trees", cfg, drivers)
+    assert done["status"] == "scored", done.get("error")
+    assert "p5-pre-batch-0" in done["checkpoints"] and "p5-pre-batch-1" in done["checkpoints"]
+
+
 def test_p6_environment_exposes_locked_fields_and_returns_proposals(tmp_path):
     from coworld.scene_records import ScenePlan
     from coworld.world.lookdev import lookdev_from_intent
@@ -177,8 +319,18 @@ b_parts=branch_network('bn',[(0,0,0),(0,1.2,0)],[.12,.06],[([(0,.6,0),(.4,1.1,0)
 w_parts=window_recess('win',(0,1.0,.5),.8,1.1,.08,1,m_wood,m_glass,api_anchor,c,mullions=1,shutter_mat=m_wood)
 t_parts=trim_moulding('cornice',(2.0,.18,.12),(0,2.0,.5),m_wood,api_anchor,c,tiers=3)
 s_obj=scatter_surface('pebbles',(-.5,0,-.5),(.5,.1,.5),8,(.08,.04,.08),m_wood,api_anchor,c)
+s_flat=scatter_surface('flat_pebbles',(-.5,0,-.5),(.5,0,.5),6,(.08,.08,.08),m_wood,api_anchor,c,jitter=0.0)
+bpy.context.view_layer.update()
 assert len(b_parts)==2 and len(w_parts)>=6 and len(t_parts)==3 and len(s_obj.data.vertices)>0
-assert all(o['coworld_id']=='api_test' for o in (*b_parts,*w_parts,*t_parts,s_obj))
+assert all(o['coworld_id']=='api_test' for o in (*b_parts,*w_parts,*t_parts,s_obj,s_flat))
+# window_recess must remain strictly inside its declared (width, height, depth) around center (0, 1.0, 0.5).
+for o in w_parts:
+    for v in o.data.vertices:
+        p = o.matrix_world @ v.co
+        assert abs(p.x) <= 0.4001 and 0.4499 <= p.y <= 1.5501 and 0.4599 <= p.z <= 0.5401, (o.name, p[:])
+# scatter_surface on a flat plane (by0 == by1 == 0) must keep item height (~0.08), not squash to 0.01!
+flat_ys = [(s_flat.matrix_world @ v.co).y for v in s_flat.data.vertices]
+assert max(flat_ys) > 0.06, max(flat_ys)
 spec['volumes']=[dict(solid,id='a'+str(i),base=[i,0,0],kind='solid' if i else 'void',
                       size=[1,1,1],yaw=0) for i in range(-1,2)]
 a=build_parametric(spec,proto,c,root)

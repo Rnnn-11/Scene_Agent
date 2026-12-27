@@ -4,12 +4,13 @@ from typing import Literal
 
 from pydantic import Field
 
-from ..backends import CameraSpec
+from ..backends import CameraSpec, build_inspection_cameras
 from ..contracts import Strict
 from ..workspace import Failure, write
 from . import p4_views, p5_art
 from .agent_decisions import LookdevAdjustment
 from .evidence import _apply_post_render_gate
+from .inspector import generate_focus_candidates
 from .p5_scene import Layout
 from .wm0_ideation import wm0_shot_entries
 
@@ -116,6 +117,28 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
     raw = [(CameraSpec(name=f'p6_detail_{page}_{i}',frame=s.frame,position=s.position,
                        target=s.target,fov=s.fov),s.subject) for i,s in enumerate(shots)]
     valid = p4_views.checked(backend,ws,folder/'precheck',ir,raw)
+    covered = {nid for _, nid in valid}
+    missing = [s for s in shots if s.subject not in covered]
+    if missing:
+        fallback_raw = []
+        for i, s in enumerate(missing):
+            cands = list(build_inspection_cameras(ir, hero_target=s.subject)[1])
+            cands.extend(
+                generate_focus_candidates(
+                    ir, s.subject,
+                    azimuths_deg=(0.0, 90.0, 180.0, 270.0),
+                    elevation_scales=(0.35, 0.85),
+                    distance_scales=(1.6,),
+                )
+            )
+            for j, c in enumerate(cands):
+                fallback_raw.append(
+                    (c.model_copy(update={'name': f'p6_fallback_{page}_{i}_{j}', 'frame': s.frame}), s.subject)
+                )
+        for cam, nid in p4_views.checked(backend, ws, folder / 'precheck-fallback', ir, fallback_raw):
+            if nid not in covered:
+                valid.append((cam, nid))
+                covered.add(nid)
     if not valid:
         return []
     extra = backend.capture_views_and_masks(ws,folder/'views',ir=ir,

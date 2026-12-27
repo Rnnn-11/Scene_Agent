@@ -1777,15 +1777,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             # Never reuse a render captured before an accepted batch, even on resume.
             cameras = p4_views.regression(ir, overviews=p5_overviews)
             known = {c.name for c in cameras}
-            cameras.extend(CameraSpec.model_validate(c) for c in extra if c['name'] not in known)
+            added = [CameraSpec.model_validate(c) for c in extra if c['name'] not in known]
+            cameras.extend(added)
             key = 'p5-render-' + digest(canonical([state.workspace_hash, [c.model_dump() for c in cameras]]))
             if key not in state.checkpoints:
-                if cfg.p6 and extra:
+                if cfg.p6 and added:
                     # Reuse only exact, hash-checked parent frames. Extra close-ups alone need rendering.
                     cap = art_capture()
                     more = backend.capture_views_and_masks(
                         Path(state.workspace), run / 'inspection' / key, ir=ir,
-                        cameras=[c for c in cameras if c.name not in known], interior=ir.interior)
+                        cameras=added, interior=ir.interior)
                     p4_views.append_views(cap, more, list(more.rgb_paths))
                     keep_cap(key, cap)
                     save()
@@ -3738,7 +3739,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             gate_fin = backend.validate_gates(ws_fin, folder / 'gates', ir=ir, use_cache=False)
                             if gate_fin.passed:
                                 samples_fin = gate_fin.checks['blender_reopen_and_bvh']['samples']
-                                cap_fin = inspect_views(backend, ws_fin, folder, ir, cfg)
+                                cap_fin = inspect_views(
+                                    backend, ws_fin, folder, ir, cfg, overview_cameras=p5_overviews
+                                )
                                 requirements.supplement(backend, ws_fin, folder / 'groups', ir, inventory, cap_fin)
                                 if cfg.active_views:
                                     gaps_fin = requirements.measure(ir, inventory, cap_fin.coverage, samples_fin)
