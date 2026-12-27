@@ -253,6 +253,7 @@ def main():
     parser.add_argument('--case')
     parser.add_argument('--arm', choices=[*'CDEFG', 'Q3', 'E2', 'E3'])
     parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
+    parser.add_argument('--p6', action='store_true', help='P6 designed builds, environment and asset audits')
     parser.add_argument('--p5', action='store_true', help='P5 directed generation and scene review')
     parser.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
                       help='P4 A active views, B graded review, C both, D both with incremental review')
@@ -304,6 +305,10 @@ def main():
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
     if resume and ((args.p3 and not frozen.get('p3')) or (args.wm0 and not frozen.get('enable_wm0'))):
         raise SystemExit('Cannot enable P3 or WM0 on resume')
+    if resume and args.p6 and not frozen.get('p6'):
+        raise SystemExit('Cannot enable P6 on resume')
+    if args.p6 and (arm not in ('Q3', 'E3') or args.p4 not in (None, 'D')):
+        raise SystemExit('P6 requires Q3 or E3 and includes P4 D')
     if resume and args.p5 and not frozen.get('p5'):
         raise SystemExit('Cannot enable P5 on resume')
     if args.p5 and (arm not in ('Q3', 'E3') or args.p4 not in (None, 'D')):
@@ -317,7 +322,9 @@ def main():
     if args.wm0 and (args.baseline_run or arm not in ('Q3', 'G', 'E3')):
         raise SystemExit('--wm0 requires fresh Q3, G or E3 planning')
     opts = guidance(arm, frozen)
-    if args.p5 or frozen.get('p5'):
+    if args.p6 or frozen.get('p6'):
+        opts.append('--p6')
+    elif args.p5 or frozen.get('p5'):
         opts.append('--p5')
     elif args.p4 or frozen.get('p4'):
         opts.extend(['--p4', args.p4 or frozen['p4']])

@@ -240,6 +240,12 @@ def transact(
 
     def finish(status, errors=(), unauthorized=(), verdict=None, reasons=()):
         ok = status == 'accepted'
+        if (p4 and getattr(p4.cfg, 'p6', False) and len(changed) > 1
+                and status in ('reverted_ab', 'reverted_gate') and packet.get('asset_design')
+                and not unauthorized and set(changed) <= allowed
+                and all((candidate / path).is_file() for path in changed)):
+            # Only in-scope modules from this transaction. Each is revalidated on its own.
+            p4.split_sources = {path: (candidate / path).read_text() for path in changed}
         if qm and target in qm.entries:
             scores = (
                 {k: getattr(verdict, k) for k in ('geometry', 'material', 'spatial', 'motion')}

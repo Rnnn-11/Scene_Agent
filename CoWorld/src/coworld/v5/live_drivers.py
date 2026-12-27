@@ -149,7 +149,7 @@ def check_input(stage, payload):
 
 
 _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
-_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
+_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera', 'p6_audit', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
 _AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
 
 
@@ -601,6 +601,19 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 'Use deterministic instance_spec id variations where allowed. Preserve frozen '
                 'contact faces, animation, occupancy, lighting and world boundaries. Use named '
                 'visual gaps and authorized paths. Never change requirements to improve framing.'))
+        if getattr(cfg, 'p6', False) and not cfg.shared_s3_baseline:
+            context = dict(context, kit_extensions=(
+                'assets.parametric_kit exports: '
+                'sweep_profile(name, centers, radii, mat, anchor, collection, sides=10, horizontal=False), '
+                'lathe(name, profile, mat, anchor, collection, sides=16) with ascending (height, radius) pairs, '
+                'bevelled_panel(name, dims, center, mat, anchor, collection, radius=.01), '
+                'branch_network(name, trunk_points, trunk_radii, branches, mat, anchor, collection, sides=8), '
+                'foliage_cluster(name, lobes, mats, anchor, collection) with (center, radii_xyz) lobes, '
+                'window_recess(name, center, width, height, depth, wall_side, frame_mat, glass_mat, anchor, collection, sill=True, lintel=True, mullions=1, shutter_mat=None), '
+                'trim_moulding(name, span_xyz, center, mat, anchor, collection, profile="stepped", tiers=2), '
+                'material_weathering(mat, grain_xyz, relief=.006), '
+                'scatter_surface(name, bounds_min, bounds_max, count, item_size, mat, anchor, collection, seed_salt="scatter", shape="pebble", jitter=.35). '
+                'Use positive radii. Set anchor["coworld_id"] before calling.'))
         return call(
             'v5_build',
             dict(
@@ -640,6 +653,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     if k in case
                 },
                 scene=ir.model_dump(),
+                **({'family_designs': {k: v for k,v in read(run / 'stage2/p6-design.json').items() if k in ids}}
+                   if getattr(cfg, 'p6', False) and not cfg.shared_s3_baseline and (run / 'stage2/p6-design.json').is_file() else {}),
                 previous=prior,
                 error=error,
                 **({'contact_repair': (

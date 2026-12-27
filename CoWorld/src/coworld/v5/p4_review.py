@@ -124,6 +124,7 @@ class EditReview:
         self.importance = None
         self.sent = []
         self.selected = []
+        self.split_sources = {}
 
     def prepare(self, packet, backend, ws, wd, ir, before, stage, target, qm):
         ids = {n["id"] for n in packet["instances"]}
@@ -135,6 +136,10 @@ class EditReview:
             return before
         self.ready = True
         priority = "balanced"
+        if getattr(self.cfg, 'p6', False) and packet.get('retain_only'):
+            # Exact isolated modules have no author turn. Keep full regression and blind swap checks.
+            self.importance = weights(priority)
+            return before
         if self.cfg.active_views:
             before, report = observe(
                 backend,

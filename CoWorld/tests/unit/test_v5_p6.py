@@ -1,0 +1,189 @@
+"""P6 production design, evidence accounting and native geometry contracts."""
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from coworld.backends import BlenderNativeBackend
+from coworld.v5 import V5Config, p6, p5_art
+from coworld.v5.requirements import Inventory
+from coworld.workspace import Failure,read
+from coworld.world.ir import ParametricStyle,Prototype,RecursiveNode,WorldIR
+
+
+def _ir(count=1):
+    return WorldIR(style="test",prototypes=[Prototype(
+        id=f"art_{i}",authoring_mode="parametric",category="sculpture",brief="Handmade sculpture",
+        checks=["grounded"],parametric=ParametricStyle(archetype="tree_foliage")) for i in range(count)],
+        nodes=[RecursiveNode(id=f"obj_{i}", parent="room",region="room",depth=1,layer="core",accessible=False,
+            authoring_mode="parametric",prototype_id=f"art_{i}",base=[2*i,0,0],size=[1,2,1],
+            brief="display",checks=["visible"]) for i in range(count)])
+
+
+def _cap(tmp_path,ir):
+    path=tmp_path/"image.png"
+    Image.new('RGB',(100,100),(120,135,180)).save(path)
+    return SimpleNamespace(rgb_paths={"test":str(path)},cameras=[SimpleNamespace(name="test",track=0)],
+        coverage={n.id:{"per_view":{"test":1800}} for n in ir.nodes})
+
+
+def test_p6_opt_in():
+    assert "p6" not in V5Config(arm="Q3",p5=True).model_dump()
+    cfg=V5Config(arm="E3",p6=True)
+    assert cfg.p5 and cfg.p4=="D" and cfg.p3
+    with pytest.raises(ValidationError):
+        V5Config(arm="E2",p6=True)
+    with pytest.raises(ValidationError):
+        V5Config(arm="Q3",p6=True,p4="B")
+
+
+def test_p6_pages_over_24_and_missing_family(tmp_path):
+    ir=_ir(26)
+    calls=[]
+    def observe(stage,data,schema,images,**kwargs):
+        if stage=="p6_design":
+            calls.append(len(data["prototypes"]))
+            return schema(designs=[dict(prototype=p["id"],detail="hero",silhouette="taper",components="joins",
+                materials="stone",variation="grain") for p in data["prototypes"]])
+        assert stage=="p6_audit" and len(images)==1
+        return schema(findings=[dict(prototype=pid,instance=f["best"],status="placeholder",evidence="blank box",
+            design="model curves",view="test") for pid,f in data["families"].items()])
+    designs=p6.design(ir,{},None,observe)
+    assert calls==[12,12,2] and len(designs)==26
+    args=(ir,_cap(tmp_path,ir),Inventory(requirements=[]),{})
+    tail=(tmp_path,"pre_anchor",None,designs,None,None,None)
+    report=p6.review(*args,observe,*tail)
+    direction=p6.Direction.model_validate(report["direction"])
+    assert len(p5_art.critical(direction,report["families"]))==26
+    assert len(read(tmp_path/"audit.json"))==26
+    def omit(*a,**kw):
+        page=observe(*a,**kw)
+        page.findings.pop()
+        return page
+    with pytest.raises(Failure,match="every requested"):
+        p6.review(*args,omit,*tail)
+
+
+@pytest.mark.parametrize("instance, view", [("obj_0","unknown"),("obj_2","test")])
+def test_p6_cannot_claim_unseen_or_foreign_view(instance,view):
+    page=p6.Audit(findings=[dict(prototype="art_0",instance=instance,status="verified",evidence="good",view=view)])
+    with pytest.raises(Failure):
+        p6.check_audit(page,["art_0"],{"obj_0":{"test":128}},{"art_0":["obj_0"]},1)
+
+
+def test_p6_needs_evidence_and_reshoot(tmp_path,monkeypatch):
+    ir=_ir()
+    cap=_cap(tmp_path,ir)
+    def audit(stage,data,schema,images,**kw):
+        if data["attempt"]:
+            assert "detail" in data["views"]
+            return schema(findings=[dict(prototype="art_0",instance="obj_0",status="verified",
+                evidence="visible curves",view="detail")])
+        return schema(findings=[dict(prototype="art_0",instance="obj_0",status="need_view",evidence="occluded",
+            shot=dict(subject="obj_0",position=[1,2,3],target=[0,1,0],fov=45,purpose="geometry",reason="side"))])
+    args=(ir,cap,Inventory(requirements=[]),{},audit,tmp_path,"pre_anchor",None,{},None,None,None)
+    monkeypatch.setattr(p6,"_capture",lambda *_:[])
+    with pytest.raises(Failure,match="art_0"):
+        p6.review(*args)
+    def reshoot(shots,cap,*args):
+        cap.rgb_paths["detail"]=cap.rgb_paths["test"]
+        # Even if the older view has MORE pixels than the new detail shot, the reshoot view MUST be sent.
+        cap.coverage["obj_0"]["per_view"]["detail"]=900
+        return ["detail"]
+    monkeypatch.setattr(p6,"_capture",reshoot)
+    assert p6.review(*args)["direction"]["treatments"]==[]
+    assert read(tmp_path/"audit.json")["art_0"]["view"]=="detail"
+
+
+def test_p6_environment_exposes_locked_fields_and_returns_proposals(tmp_path):
+    from coworld.scene_records import ScenePlan
+    from coworld.world.lookdev import lookdev_from_intent
+
+    ir = _ir(2)
+    plan = ScenePlan(
+        intent_sha256="test", capabilities=[], assumptions=[], spatial_relations=[],
+        edit_granularity="object",
+        regions=[{"id": "room", "zone": "Hall", "center": [0, 2, 0], "extents": [12, 6, 12],
+                  "editable_paths": [], "shared_resources": [], "neighbors": []}],
+        acceptance=[{"id": "open", "text": "reopen", "intent_ids": [], "method": "native_reopen", "hard": True}],
+    )
+    cap = _cap(tmp_path, ir)
+    ld = lookdev_from_intent("bright gallery", interior=False)
+    ld = ld.model_copy(update={
+        "color_management": ld.color_management.model_copy(update={"protocol_locked": True}),
+        "shared_state": {"declared_sun_angles": {"sun_elevation_deg": 24.0}},
+    })
+    seen = {}
+
+    def call(stage, data, schema, images):
+        assert stage == "p6_environment"
+        seen.update(data)
+        return schema(assessment="horizon needs subtle mist", lighting=dict(
+            keep_current=False, atmosphere_enabled=True, atmosphere_density=0.002, rationale="depth cue"
+        ))
+
+    env = p6.environment(ir, plan, cap, {"prompt": "gallery"}, None, call, {"opt_a"}, ld, "pre_anchor")
+    assert "exposure" in seen["locked_fields"] and "sun_elevation_deg" in seen["locked_fields"]
+    assert seen["optional"] == ["opt_a"]
+    assert env.lighting is not None and env.lighting.atmosphere_enabled is True
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="Blender required")
+def test_p6_kit_rotated_scaled_variants_and_void(tmp_path):
+    ir=_ir()
+    BlenderNativeBackend({}).compile_parametric(ir,None,tmp_path/"base")
+    assert "detailed_builder" not in (tmp_path/"base/assets/parametric_kit.py").read_text()
+    BlenderNativeBackend(dict(p6=True,asset_designs={"art_0":{"detail":"hero"}})).compile_parametric(ir,None,tmp_path)
+    script=tmp_path/"verify.py"
+    script.write_text("""
+import sys,math,bpy
+from mathutils import Vector,Matrix
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).parent))
+from assets.parametric_kit import (
+    build_parametric, branch_network, window_recess, trim_moulding, scatter_surface, _make_material
+)
+root=bpy.data.objects.new('origin',None)
+c=bpy.context.scene.collection
+c.objects.link(root)
+solid=dict(id='solid',kind='solid',base=[-2,1,3],yaw=-28,size=[2,4,3])
+for i,(kind,needed) in enumerate([('lamp_fixture','hood'),('tree_foliage','leaves'),
+                                 ('furniture_set','apron'),('pitched_building','gable')]):
+    spec=dict(id='example'+str(i),size=[3,3,2],scale=[2,3,2],base=[1,0,-4],yaw=17,volumes=[solid],
+              variation=dict(roof_style='stepped',floors=2,window_bays=3))
+    proto=dict(id='art_0',parametric=dict(archetype=kind,facade_detail='shutters'))
+    anchor=build_parametric(spec,proto,c,root)
+    bpy.context.view_layer.update()
+    assert any(needed in o.name for o in anchor.children)
+    pts=[]
+    for o in anchor.children:
+        assert o['coworld_id']==spec['id'] and o.data.materials
+        for v in o.data.vertices:
+            x,y,z=Matrix.Rotation(math.radians(28),3,'Y') @ (o.matrix_world @ v.co-Vector(solid['base']))
+            assert abs(x)<1.0001 and -.0001<=y<=4.0001 and abs(z)<1.5001,(kind,o.name,x,y,z)
+            pts.append(y)
+    assert min(pts)<.0001
+# Verify newly exported public P6 kit APIs work cleanly inside local bounds with ownership tags.
+api_anchor=bpy.data.objects.new('api_test',None)
+api_anchor.parent=root
+api_anchor['coworld_id']='api_test'
+c.objects.link(api_anchor)
+m_wood=_make_material('m_wood','#7a5838',instance_id='api_test')
+m_glass=_make_material('m_glass','#88b0c8',roughness=.15,instance_id='api_test')
+b_parts=branch_network('bn',[(0,0,0),(0,1.2,0)],[.12,.06],[([(0,.6,0),(.4,1.1,0)],[.05,.02])],m_wood,api_anchor,c)
+w_parts=window_recess('win',(0,1.0,.5),.8,1.1,.08,1,m_wood,m_glass,api_anchor,c,mullions=1,shutter_mat=m_wood)
+t_parts=trim_moulding('cornice',(2.0,.18,.12),(0,2.0,.5),m_wood,api_anchor,c,tiers=3)
+s_obj=scatter_surface('pebbles',(-.5,0,-.5),(.5,.1,.5),8,(.08,.04,.08),m_wood,api_anchor,c)
+assert len(b_parts)==2 and len(w_parts)>=6 and len(t_parts)==3 and len(s_obj.data.vertices)>0
+assert all(o['coworld_id']=='api_test' for o in (*b_parts,*w_parts,*t_parts,s_obj))
+spec['volumes']=[dict(solid,id='a'+str(i),base=[i,0,0],kind='solid' if i else 'void',
+                      size=[1,1,1],yaw=0) for i in range(-1,2)]
+a=build_parametric(spec,proto,c,root)
+bpy.context.view_layer.update()
+assert len(a.children)==2
+assert all(abs((o.matrix_world@v.co).x)>.49 for o in a.children for v in o.data.vertices)
+""")
+    subprocess.run(["blender","-b","-t","2","--factory-startup","--python-exit-code","1","-P",str(script)],check=True,timeout=90)

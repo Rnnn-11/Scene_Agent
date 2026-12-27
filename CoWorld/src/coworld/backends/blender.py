@@ -547,7 +547,13 @@ class BlenderNativeBackend:
         assets_dir.mkdir(parents=True, exist_ok=True)
         (assets_dir / '__init__.py').write_text('', encoding='utf-8')
         kit_path = assets_dir / 'parametric_kit.py'
-        kit_path.write_text(PARAMETRIC_KIT_PY, encoding='utf-8')
+        kit = PARAMETRIC_KIT_PY
+        if self.cfg.get('p6'):
+            # Forked S3 workspaces retain their original kit. Only fresh builds reach this compiler.
+            levels = {k: v['detail'] for k, v in self.cfg.get('asset_designs', {}).items()}
+            kit += f'\n_P6_LEVELS = {levels!r}\n_basic_builder = build_parametric\n'
+            kit += (RUNTIME / 'p6_kit.py').read_text() + '\nbuild_parametric = detailed_builder\n'
+        kit_path.write_text(kit, encoding='utf-8')
 
         compiled: dict[str, str] = {}
         hashes: dict[str, str] = {}

@@ -591,7 +591,8 @@ def test_r3_p1_5_live_drivers_wire_real_diagnose_and_joint_edit_hooks(tmp_path):
 
 @pytest.mark.skipif(not all(shutil.which(x) for x in ('blender', 'ffmpeg', 'ffprobe')),
                     reason='needs Blender and ffmpeg')
-def test_p5_e3_repaired_local_first_frame(tmp_path):
+@pytest.mark.parametrize('p6', [False, True])
+def test_p5_e3_repaired_local_first_frame(tmp_path, p6):
     """The selected WM2 retry, including its own camera, must reach the video adapter."""
     from coworld.workspace import canonical, digest
 
@@ -601,6 +602,14 @@ def test_p5_e3_repaired_local_first_frame(tmp_path):
         if stage == 'p5_overview_camera':
             return schema(approved=True, summary='well framed',
                           verdicts=[dict(name=v['name'], qualified=True) for v in data['cameras']])
+        if stage == 'p6_design':
+            return schema(designs=[dict(prototype='hero_beacon', detail='hero', silhouette='pillar',
+                components='body with trim', materials='stone', variation='veining')])
+        if stage == 'p6_environment':
+            return schema(assessment='suitable')
+        if stage == 'p6_audit':
+            return schema(findings=[dict(prototype='hero_beacon', instance='beacon_01',
+                status='verified', view=next(iter(data['measured']['beacon_01'])), evidence='visible')])
         if stage == 'p5_direct':
             return schema(assessment='suitable')
         if stage == 'p5_ref_audit':
@@ -617,7 +626,7 @@ def test_p5_e3_repaired_local_first_frame(tmp_path):
             return schema(indices=[0, 2], reason='distinct poses')
         raise AssertionError(stage)
 
-    cfg = V5Config(arm='E3', p5=True, qwen_mock=True, video_backend='solar_single_gpu',
+    cfg = V5Config(arm='E3', p5=True, p6=p6, qwen_mock=True, video_backend='solar_single_gpu',
                    video_mock=True, blender_capture_size=[128, 96], blender_capture_samples=1,
                    max_capture_attempts=1)
     drivers = V5Drivers(
@@ -630,7 +639,12 @@ def test_p5_e3_repaired_local_first_frame(tmp_path):
         backend_cfg={'sandbox': 'landlock', 'timeout_s': 60},
     )
     state = run_v5(tmp_path, PROMPT, cfg, drivers)
-    assert state['status'] == 'scored'
+    assert state['status'] == 'scored', state.get('error')
+    if p6:
+        assert (tmp_path/'stage2/p6-design.json').exists()
+        assert (tmp_path/'stage3/p6-environment.json').exists()
+        assert read(tmp_path/'stage3/p5-pre-anchor/audit.json')['hero_beacon']['status']=='verified'
+        assert read(tmp_path/'experiment-report.json')['paired_q']['profile']=='p6'
     receipts = {r['request_id']: r for f in (tmp_path/'v531/reference-receipts').glob('*.json')
                 for r in [read(f)]}
     image = receipts['rq-wm2-sched-hero_beacon']

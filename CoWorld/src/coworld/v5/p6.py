@@ -1,0 +1,202 @@
+"""Opt-in production design and measured asset sign-off for fresh builds and S3 forks."""
+import math
+from typing import Literal
+
+from pydantic import Field
+
+from ..backends import CameraSpec
+from ..contracts import Strict
+from ..workspace import Failure, write
+from . import p4_views, p5_art
+from .agent_decisions import LookdevAdjustment
+from .evidence import _apply_post_render_gate
+from .p5_scene import Layout
+from .wm0_ideation import wm0_shot_entries
+
+
+class Design(Strict):
+    prototype: str
+    detail: Literal['hero', 'standard', 'economy']
+    silhouette: str = Field(min_length=1, max_length=250)
+    components: str = Field(min_length=1, max_length=420)
+    materials: str = Field(min_length=1, max_length=250)
+    variation: str = Field(min_length=1, max_length=250)
+
+
+class DesignPage(Strict):
+    designs: list[Design] = Field(min_length=1, max_length=12)
+
+
+class Environment(Strict):
+    assessment: str = Field(min_length=1, max_length=1000)
+    layout: Layout | None = None
+    lighting: LookdevAdjustment | None = None
+
+
+class Finding(Strict):
+    prototype: str
+    status: Literal['verified','refine','placeholder','need_view']
+    evidence: str = Field(min_length=1, max_length=400)
+    instance: str
+    view: str | None = None
+    design: str | None = Field(default=None, min_length=1,max_length=700)
+    shot: p4_views.Shot | None = None
+
+
+class Audit(Strict):
+    findings: list[Finding] = Field(min_length=1, max_length=8)
+
+
+class Direction(p5_art.Direction):
+    # Coverage is validated per page. Do not truncate the combined work list.
+    treatments: list[p5_art.Treatment] = Field(default_factory=list)
+
+
+def _exact(items, ids):
+    if len(items) != len(ids) or {r.prototype for r in items} != set(ids):
+        raise Failure('invalid_response', 'return one item for every requested prototype')
+
+
+def design(ir, brief, wm0, call):
+    if not call:
+        raise Failure('missing_driver', 'P6 design requires an observation driver')
+    concepts = wm0_shot_entries(wm0)
+    result = {}
+    for start in range(0,len(ir.prototypes),12):
+        group = ir.prototypes[start:start+12]
+        ids = {p.id for p in group}
+        payload = dict(brief=brief, interior=ir.interior, prototypes=[p.model_dump() for p in group],
+            style=ir.style_bible.model_dump() if ir.style_bible else None,
+            geometry=p4_views.compact(ir,{n.id for n in ir.nodes if n.prototype_id in ids})['nodes'],
+            concepts=[s['shot_id'] for s in concepts])
+        def check(page):
+            _exact(page.designs, ids)
+            return page
+        page = call('p6_design',payload,DesignPage,[s['path'] for s in concepts],check=check)
+        for item in check(DesignPage.model_validate(page)).designs:
+            result[item.prototype]=item.model_dump()
+    return result
+
+
+def environment(ir,plan,cap,brief,wm0,call,optional,lookdev,phase):
+    concepts = wm0_shot_entries(wm0)
+    names = list(cap.rgb_paths)
+    if not names:
+        raise Failure('invalid_capture','no environment views')
+    locked = list(lookdev.shared_state.get('declared_sun_angles') or {})
+    if lookdev.color_management.protocol_locked:
+        locked.append('exposure')
+    data = dict(brief=brief,phase=phase,scene=p4_views.compact(ir),views=names,
+        lookdev=lookdev.model_dump(),locked_fields=locked,optional=sorted(optional),
+        regions=[r.model_dump() for r in plan.regions],
+        supports={n.id:n.support for n in ir.nodes if n.support},
+        contacts=[[r.subject,r.relation,r.target] for r in ir.spatial_relations])
+    images=[cap.rgb_paths[name] for name in names]+[s['path'] for s in concepts]
+    return Environment.model_validate(call('p6_environment', data, Environment, images))
+
+
+def check_audit(page, ids, visible, members, last_frame):
+    _exact(page.findings,ids)
+    for row in page.findings:
+        if row.instance not in members[row.prototype]:
+            raise Failure('invalid_response','wrong prototype membership')
+        if row.status=='need_view':
+            s = row.shot
+            if (not s or s.subject!=row.instance or s.frame>last_frame
+                    or not .15 < math.dist(s.position,s.target) < 1e5):
+                raise Failure('invalid_response','provide one valid camera for this instance')
+        elif not visible.get(row.instance,{}).get(row.view):
+            raise Failure('invalid_response','cite an attached view with measured target pixels')
+        elif row.status in ('placeholder','refine') and not row.design:
+            raise Failure('invalid_response','supply a concrete repair design')
+    return page
+
+
+def _capture(shots, cap, backend, ws, folder, ir, page):
+    raw = [(CameraSpec(name=f'p6_detail_{page}_{i}',frame=s.frame,position=s.position,
+                       target=s.target,fov=s.fov),s.subject) for i,s in enumerate(shots)]
+    valid = p4_views.checked(backend,ws,folder/'precheck',ir,raw)
+    if not valid:
+        return []
+    extra = backend.capture_views_and_masks(ws,folder/'views',ir=ir,
+        cameras=[c for c,_ in valid],interior=ir.interior)
+    bad = _apply_post_render_gate(extra,post_checks=[])
+    used = [c.name for c,n in valid if c.name not in bad and extra.coverage[n]['per_view'].get(c.name,0)>=64]
+    p4_views.append_views(cap,extra,used)
+    return used
+
+
+def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0):
+    families=p5_art.priorities(ir,cap,inventory)
+    members={p:[n.id for n in ir.nodes if n.prototype_id==p] for p in families}
+    required={i for _,r in inventory.rules() for b in r.instances for i in (b.subject_id,b.counterpart_id)}
+    previous={t['prototype']:t for t in (prior or {}).get('treatments',[])}
+    ids=sorted(families,key=lambda p:('SABCD'.index(families[p]['grade']),-families[p]['rank'],p))
+    records={}
+    pending=[]
+    for p in ids:
+        family=families[p]
+        family['mandatory']=(family['grade'] in ('S','A') or bool(required.intersection(members[p]))
+                            or bool(previous.get(p,{}).get('placeholder')))
+        if family['grade']=='D' and not family['mandatory']:
+            records[p]=dict(status='offscreen')
+        else:
+            pending.append(p)
+    last_frame=max([1]+[f for tr in ir.camera_graph+ir.motion_graph
+                        for f in tr.get('frames') or [1+i*24 for i in range(len(tr['points']))]])
+    concepts=wm0_shot_entries(wm0)
+    treatments=[]
+    for start in range(0,len(pending),8):
+        group=pending[start:start+8]
+        reshoot_views=[]
+        for attempt in range(2):
+            nodes={n for p in group for n in members[p]}
+            pixels={n:{k:v for k,v in cap.coverage[n]['per_view'].items()
+                       if v>=64 and k in cap.rgb_paths} for n in nodes}
+            # Each family can nominate a close view and a distinct instance for repetition checks.
+            # Always include newly captured reshoot views so requested close-ups are never shadowed.
+            names=list(reshoot_views)
+            for p in group:
+                examples=sorted(members[p],key=lambda n:max(pixels[n].values(),default=0),reverse=True)
+                for n in examples[:2]:
+                    if pixels[n]:
+                        names.append(max(pixels[n],key=pixels[n].get))
+            names=list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
+            measured={n:{k:v for k,v in pixels[n].items() if k in names} for n in sorted(nodes)}
+            payload=dict(phase=phase,attempt=attempt,brief=brief,views=names,last_frame=last_frame,
+                scene=p4_views.compact(ir,nodes),measured=measured,
+                families={p:families[p] for p in group},designs={p:designs.get(p) for p in group},
+                prior={p:previous[p] for p in group if p in previous})
+            def check(response):
+                return check_audit(response,group,measured,members,last_frame)
+            images=[cap.rgb_paths[k] for k in names]+[s['path'] for s in concepts]
+            result=call('p6_audit',payload,Audit,images,check=check)
+            page=check(Audit.model_validate(result))
+            write(folder/f'page-{start}-{attempt}.json',dict(views=names,**page.model_dump()))
+            requests=[]
+            for row in page.findings:
+                p=row.prototype
+                records[p]=row.model_dump()
+                if row.status=='need_view':
+                    requests.append(row)
+                    continue
+                families[p]['best']=row.instance
+                if row.status!='verified':
+                    treatments.append(p5_art.Treatment(prototype=p,instance=row.instance,view=row.view,
+                        grade=families[p]['grade'],placeholder=row.status=='placeholder',
+                        defect=row.evidence,design=row.design))
+            if not requests or attempt:
+                break
+            used=_capture([r.shot for r in requests],cap,backend,ws,folder/f'extra-{start}',ir,start)
+            if not used:
+                break
+            reshoot_views=list(used)
+            group=[r.prototype for r in requests]
+    write(folder/'audit.json',records)
+    write(folder/'priorities.json',families)
+    missing=[p for p in ids if families[p]['mandatory'] and records[p]['status']=='need_view']
+    if missing:
+        raise Failure('p6_insufficient_evidence', ', '.join(missing))
+    direction=Direction(assessment=f'Inspected {len(pending)} families in {phase}',treatments=treatments)
+    write(folder/'direction.json',direction.model_dump())
+    return dict(direction=direction.model_dump(),families=families)

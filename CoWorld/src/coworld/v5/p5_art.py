@@ -166,5 +166,5 @@ def capacity(limits, outcomes, *, final=False, reserve=0):
 
 def critical(direction, families):
     return [t.prototype for t in direction.treatments if t.placeholder and (
-        t.grade in ('S', 'A') or families[t.prototype]['rank'] >= .22
+        t.grade in ('S', 'A') or families[t.prototype]['rank'] >= .22 or families[t.prototype].get('mandatory')
     )]

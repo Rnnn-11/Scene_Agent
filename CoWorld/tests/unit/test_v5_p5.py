@@ -1124,3 +1124,78 @@ def test_fixed_motion_views_ignore_final_camera_paths():
     assert [s["frame"] for s in selected] == [1, 40, 90]
     assert all(not s["cameras"] for s in selected)
     assert all(c.track is None for c in cameras)
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="requires Blender")
+def test_p6_split_rechecks_each_module_and_resumes(tmp_path, monkeypatch):
+    ir, plan = _scene()
+    ir.prototypes.append(ir.prototypes[0].model_copy(update={"id": "partner"}))
+    ir.nodes[1].prototype_id = "partner"
+    monkeypatch.setattr("coworld.optimization.hero_refine.secrets.choice", lambda _: "A")
+    authored = []
+    inspected = []
+
+    def author(packet, ws):
+        if not packet.get("asset_design"):
+            return
+        authored.append(packet["allowed_paths"])
+        for path in packet["allowed_paths"]:
+            module = ws / path
+            text = module.read_text()
+            if "partner" in path:
+                text = text.replace("    return build_parametric", "    instance_spec['base'][0] += 10\n    return build_parametric")
+            else:
+                text = text.replace(ir.prototypes[0].parametric.primary_color, "#143acb")
+            module.write_text(text)
+
+    def observe(stage, ctx, schema, images, **kwargs):
+        if stage == "p6_design":
+            return schema(designs=[dict(prototype=p.id, detail="standard", silhouette="block", components="slab",
+                materials="paint", variation="wear") for p in ir.prototypes])
+        if stage == "p5_overview_camera":
+            return schema(approved=True, summary="visible", verdicts=[dict(name=c["name"], qualified=True)
+                                                                    for c in ctx["cameras"]])
+        if stage == "p6_environment":
+            return schema(assessment="sufficient depth")
+        if stage == "p6_audit":
+            inspected.append(ctx["phase"])
+            if inspected == ["pre_anchor","pre_check"]:
+                raise RuntimeError("interruption after split")
+            return schema(findings=[dict(prototype=n.prototype_id, instance=n.id,
+                status="refine" if len(inspected)==1 else "verified", evidence="surface finish",
+                view=next(iter(ctx["measured"][n.id])), design="refine finish") for n in ir.nodes])
+        if stage == "p4_inspection_plan":
+            return schema(priority="material")
+        if stage == "p4_inspection_review":
+            return schema(action="accept")
+        if stage == "p4_visual_gap":
+            return kwargs["check"](schema(gaps=[]))
+        if stage == "p5_ref_audit":
+            return schema(approved=True, craft_score=.9, reason="adequate")
+        raise AssertionError(stage)
+
+    votes = iter(["A","B"])
+    def judge(*args):
+        return BlindABVerdict(winner=next(votes),accepted=True,gain=.16,geometry=.95,material=.94,spatial=.93,
+                              other_scores=dict(geometry=.78,material=.78,spatial=.78))
+
+    cfg = V5Config(arm="Q3",p6=True,qwen_mock=True,blender_capture_size=[128,96],
+                   blender_capture_samples=1,max_failed_repairs=1,max_capture_attempts=1)
+    drivers = V5Drivers(plan_fn=lambda *_:(plan, ir, _style()), observation_fn=observe,
+        requirements_fn=lambda ctx: {"requirements":[{"index":0,"rules":[]}]},
+        author_global_fn=author,author_hero_fn=author,ab_judge_fn=judge,
+        inspect_fn=lambda *_:{k:dict(geometry=.95,material=.95,spatial=.95) for k in ("block","partner","region/east")},
+        independent_judge_fn=lambda brief,views,dynamic:dict(overall=.91,passed=True,
+            findings=[dict(index=0,passed=True,evidence="visible",views=[next(iter(views))])]),
+        backend_cfg=dict(sandbox="landlock",timeout_s=90))
+    with pytest.raises(RuntimeError, match="interruption after split"):
+        run_v5(tmp_path, "Two colored plinths", cfg, drivers)
+    state = run_v5(tmp_path, "Two colored plinths", cfg, drivers, resume=True)
+    assert state["status"] == "scored", state.get("error")
+    assert len(authored) == 2 and all(len(paths) == 2 for paths in authored)
+    outcomes = state["refinement_outcomes"]
+    assert outcomes[0]["status"] == "reverted_gate"
+    assert sorted(o["status"] for o in outcomes[1:3]) == ["accepted","reverted_gate"]
+    assets = Path(state["workspace"]) / "assets"
+    assert "#143acb" in (assets/"block.py").read_text()
+    assert "+= 10" not in (assets/"partner.py").read_text()
