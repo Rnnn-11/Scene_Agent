@@ -341,7 +341,10 @@ def test_occlusion_requires_target_and_no_other_warning(tmp_path):
         for c in cams
     ]
     results[0]["visible_ratio"] = 0.65
-    results[1]["near_occluders"] = ["right"]
+    # Ground support / adjacent context at frame edges may appear after the target in near_occluders.
+    results[0]["near_occluders"] = ["left", "ground_slab", "rail_0"]
+    results[1]["near_occluders"] = ["right", "left"]
+    results[1]["reasons"] = ["foreground_near_occlusion:right(1.00)"]
     results[2]["reasons"].append("open_mesh_parity:left")
     results[3]["status"] = "invalid"
     b = SimpleNamespace(precheck_cameras=lambda *a, **kw: {"results": results})

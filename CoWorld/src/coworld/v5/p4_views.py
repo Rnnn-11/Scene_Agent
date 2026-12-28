@@ -114,18 +114,22 @@ def checked(backend, ws, folder, ir, requests):
         if r["status"] == "valid":
             return True
         # A near-field probe designed for establishing shots can hit the close-up
-        # subject itself. Grounded small assets with attached props (e.g. a bollard
-        # with a mooring line) naturally have visible_ratio < 0.90; require no other
+        # subject itself (plus its ground support or adjacent context at frame edges).
+        # Accept when the target itself is the primary near-field hit with no other
         # hazards and >= 0.35 surface visibility, then verify the rendered mask.
+        target = r.get("target_node_id")
+        near = r.get("near_occluders") or []
+        reasons = r.get("reasons") or []
         return (
             r["status"] == "uncertain"
-            and r.get("target_node_id")
-            and r.get("near_occluders") == [r["target_node_id"]]
+            and bool(target)
+            and bool(near)
+            and near[0] == target
             and r.get("visible_ratio", 0) >= 0.35
-            and r.get("reasons")
+            and bool(reasons)
             and all(
-                reason.startswith("foreground_near_occlusion:")
-                for reason in r["reasons"]
+                reason.startswith(f"foreground_near_occlusion:{target}(")
+                for reason in reasons
             )
         )
 

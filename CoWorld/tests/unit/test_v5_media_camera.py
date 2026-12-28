@@ -455,23 +455,23 @@ def test_verify_trajectory_bvh_exempts_self_only_closeup_near_occlusion(tmp_path
             target_node_id='skiff_0',
         )
 
-    # Self-only near hit with visible_ratio=0.65 passes.
+    # Target as primary near hit (even with ground/adjacent context in near_occluders) passes.
     ok = _run({
         'status': 'uncertain',
         'foreground_occlusion_warning': True,
         'near_occlusion_ratio': 0.8,
-        'near_occluders': ['skiff_0'],
+        'near_occluders': ['skiff_0', 'west_bank'],
         'visible_ratio': 0.65,
         'reasons': ['foreground_near_occlusion:skiff_0(0.80)'],
     })
     assert ok['passed'], ok['errors']
 
-    # Foreign occluder is still rejected.
+    # Foreign primary occluder is still rejected.
     bad_foreign = _run({
         'status': 'uncertain',
         'foreground_occlusion_warning': True,
         'near_occlusion_ratio': 0.8,
-        'near_occluders': ['east_facade'],
+        'near_occluders': ['east_facade', 'skiff_0'],
         'visible_ratio': 0.65,
         'reasons': ['foreground_near_occlusion:east_facade(0.80)'],
     })
