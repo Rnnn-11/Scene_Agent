@@ -7,6 +7,7 @@ from pydantic import Field
 from ..backends import CameraSpec, build_inspection_cameras
 from ..contracts import Strict
 from ..workspace import Failure, write
+from ..world.prototype import ParametricControls
 from . import p4_views, p5_art
 from .agent_decisions import LookdevAdjustment
 from .evidence import _apply_post_render_gate
@@ -17,6 +18,7 @@ from .wm0_ideation import wm0_shot_entries
 
 class Design(Strict):
     prototype: str
+    controls: ParametricControls | None = None
     detail: Literal['hero', 'standard', 'economy']
     silhouette: str = Field(min_length=1, max_length=250)
     components: str = Field(min_length=1, max_length=420)
@@ -72,6 +74,9 @@ def design(ir, brief, wm0, call):
             concepts=[s['shot_id'] for s in concepts])
         def check(page):
             _exact(page.designs, ids)
+            parametric = {p.id for p in group if p.authoring_mode == 'parametric'}
+            if any(d.prototype in parametric and d.controls is None for d in page.designs):
+                raise Failure('invalid_response', 'supply controls for every parametric prototype')
             return page
         page = call('p6_design',payload,DesignPage,[s['path'] for s in concepts],check=check)
         for item in check(DesignPage.model_validate(page)).designs:
@@ -79,7 +84,7 @@ def design(ir, brief, wm0, call):
     return result
 
 
-def environment(ir,plan,cap,brief,wm0,call,optional,lookdev,phase):
+def environment(ir,plan,cap,brief,wm0,call,optional,lookdev,phase,*,revision=None):
     concepts = wm0_shot_entries(wm0)
     names = list(cap.rgb_paths)
     if not names:
@@ -87,20 +92,28 @@ def environment(ir,plan,cap,brief,wm0,call,optional,lookdev,phase):
     locked = list(lookdev.shared_state.get('declared_sun_angles') or {})
     if lookdev.color_management.protocol_locked:
         locked.append('exposure')
-    data = dict(brief=brief,phase=phase,scene=p4_views.compact(ir),views=names,
+    data = dict(brief=brief,phase=phase,revision=revision,scene=p4_views.compact(ir),views=names,
         lookdev=lookdev.model_dump(),locked_fields=locked,optional=sorted(optional),
         regions=[r.model_dump() for r in plan.regions],
         supports={n.id:n.support for n in ir.nodes if n.support},
         contacts=[[r.subject,r.relation,r.target] for r in ir.spatial_relations])
     images=[cap.rgb_paths[name] for name in names]+[s['path'] for s in concepts]
-    return Environment.model_validate(call('p6_environment', data, Environment, images))
+    result = Environment.model_validate(call('p6_environment', data, Environment, images))
+    if phase == 'delivery_review':
+        return Environment(assessment=result.assessment)
+    return result
 
 
-def check_audit(page, ids, visible, members, last_frame):
+def check_audit(page, ids, visible, members, last_frame, reshoots=None):
     _exact(page.findings,ids)
     for row in page.findings:
         if row.instance not in members[row.prototype]:
             raise Failure('invalid_response','wrong prototype membership')
+        if reshoots:
+            binding = reshoots[row.prototype]
+            if (row.instance != binding['instance']
+                    or (row.status != 'need_view' and row.view != binding['view'])):
+                raise Failure('invalid_response', 'cite the requested instance and its assigned reshoot')
         if row.status=='need_view':
             s = row.shot
             if (not s or s.subject!=row.instance or s.frame>last_frame
@@ -140,16 +153,17 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
                 valid.append((cam, nid))
                 covered.add(nid)
     if not valid:
-        return []
+        return {}
     extra = backend.capture_views_and_masks(ws,folder/'views',ir=ir,
         cameras=[c for c,_ in valid],interior=ir.interior)
     bad = _apply_post_render_gate(extra,post_checks=[])
-    used = [c.name for c,n in valid if c.name not in bad and extra.coverage[n]['per_view'].get(c.name,0)>=64]
-    p4_views.append_views(cap,extra,used)
+    used = {n: c.name for c,n in valid if c.name not in bad and c.name in extra.rgb_paths
+            and extra.coverage.get(n, {}).get('per_view', {}).get(c.name, 0) >= 64}
+    p4_views.append_views(cap, extra, list(used.values()))
     return used
 
 
-def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0):
+def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0,*,revision=None):
     families=p5_art.priorities(ir,cap,inventory)
     members={p:[n.id for n in ir.nodes if n.prototype_id==p] for p in families}
     required={i for _,r in inventory.rules() for b in r.instances for i in (b.subject_id,b.counterpart_id)}
@@ -171,14 +185,14 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     treatments=[]
     for start in range(0,len(pending),8):
         group=pending[start:start+8]
-        reshoot_views=[]
+        reshoots={}
         for attempt in range(2):
             nodes={n for p in group for n in members[p]}
             pixels={n:{k:v for k,v in cap.coverage[n]['per_view'].items()
                        if v>=64 and k in cap.rgb_paths} for n in nodes}
             # Each family can nominate a close view and a distinct instance for repetition checks.
             # Always include newly captured reshoot views so requested close-ups are never shadowed.
-            names=list(reshoot_views)
+            names=[r['view'] for r in reshoots.values()]
             for p in group:
                 examples=sorted(members[p],key=lambda n:max(pixels[n].values(),default=0),reverse=True)
                 for n in examples[:2]:
@@ -186,16 +200,16 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                         names.append(max(pixels[n],key=pixels[n].get))
             names=list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
             measured={n:{k:v for k,v in pixels[n].items() if k in names} for n in sorted(nodes)}
-            payload=dict(phase=phase,attempt=attempt,brief=brief,views=names,last_frame=last_frame,
+            payload=dict(phase=phase,revision=revision,reshoots=reshoots,attempt=attempt,brief=brief,views=names,last_frame=last_frame,
                 scene=p4_views.compact(ir,nodes),measured=measured,
                 families={p:families[p] for p in group},designs={p:designs.get(p) for p in group},
                 prior={p:previous[p] for p in group if p in previous})
             def check(response):
-                return check_audit(response,group,measured,members,last_frame)
+                return check_audit(response,group,measured,members,last_frame,reshoots)
             images=[cap.rgb_paths[k] for k in names]+[s['path'] for s in concepts]
             result=call('p6_audit',payload,Audit,images,check=check)
             page=check(Audit.model_validate(result))
-            write(folder/f'page-{start}-{attempt}.json',dict(views=names,**page.model_dump()))
+            write(folder/f'page-{start}-{attempt}.json',dict(revision=revision,reshoots=reshoots,views=names,**page.model_dump()))
             requests=[]
             for row in page.findings:
                 p=row.prototype
@@ -213,8 +227,10 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
             used=_capture([r.shot for r in requests],cap,backend,ws,folder/f'extra-{start}',ir,start)
             if not used:
                 break
-            reshoot_views=list(used)
-            group=[r.prototype for r in requests]
+            # A failed capture retains need_view, even if a sibling is visible elsewhere.
+            reshoots = {r.prototype: dict(instance=r.instance, view=used[r.instance])
+                        for r in requests if r.instance in used}
+            group = list(reshoots)
     write(folder/'audit.json',records)
     write(folder/'priorities.json',families)
     missing=[p for p in ids if families[p]['mandatory'] and records[p]['status']=='need_view']
@@ -223,3 +239,15 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     direction=Direction(assessment=f'Inspected {len(pending)} families in {phase}',treatments=treatments)
     write(folder/'direction.json',direction.model_dump())
     return dict(direction=direction.model_dump(),families=families)
+
+
+def sign_off(report, revision, key, path):
+    if report.get('revision') != revision:
+        raise Failure('stale_revision', 'asset review differs from delivery')
+    direction = Direction.model_validate(report['direction'])
+    remaining = p5_art.critical(direction, report['families'])
+    write(path, dict(revision=revision, review=key, assessment=direction.assessment,
+                     findings=[t.model_dump() for t in direction.treatments],
+                     unresolved_placeholders=remaining, passed=not remaining))
+    if remaining:
+        raise Failure('p6_unresolved_placeholder', ', '.join(remaining))

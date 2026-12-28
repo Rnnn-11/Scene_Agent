@@ -21,6 +21,7 @@ from PIL import Image
 from ..scene_records import ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from ..world.ir import WorldIR
+from ..world.prototype import ParametricControls
 from ..world.lookdev import LookdevSnapshot
 from ..world.spatial import passage_role
 from ..world.massing import _support_elevation, ir_conflicts, save_ir_whitebox
@@ -550,8 +551,11 @@ class BlenderNativeBackend:
         kit = PARAMETRIC_KIT_PY
         if self.cfg.get('p6'):
             # Forked S3 workspaces retain their original kit. Only fresh builds reach this compiler.
-            levels = {k: v['detail'] for k, v in self.cfg.get('asset_designs', {}).items()}
-            kit += f'\n_P6_LEVELS = {levels!r}\n_basic_builder = build_parametric\n'
+            cards = self.cfg.get('asset_designs', {})
+            levels = {k: v['detail'] for k, v in cards.items()}
+            controls = {k: ParametricControls.model_validate(v['controls']).model_dump(exclude={'schema_version'})
+                        for k, v in cards.items() if v.get('controls') is not None}
+            kit += f'\n_P6_LEVELS = {levels!r}\n_P6_CONTROLS = {controls!r}\n_basic_builder = build_parametric\n'
             kit += (RUNTIME / 'p6_kit.py').read_text() + '\nbuild_parametric = detailed_builder\n'
         kit_path.write_text(kit, encoding='utf-8')
 

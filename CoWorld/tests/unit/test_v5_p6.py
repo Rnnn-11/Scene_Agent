@@ -46,18 +46,33 @@ def test_p6_pages_over_24_and_missing_family(tmp_path):
     def observe(stage,data,schema,images,**kwargs):
         if stage=="p6_design":
             calls.append(len(data["prototypes"]))
-            return schema(designs=[dict(prototype=p["id"],detail="hero",silhouette="taper",components="joins",
+            return schema(designs=[dict(
+                controls=dict(projection=0.9, detail_density=1., roughness=0.65, shape_variation=0.5),
+                prototype=p["id"],detail="hero",silhouette="taper",components="joins",
                 materials="stone",variation="grain") for p in data["prototypes"]])
         assert stage=="p6_audit" and len(images)==1
         return schema(findings=[dict(prototype=pid,instance=f["best"],status="placeholder",evidence="blank box",
             design="model curves",view="test") for pid,f in data["families"].items()])
     designs=p6.design(ir,{},None,observe)
     assert calls==[12,12,2] and len(designs)==26
+    def incomplete(*args, **kwargs):
+        page = observe(*args, **kwargs)
+        page.designs[0].controls = None
+        return page
+    with pytest.raises(Failure, match="controls"):
+        p6.design(ir, {}, None, incomplete)
+    with pytest.raises(ValidationError):
+        p6.Design.model_validate(dict(designs["art_0"], controls=dict(designs["art_0"]["controls"], projection=2)))
     args=(ir,_cap(tmp_path,ir),Inventory(requirements=[]),{})
     tail=(tmp_path,"pre_anchor",None,designs,None,None,None)
     report=p6.review(*args,observe,*tail)
     direction=p6.Direction.model_validate(report["direction"])
     assert len(p5_art.critical(direction,report["families"]))==26
+    with pytest.raises(Failure, match="differs from delivery"):
+        p6.sign_off(dict(report, revision="old"), "new", "check", tmp_path/"signoff.json")
+    with pytest.raises(Failure, match="art_0"):
+        p6.sign_off(dict(report, revision="new"), "new", "check", tmp_path/"signoff.json")
+    assert not read(tmp_path/"signoff.json")["passed"]
     assert len(read(tmp_path/"audit.json"))==26
     def omit(*a,**kw):
         page=observe(*a,**kw)
@@ -92,7 +107,7 @@ def test_p6_needs_evidence_and_reshoot(tmp_path,monkeypatch):
         cap.rgb_paths["detail"]=cap.rgb_paths["test"]
         # Even if the older view has MORE pixels than the new detail shot, the reshoot view MUST be sent.
         cap.coverage["obj_0"]["per_view"]["detail"]=900
-        return ["detail"]
+        return {"obj_0": "detail"}
     monkeypatch.setattr(p6,"_capture",reshoot)
     assert p6.review(*args)["direction"]["treatments"]==[]
     assert read(tmp_path/"audit.json")["art_0"]["view"]=="detail"
@@ -132,7 +147,7 @@ def test_p6_capture_falls_back_to_deterministic_closeup_on_precheck_failure(tmp_
             )
 
     used = p6._capture([shot], cap, DummyBackend(), tmp_path, tmp_path / "extra", ir, 0)
-    assert len(precheck_calls) == 2 and len(used) == 1 and used[0].startswith("p6_fallback_0_0_")
+    assert len(precheck_calls) == 2 and len(used) == 1 and used["obj_0"].startswith("p6_fallback_0_0_")
 
 
 @pytest.mark.skipif(not shutil.which("blender"), reason="Blender required")
@@ -184,10 +199,13 @@ def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkey
         )
 
     audit_calls = [0]
+    reviews = {}
 
     def observe(stage, data, schema, images, **kw):
         if stage == "p6_design":
-            return schema(designs=[dict(prototype=p["id"], detail="standard", silhouette="tree",
+            return schema(designs=[dict(
+                controls=dict(projection=0.9, detail_density=1., roughness=0.65, shape_variation=0.5),
+                prototype=p["id"], detail="standard", silhouette="tree",
                 components="trunk and crown", materials="bark", variation="seed") for p in data["prototypes"]])
         if stage == "p5_overview_camera":
             return schema(approved=True, summary="ok",
@@ -197,7 +215,8 @@ def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkey
         if stage == "p6_audit":
             audit_calls[0] += 1
             # First pre_anchor pass marks all 4 families refine citing an existing overview view -> 2 batches (3 + 1)!
-            status = "refine" if data["phase"] == "pre_anchor" else "verified"
+            reviews[data["phase"]] = data["revision"]
+            status = "refine" if data["phase"] in ("pre_anchor", "final_review") else "verified"
             rows = []
             for pid, fam in data["families"].items():
                 nid = fam["best"]
@@ -237,6 +256,10 @@ def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkey
     )
     done = run_v5(tmp_path / "run", "Four display trees", cfg, drivers)
     assert done["status"] == "scored", done.get("error")
+    signoff = read(tmp_path / "run/stage6/p6-signoff.json")
+    assert signoff["passed"]
+    assert reviews["final_review"] != reviews["delivery_review"]
+    assert signoff["revision"] == reviews["delivery_review"] == done["workspace_hash"]
     assert "p5-pre-batch-0" in done["checkpoints"] and "p5-pre-batch-1" in done["checkpoints"]
 
 
@@ -278,7 +301,11 @@ def test_p6_kit_rotated_scaled_variants_and_void(tmp_path):
     ir=_ir()
     BlenderNativeBackend({}).compile_parametric(ir,None,tmp_path/"base")
     assert "detailed_builder" not in (tmp_path/"base/assets/parametric_kit.py").read_text()
-    BlenderNativeBackend(dict(p6=True,asset_designs={"art_0":{"detail":"hero"}})).compile_parametric(ir,None,tmp_path)
+    controls = dict(projection=1., detail_density=1.25, roughness=.85, shape_variation=0.)
+    variants = {"art_0": {}, "narrow": {"projection": .7}, "smooth": {"roughness": .2},
+                "simple": {"detail_density": .75}, "varied": {"shape_variation": 1.}}
+    cards = {k: dict(detail="hero", controls=dict(controls, **v)) for k, v in variants.items()}
+    BlenderNativeBackend(dict(p6=True,asset_designs=cards)).compile_parametric(ir,None,tmp_path)
     script=tmp_path/"verify.py"
     script.write_text("""
 import sys,math,bpy
@@ -308,6 +335,22 @@ for i,(kind,needed) in enumerate([('lamp_fixture','hood'),('tree_foliage','leave
             assert abs(x)<1.0001 and -.0001<=y<=4.0001 and abs(z)<1.5001,(kind,o.name,x,y,z)
             pts.append(y)
     assert min(pts)<.0001
+# Same instance, same quality level. Vary one design field at a time.
+def measure(pid):
+    fixture=dict(spec,id='fixture')
+    lamp=dict(id=pid,parametric=dict(archetype='lamp_fixture'))
+    built=build_parametric(fixture,lamp,c,root)
+    bpy.context.view_layer.update()
+    hood=next(o for o in built.children if '_hood' in o.name)
+    shader=next(n for n in hood.data.materials[0].node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+    rough=shader.inputs['Roughness'].links[0].from_node.inputs['To Max'].default_value
+    return (max(math.hypot(v.co.x,v.co.z) for v in hood.data.vertices),len(hood.data.vertices),rough)
+base=measure('art_0')
+assert measure('narrow')[0] < base[0]
+assert measure('simple')[1] < base[1]
+assert measure('smooth')[2] < base[2]
+assert measure('varied')[0] < base[0]
+assert measure('varied') == measure('varied')
 # Verify newly exported public P6 kit APIs work cleanly inside local bounds with ownership tags.
 api_anchor=bpy.data.objects.new('api_test',None)
 api_anchor.parent=root
@@ -339,3 +382,33 @@ assert len(a.children)==2
 assert all(abs((o.matrix_world@v.co).x)>.49 for o in a.children for v in o.data.vertices)
 """)
     subprocess.run(["blender","-b","-t","2","--factory-startup","--python-exit-code","1","-P",str(script)],check=True,timeout=90)
+
+
+@pytest.mark.parametrize("target,view", [("obj_0", "test"), ("sibling", "close"), ("obj_0", "close")])
+def test_reshoot_is_bound_to_instance_and_new_view(tmp_path, monkeypatch, target, view):
+    ir = _ir(2)
+    ir.nodes.append(ir.nodes[0].model_copy(update={"id": "sibling"}))
+    cap = _cap(tmp_path, ir)
+
+    def capture(shots, cap, *_):
+        cap.rgb_paths["close"] = cap.rgb_paths["test"]
+        for n in cap.coverage.values():
+            n["per_view"]["close"] = 200
+        return {"obj_0": "close"}  # second requested shot failed
+
+    def audit(stage, data, schema, images, **kw):
+        if not data["attempt"]:
+            return schema(findings=[dict(prototype=f"art_{i}", instance=f"obj_{i}",
+                status="need_view", evidence="occluded", shot=dict(subject=f"obj_{i}",
+                position=[1,2,3], target=[0,1,0], fov=45, purpose="geometry", reason="side"))
+                for i in range(2)])
+        assert list(data["families"]) == ["art_0"]
+        return schema(findings=[dict(prototype="art_0", instance=target, status="verified",
+                                     evidence="detail", view=view)])
+
+    monkeypatch.setattr(p6, "_capture", capture)
+    # Even a valid first reshoot cannot verify the other mandatory family.
+    match = "art_1" if (target, view) == ("obj_0", "close") else "reshoot"
+    with pytest.raises(Failure, match=match):
+        p6.review(ir, cap, Inventory(requirements=[]), {}, audit, tmp_path, "pre_anchor",
+                  None, {}, None, None, None)

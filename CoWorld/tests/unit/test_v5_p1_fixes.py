@@ -415,6 +415,9 @@ def build(spec, collection, root_origin):
     gate = backend.validate_gates(ws, tmp_path / 'gates_float', ir=ir)
     assert gate.passed, f'Float cutout broke validation: {gate.errors}'
 
+    signatures = gate.checks['blender_reopen_and_bvh']['signatures']
+    assert signatures['1']['canal_water'] != signatures['25']['canal_water']
+
     # Render straight down into the moving open boat cockpit at BOTH frame 1 (z=-2) and frame 25 (z=+2)!
     from coworld.backends.base import CameraSpec
     cap = backend.capture_views_and_masks(

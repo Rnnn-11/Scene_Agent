@@ -103,7 +103,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_requirements.md': '5d7b41b624981b1fa1028cea72e16a20a227cf97e6102ee599b4fc36f7c54896',
     'v5_wm0_plan.md': 'f735e64d9ce20d021292d4f6fb41c88bb2e588410fd26d281573be18ad5b99fd',
     'v5_build.md': '226a9f9825a14ff27dd583f42be610008c0c25b9da9048699dad0ac66bce138f',
-    'v5_runner.py': '342dca3cff782778b27deb95ee4e433fb1f8c59cdf073474e07f306d3160a923',
+    'v5_runner.py': 'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2',
     'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
@@ -139,6 +139,7 @@ _PRE_P3_PROMPTS = {
 }
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    {'v5_runner.py': '342dca3cff782778b27deb95ee4e433fb1f8c59cdf073474e07f306d3160a923'},
     # Last release before vectorized geometry() & static-node cross-frame caching in v5_runner.py.
     {'v5_runner.py': _PRE_FAST_VALIDATE_V5_RUNNER_SHA},
     # Last release before open-shell camera containment parity fix & camera_collision diagnostics.
@@ -1802,17 +1803,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             return checked_cap(key)
 
         def direct(key, phase, prior, *, final=False):
-            folder = run / ('stage5' if final else 'stage3') / key
+            stage = 'stage6' if phase == 'delivery_review' else ('stage5' if final else 'stage3')
+            folder = run / stage / key
 
             def evaluate():
                 cap = diagnostic(folder / 'views') if final else art_capture()
                 wm0 = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
                 if cfg.p6:
                     result = p6.review(ir, cap, inventory, brief, drivers.observation_fn, folder,
-                                       phase, prior, designs, backend, Path(state.workspace), wm0)
+                                       phase, prior, designs, backend, Path(state.workspace), wm0,
+                                       revision=state.workspace_hash)
                     if final:
                         env = p6.environment(ir, plan, art_capture(), brief, wm0, drivers.observation_fn,
-                                             p5_optional, _resolve_lookdev(ir), phase)
+                                             p5_optional, _resolve_lookdev(ir), phase, revision=state.workspace_hash)
                         result['direction'].update(env.model_dump())
                         write(folder / 'direction.json', result['direction'])
                 else:
@@ -2742,7 +2745,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 def environment_pass():
                                     wm0 = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
                                     return p6.environment(ir, plan, art_capture(), brief, wm0, drivers.observation_fn,
-                                                          p5_optional, _resolve_lookdev(ir), 'pre_anchor').model_dump()
+                                                          p5_optional, _resolve_lookdev(ir), 'pre_anchor',
+                                                          revision=state.workspace_hash).model_dump()
                                 env = p6.Environment.model_validate(receipt('p6-environment', environment_pass))
                                 write(run / 'stage3/p6-environment.json', env.model_dump())
                                 if env.layout:
@@ -3817,6 +3821,18 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 gate = backend.validate_gates(ws, run / 'stage6/final-gates', ir=ir, **gate_kw)
                 if not gate.passed:
                     raise Failure('final_gate_failed', str(gate.errors))
+                if cfg.p6:
+                    # The last review may precede accepted craft, layout, lighting or seam edits.
+                    # Sign off only the selected version. Never schedule edits from this pass.
+                    revision = state.workspace_hash
+                    if workspace_hash(ws) != revision:
+                        raise Failure('stale_revision', 'selected workspace changed before sign-off')
+                    key = 'p5-final-review'
+                    report = _load(run, state.checkpoints[key]) if key in state.checkpoints else {}
+                    if report.get('revision') != revision:
+                        key = 'p6-delivery-review-' + revision
+                        report = direct(key, 'delivery_review', report.get('direction'), final=True)
+                    p6.sign_off(report, revision, key, run / 'stage6/p6-signoff.json')
                 dest = run / 'deliverable'
                 if not dest.exists():
                     backend.export_deliverable(ws, dest)

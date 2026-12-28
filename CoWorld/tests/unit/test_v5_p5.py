@@ -1150,7 +1150,9 @@ def test_p6_split_rechecks_each_module_and_resumes(tmp_path, monkeypatch):
 
     def observe(stage, ctx, schema, images, **kwargs):
         if stage == "p6_design":
-            return schema(designs=[dict(prototype=p.id, detail="standard", silhouette="block", components="slab",
+            return schema(designs=[dict(
+                controls=dict(projection=0.9, detail_density=1., roughness=0.65, shape_variation=0.5),
+                prototype=p.id, detail="standard", silhouette="block", components="slab",
                 materials="paint", variation="wear") for p in ir.prototypes])
         if stage == "p5_overview_camera":
             return schema(approved=True, summary="visible", verdicts=[dict(name=c["name"], qualified=True)

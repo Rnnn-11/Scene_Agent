@@ -8,6 +8,14 @@ from ..contracts import Strict
 HexColor = Annotated[str, Field(pattern=r'^#[0-9a-fA-F]{6}$')]
 
 
+class ParametricControls(Strict):
+    """Executable part of an asset design. All controls stay within the planned envelope."""
+    projection: float = Field(ge=0.7, le=1.0)
+    detail_density: float = Field(ge=0.75, le=1.25)
+    roughness: float = Field(ge=0.1, le=0.9)
+    shape_variation: float = Field(ge=0.0, le=1.0)
+
+
 class InstanceVariation(Strict):
     """Per-instance deterministic variation knobs across geometry, roof, facade, material, weathering and decor."""
     width_scale: float = Field(default=1.0, gt=0.2, lt=3.0)

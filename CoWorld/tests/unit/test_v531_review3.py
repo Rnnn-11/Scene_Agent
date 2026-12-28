@@ -641,6 +641,10 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6):
     state = run_v5(tmp_path, PROMPT, cfg, drivers)
     assert state['status'] == 'scored', state.get('error')
     if p6:
+        signoff = read(tmp_path/'stage6/p6-signoff.json')
+        assert signoff['review'] == 'p5-final-review'
+        assert signoff['revision'] == state['workspace_hash']
+        assert not any(k.startswith('p6-delivery-review-') for k in state['checkpoints'])
         assert (tmp_path/'stage2/p6-design.json').exists()
         assert (tmp_path/'stage3/p6-environment.json').exists()
         assert read(tmp_path/'stage3/p5-pre-anchor/audit.json')['hero_beacon']['status']=='verified'

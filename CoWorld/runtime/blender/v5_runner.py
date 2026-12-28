@@ -52,27 +52,27 @@ def _aabb_point_dist_sq(p, bounds):
     return dx * dx + dy * dy + dz * dz
 
 
+def _animated(block):
+    ad = getattr(block, 'animation_data', None)
+    return bool(ad and (ad.action or ad.drivers or ad.nla_tracks))
+
+
 def _is_dynamic_object(obj):
+    # Cache only self-contained meshes. A stationary object can depend on a
+    # moving Boolean cutter, a collection, a simulation or a procedural graph.
+    if obj.type != 'MESH' or obj.modifiers or obj.particle_systems:
+        return True
     cur = obj
     while cur is not None:
-        ad = getattr(cur, 'animation_data', None)
-        if ad and (ad.action or ad.drivers):
+        data = cur.data
+        if (_animated(cur) or cur.constraints or cur.rigid_body or cur.parent_type != 'OBJECT'
+                or _animated(data) or _animated(getattr(data, 'shape_keys', None))):
             return True
-        if getattr(cur, 'constraints', None):
-            return True
-        cur = getattr(cur, 'parent', None)
-    data = getattr(obj, 'data', None)
-    if data is not None:
-        ad = getattr(data, 'animation_data', None)
-        if ad and (ad.action or ad.drivers):
-            return True
-        sk = getattr(data, 'shape_keys', None)
-        if sk is not None and sk.animation_data and (sk.animation_data.action or sk.animation_data.drivers):
-            return True
-    for mod in getattr(obj, 'modifiers', ()):
-        if getattr(mod, 'type', None) in (
-            'ARMATURE', 'HOOK', 'WAVE', 'CLOTH', 'SOFT_BODY', 'FLUID', 'DYNAMIC_PAINT', 'NODES'
-        ):
+        cur = cur.parent
+    for slot in obj.material_slots:
+        mat = slot.material
+        tree = getattr(mat, 'node_tree', None)
+        if _animated(mat) or _animated(tree) or (tree and any(n.type == 'GROUP' for n in tree.nodes)):
             return True
     return False
 

@@ -500,4 +500,59 @@ def test_fast_multiframe_validate_high_poly_p6_scene(tmp_path):
     assert elapsed < 45.0, f'High-poly 9-frame validate was too slow: {elapsed:.1f}s'
 
 
+@native
+def test_static_cache_matches_full_evaluation_for_indirect_animation(tmp_path):
+    """A moving cutter changes a stationary solid, and a shader can animate without moving."""
+    import subprocess
 
+    worker = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    script = tmp_path / 'compare.py'
+    script.write_text("""
+import bpy, runpy, sys
+worker = runpy.run_path(sys.argv[-1])
+validate = worker['validate']
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+
+def cube(nid,size,x):
+    bpy.ops.mesh.primitive_cube_add(size=size, location=(x,0,0))
+    obj=bpy.context.object
+    obj['coworld_id']=nid
+    return obj
+
+wall=cube('wall',6,0)
+probe=cube('inside',.5,0)
+cutter=cube('cutter',1.5,0)
+cutter['coworld_backdrop']=True
+cutter.hide_render=True
+cutter.keyframe_insert(data_path='location',frame=1)
+cutter.location.x=1.75
+cutter.keyframe_insert(data_path='location',frame=11)
+mod=wall.modifiers.new('door','BOOLEAN')
+mod.operation='DIFFERENCE'
+mod.object=cutter
+
+sign=cube('signal',1,8)
+mat=bpy.data.materials.new('paint')
+mat.use_nodes=True
+color=next(n for n in mat.node_tree.nodes if n.type=='BSDF_PRINCIPLED').inputs['Base Color']
+for frame,rgba in [(1,(1,0,0,1)),(11,(0,0,1,1))]:
+    color.default_value=rgba
+    color.keyframe_insert(data_path='default_value',frame=frame)
+sign.data.materials.append(mat)
+nodes=[dict(id=n,authoring_mode='parametric',grounded=False,
+            bounds=[dict(kind='solid',grounded=False,base=[x,-3,0],size=[6,6,6],yaw=0)])
+       for n,x in [('wall',0),('inside',0),('signal',8)]]
+data=dict(instances=nodes,motion=[],cameras=[],frames=[1,11],ir=dict(spatial_relations=[]),plan=dict(regions=[]))
+fast=validate(data)
+assert not worker['_is_dynamic_object'](probe)
+validate.__globals__['_is_dynamic_object']=lambda o: True
+full=validate(data)
+assert fast['l4_mesh_check']==full['l4_mesh_check']
+assert [c['frame'] for c in fast['l4_mesh_check']['conflicts'] if c['kind']=='l4_mesh_overlap']==[11]
+assert fast['signatures']==full['signatures']
+for nid in ('wall','signal'):
+    assert fast['signatures']['1'][nid]!=fast['signatures']['11'][nid]
+""")
+    subprocess.run(['blender','-b','-t','2','--factory-startup','--python-exit-code','1','-P',
+                    str(script),'--',str(tmp_path),str(tmp_path),str(worker)],check=True,timeout=60)

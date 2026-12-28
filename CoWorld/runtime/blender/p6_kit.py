@@ -255,7 +255,7 @@ def _sprays(anchor, collection, size, lobes, leaves):
         poly.material_index=(poly.index//4)%len(leaves)
 
 
-def _tree(anchor, collection, size, leaf, bark, color, level):
+def _tree(anchor, collection, size, leaf, bark, color, level, projection, density, roughness):
     nid = anchor['coworld_id']
     w,h,d = size
     r = min(w,d,h)*.052
@@ -263,14 +263,14 @@ def _tree(anchor, collection, size, leaf, bark, color, level):
     bend = instance_rand(nid, 'lean', -.05, .05)
     trunk_pts = [(0,0,0),(0,h*.16,0),(bend*w,h*.44,0),(0,h*.78,0)]
     trunk_rads = [r*1.5,r,r*.79,r*.28]
-    leaves = [leaf] + [_make_material(nid+f'_tone{j}',color,roughness=.81,metallic=0,
+    leaves = [leaf] + [_make_material(nid+f'_tone{j}',color,roughness=roughness,metallic=0,
                          instance_id=nid+str(j)) for j in range(2)]
     lobes = [((0,.80*h,0),(.24*w,.20*h,.24*d))]
     branches = []
-    count = {'economy':5,'standard':9,'hero':14}[level]
+    count = round({'economy':5,'standard':9,'hero':14}[level] * density)
     for i in range(count):
         a = i*2.39996 + math.tau*instance_seed(nid,'branch')
-        spread = instance_rand(nid, f'span{i}',.20,.29)
+        spread = projection * instance_rand(nid, f'span{i}',.20,.29)
         x,z = w*math.cos(a)*spread, d*math.sin(a)*spread
         y = h*(.51 + .30*i/count + instance_rand(nid, f'height{i}',-.03,.03))
         start = h*(.34+.27*i/count)
@@ -286,11 +286,11 @@ def _tree(anchor, collection, size, leaf, bark, color, level):
         _sprays(anchor,collection,size,lobes,leaves)
 
 
-def _lantern(anchor, collection, size, metal, trim, color, level):
+def _lantern(anchor, collection, size, metal, trim, color, level, projection, density):
     nid = anchor['coworld_id']
     w,h,d = size
-    r = min(w,d)*.49
-    sides = 6 if instance_seed(nid,'facets') < .5 else 8
+    r = min(w,d)*.49*projection
+    sides = round((6 if instance_seed(nid,'facets') < .5 else 8) * density)
     def turn(label, points, material, n=16):
         return lathe(nid+label, [(height*h, radius*r) for height,radius in points],
                      material, anchor, collection, n)
@@ -306,7 +306,7 @@ def _lantern(anchor, collection, size, metal, trim, color, level):
             sweep_profile(nid+f'_stile{j}',points,[r*.056,r*.056],trim,anchor,collection,6,horizontal=True)
 
 
-def _facade(anchor, collection, size, proto, spec, level):
+def _facade(anchor, collection, size, proto, spec, level, projection, density):
     # Extend the original facade without altering its window counts or entry location.
     w,h,d = size
     nid = anchor['coworld_id']
@@ -335,11 +335,14 @@ def _facade(anchor, collection, size, proto, spec, level):
         ridge = _add_prism_roof('pitched',nid+'_roof',w,.88*d,roof*.95,height,accent,anchor,collection,nid)
         ridge.location, ridge.rotation_euler = body.location, body.rotation_euler
         for side in (-1,1):
-            for i in range(6):
-                span = w*(1-i/6)
-                add('_gable',(span,roof*5/36,d*.055),(0,height+roof*(i+5/12)/6,side*d*.4675),body.data.materials[0])
-                add('_coping',(span,roof/36,d*.06),(0,height+roof*(i+11/12)/6,side*d*.47),trim)
-    add('_cornice',(w,.034*height,.988*d),(0,.983*height,0),trim)
+            steps = round(6*density)
+            rise = roof/steps
+            for i in range(steps):
+                span = w*(1-i/steps)
+                add('_gable',(span,rise*5/6,d*.055),(0,height+rise*(i+5/12),side*d*.4675),body.data.materials[0])
+                add('_coping',(span,rise/6,d*.06),(0,height+rise*(i+11/12),side*d*.47),trim)
+    cornice = .034*height*projection
+    add('_cornice',(w,cornice,.988*d),(0,height-cornice/2,0),trim)
     if level == 'economy':
         return
     detail = variation.get('facade_detail') or style.get('facade_detail')
@@ -351,7 +354,9 @@ def _facade(anchor, collection, size, proto, spec, level):
         if y-high/2 > .001:
             add('_sill',(1.09*width,.068*high,.046*d),(x,y-.52*high,side*.474*d),trim)
         add('_lintel',(1.07*width,.055*high,.033*d),(x,y+.51*high,side*.47*d),trim)
-        add('_transom',(.81*width,.033*high,.011*d),(x,y+.18*high,side*.4825*d),trim)
+        bars = 2 if density > 1.1 else 1
+        for i in range(bars):
+            add('_transom',(.81*width,.033*high,.011*d),(x,y+(.18-.36*i)*high,side*.4825*d),trim)
         if detail == 'shutters':
             for sign in (-1,1):
                 add('_shutter',(.176*width,.96*high,.024*d),
@@ -365,6 +370,15 @@ def detailed_builder(spec, proto, collection, root_origin):
     proto = proto or {}
     style = proto.get('parametric') or {}
     kind = style.get('archetype')
+    controls = _P6_CONTROLS.get(proto.get('id'), {})
+    projection = controls.get('projection', 1.)
+    # Only vary secondary form inward. Preserve envelope, floor and contact heights.
+    projection *= 1 - controls.get('shape_variation', 0.) * instance_rand(spec['id'], 'profile', 0., .12)
+    density = controls.get('detail_density', 1.)
+    if controls:
+        # Explicit instance material variants still take precedence in both builders.
+        style = dict(style, roughness=controls['roughness'])
+        proto = dict(proto, parametric=style)
     volumes = spec.get('volumes') or []
     if volumes and (len(volumes) != 1 or volumes[0]['kind'] != 'solid'):
         return _basic_builder(spec, proto, collection, root_origin)
@@ -374,7 +388,7 @@ def detailed_builder(spec, proto, collection, root_origin):
     if kind not in ('tree_foliage','lamp_fixture','furniture_set'):
         anchor = _basic_builder(spec, proto, collection, root_origin)
         if kind in ('pitched_building','hip_building','flat_building'):
-            _facade(anchor,collection,size,proto,spec,level)
+            _facade(anchor,collection,size,proto,spec,level,projection,density)
         return anchor
     nid = spec['id']
     anchor = bpy.data.objects.new(nid, None)
@@ -389,21 +403,23 @@ def detailed_builder(spec, proto, collection, root_origin):
     trim = variation.get('trim_color') or style.get('trim_color','#e6dfd3')
     accent = variation.get('accent_color') or style.get('accent_color','#4a5c68')
     metallic = kind == 'lamp_fixture'
-    main = _make_material(nid+'_main',color,.41 if metallic else .78,.68 if metallic else .02,nid)
+    roughness = style.get('roughness', .41 if metallic else .78)
+    main = _make_material(nid+'_main',color,roughness,.68 if metallic else .02,nid)
     edge = _make_material(nid+'_trim',trim,.76,.06,nid)
     if kind == 'tree_foliage':
-        _tree(anchor,collection,size,main,edge,color,level)
+        _tree(anchor,collection,size,main,edge,color,level,projection,density,roughness)
     elif metallic:
-        _lantern(anchor,collection,size,main,edge,accent,level)
+        _lantern(anchor,collection,size,main,edge,accent,level,projection,density)
     else:
         w,h,d = size
         if style.get('material_family') == 'timber':
             material_weathering(main,(.18,2.6,3.6))
         bevelled_panel(nid+'_slab',(w,h*.11,d),(0,h*.945,0),main,anchor,collection)
+        foot = .39 + .05*projection
         for sign in (-1,1):
             for other in (-1,1):
-                sweep_profile(nid+'_leg',[(sign*w*.44,0,other*d*.44),(sign*w*.39,.89*h,other*d*.39)],
-                              [.034*min(w,d),.048*min(w,d)],edge,anchor,collection,8,horizontal=True)
+                sweep_profile(nid+'_leg',[(sign*w*foot,0,other*d*foot),(sign*w*.39,.89*h,other*d*.39)],
+                              [.034*min(w,d),.048*min(w,d)],edge,anchor,collection,round(8*density),horizontal=True)
             bevelled_panel(nid+'_apron',(.85*w,h*.105,.065*d),(0,h*.8375,sign*d*.39),edge,anchor,collection)
     if volumes:
         inverse = Matrix.Rotation(-anchor.rotation_euler.y,3,'Y')
