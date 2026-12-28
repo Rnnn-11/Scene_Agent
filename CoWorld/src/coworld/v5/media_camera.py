@@ -671,11 +671,20 @@ def verify_trajectory_bvh(
         if st == 'invalid':
             errors.append(f'frame {cam.frame} (idx={sample_indices[idx_pos]}, pos={pos_s}): {", ".join(reasons)}')
         elif r.get('foreground_occlusion_warning'):
-            msg = (
-                f'frame {cam.frame} (idx={sample_indices[idx_pos]}, pos={pos_s}): '
-                f'near_occlusion={r.get("near_occlusion_ratio")} by {r.get("near_occluders")}'
+            # Close-up hero shots of small targets naturally fall inside the establishing-shot
+            # near-field probe of the target itself. Exempt self-only near hits with good visibility.
+            self_only_closeup = (
+                bool(target_node_id)
+                and r.get('near_occluders') == [target_node_id]
+                and (vr is None or float(vr) >= 0.35)
+                and all(reason.startswith('foreground_near_occlusion:') for reason in reasons)
             )
-            near_occ_warnings.append(msg)
+            if not self_only_closeup:
+                msg = (
+                    f'frame {cam.frame} (idx={sample_indices[idx_pos]}, pos={pos_s}): '
+                    f'near_occlusion={r.get("near_occlusion_ratio")} by {r.get("near_occluders")}'
+                )
+                near_occ_warnings.append(msg)
 
     # Reject if multiple sampled frames suffer heavy foreground lens occlusion (or any frame in 1-frame still check).
     occ_limit = 1 if len(sample_indices) == 1 else 2

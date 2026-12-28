@@ -431,3 +431,60 @@ def test_image_llm_bvh_repair_1frame_review_hd_and_e3_lock(tmp_path: Path):
     assert any('locked_start_camera' in err for err in e3_calls[1]['bvh_verification_errors'])
     assert v_rcpt['source'] == 'llm'
     assert cams[0].position == locked_cam['position']
+
+
+def test_verify_trajectory_bvh_exempts_self_only_closeup_near_occlusion(tmp_path):
+    """WM2 close-up still/video targeting a small hero must not fail when the only
+    near-field occluder is the target node itself with >= 0.35 surface visibility."""
+    from types import SimpleNamespace
+    from coworld.backends.base import CameraSpec
+    from coworld.v5.media_camera import verify_trajectory_bvh
+
+    _, ir = _scene_plan_and_ir()
+    cam = [CameraSpec(name='hero_still', frame=1, position=[0.0, 0.8, 1.0], target=[0.0, 0.4, 0.0], fov=45.0)]
+
+    def _run(precheck_row):
+        backend = SimpleNamespace(precheck_cameras=lambda *a, **kw: {'results': [precheck_row]})
+        return verify_trajectory_bvh(
+            backend=backend,
+            ws=tmp_path,
+            ir=ir,
+            cams=cam,
+            subframes={},
+            out_dir=tmp_path / 'bvh',
+            target_node_id='skiff_0',
+        )
+
+    # Self-only near hit with visible_ratio=0.65 passes.
+    ok = _run({
+        'status': 'uncertain',
+        'foreground_occlusion_warning': True,
+        'near_occlusion_ratio': 0.8,
+        'near_occluders': ['skiff_0'],
+        'visible_ratio': 0.65,
+        'reasons': ['foreground_near_occlusion:skiff_0(0.80)'],
+    })
+    assert ok['passed'], ok['errors']
+
+    # Foreign occluder is still rejected.
+    bad_foreign = _run({
+        'status': 'uncertain',
+        'foreground_occlusion_warning': True,
+        'near_occlusion_ratio': 0.8,
+        'near_occluders': ['east_facade'],
+        'visible_ratio': 0.65,
+        'reasons': ['foreground_near_occlusion:east_facade(0.80)'],
+    })
+    assert not bad_foreign['passed']
+
+    # Self-only with very low visibility (< 0.35) is still rejected.
+    bad_vis = _run({
+        'status': 'uncertain',
+        'foreground_occlusion_warning': True,
+        'near_occlusion_ratio': 0.9,
+        'near_occluders': ['skiff_0'],
+        'visible_ratio': 0.2,
+        'reasons': ['foreground_near_occlusion:skiff_0(0.90)'],
+    })
+    assert not bad_vis['passed']
+
