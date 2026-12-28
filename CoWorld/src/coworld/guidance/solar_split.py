@@ -148,11 +148,12 @@ def encode(args, device):
     print("Solar encoded member saved", flush=True)
 
 
-def advise_cache(folder):
+def advise_cache(folder, *, recursive: bool = False):
     """Best effort only. Never evict system-wide caches or prewarm tmpfs."""
-    if not hasattr(os, "posix_fadvise"):
+    if not hasattr(os, "posix_fadvise") or not folder.is_dir():
         return
-    for path in folder.glob("*.safetensors"):
+    it = folder.rglob("*.safetensors") if recursive else folder.glob("*.safetensors")
+    for path in it:
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -161,6 +162,21 @@ def advise_cache(folder):
         except OSError as exc:
             print("Cache advice unavailable:", exc)
             break
+
+
+def idle_weight_dirs() -> list[Path]:
+    """Read-only non-Solar weight directories (Qwen/FLUX) idle during Solar execution."""
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for var in ("QWEN_WEIGHTS", "FLUX_WEIGHTS"):
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        p = Path(raw).resolve()
+        if p.is_dir() and p not in seen:
+            seen.add(p)
+            dirs.append(p)
+    return dirs
 
 
 def loras(args):
@@ -334,11 +350,22 @@ def supervise(args, stage):
     if free < 80000:
         raise SystemExit(f"Start refused: GPU free {free} MiB < 80000")
     mem = memory()
-    if stage == "encode" and mem.total >= 95:
-        # A cold text encoder can read another 62 GiB. The sampler's mapped
-        # weights are not needed in this process. Keep the raw ceiling intact.
-        print("Before encode: advising release of idle transformer_ref pages", mem, flush=True)
-        advise_cache(args.h3 / "transformer_ref")
+    if stage in ("encode", "sample") and mem.total >= 95:
+        # A cold encoder/sampler reads ~60 GiB of shards. Release clean page cache
+        # for idle weight trees (other Solar stage + Qwen/FLUX) while keeping the
+        # raw cgroup ceiling intact.
+        idle_h3 = args.h3 / ("transformer_ref" if stage == "encode" else "text_encoder")
+        extra_dirs = idle_weight_dirs()
+        print(
+            f"Before {stage}: advising release of idle weight pages ({idle_h3.name}"
+            + (f", +{len(extra_dirs)} external" if extra_dirs else "")
+            + ")",
+            mem,
+            flush=True,
+        )
+        advise_cache(idle_h3)
+        for d in extra_dirs:
+            advise_cache(d, recursive=True)
         mem = memory()
     print(stage, "free MiB", free, "GiB", mem, flush=True)
     reason = mem.limit()

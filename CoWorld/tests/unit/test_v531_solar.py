@@ -244,3 +244,56 @@ def test_one_shot_releases_only_after_success_and_restores_hook():
             encoders.get_qwen3vl_prompt_embeds(model)
     assert events == [[1], 'meta']
     assert encoders.get_qwen3vl_prompt_embeds is forward
+
+
+def test_solar_advises_idle_qwen_and_flux_caches_before_encode_and_sample(tmp_path, monkeypatch):
+    qwen_dir = tmp_path / 'qwen'
+    flux_dir = tmp_path / 'flux'
+    (qwen_dir / 'transformer').mkdir(parents=True)
+    (flux_dir / 'vae').mkdir(parents=True)
+    (qwen_dir / 'transformer' / 'shard.safetensors').write_bytes(b'x')
+    (flux_dir / 'vae' / 'shard.safetensors').write_bytes(b'y')
+    monkeypatch.setenv('QWEN_WEIGHTS', str(qwen_dir))
+    monkeypatch.setenv('FLUX_WEIGHTS', str(flux_dir))
+
+    advised = []
+    monkeypatch.setattr(
+        split,
+        'advise_cache',
+        lambda folder, *, recursive=False: advised.append((Path(folder), recursive)),
+    )
+    monkeypatch.setattr(split.sp, 'check_output', lambda *a, **kw: '81090')
+    from unittest.mock import Mock
+
+    for stage, expected_h3_sub in (('encode', 'transformer_ref'), ('sample', 'text_encoder')):
+        advised.clear()
+        readings = iter([split.Memory(120, 90, 10, 20), split.Memory(60, 40, 10, 20)])
+        monkeypatch.setattr(split, 'memory', lambda: next(readings))
+        child = Mock()
+        child.poll.return_value = 0
+        child.returncode = 0
+        monkeypatch.setattr(split.sp, 'Popen', lambda *a, **kw: child)
+        args = SimpleNamespace(out=tmp_path, h3=tmp_path / 'h3', structure=tmp_path / 'clip.mp4')
+        split.supervise(args, stage)
+        assert advised == [
+            (tmp_path / 'h3' / expected_h3_sub, False),
+            (qwen_dir.resolve(), True),
+            (flux_dir.resolve(), True),
+        ]
+
+    # SingleGPUVideoAdapter forwards cfg.qwen_weights when QWEN_WEIGHTS is unset in env.
+    monkeypatch.delenv('QWEN_WEIGHTS', raising=False)
+    cfg = SingleGPUVideoConfig(
+        python_bin=sys.executable,
+        repo_dir=str(tmp_path / 'repo'),
+        h3_dir=str(tmp_path / 'h3'),
+        qwen_weights=str(qwen_dir),
+        gpu_lock_path=str(tmp_path / 'gpu.lock'),
+    )
+    _, env, _ = SingleGPUVideoAdapter(cfg).build_command(
+        structure_video=tmp_path / 'clip.mp4',
+        prompt_file=tmp_path / 'prompt.txt',
+        out_dir=tmp_path / 'out',
+    )
+    assert env['QWEN_WEIGHTS'] == str(qwen_dir.resolve())
+

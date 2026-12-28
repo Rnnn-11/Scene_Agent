@@ -247,6 +247,8 @@ class SingleGPUVideoAdapter:
             env.pop('SOLAR_SPLIT_OUT', None)
             env.update(H3_WEIGHTS=str(Path(self.cfg.h3_dir).resolve()),
                        SOLAR_DIR=str(Path(self.cfg.repo_dir).resolve()))
+            if self.cfg.qwen_weights and not env.get('QWEN_WEIGHTS'):
+                env['QWEN_WEIGHTS'] = str(Path(self.cfg.qwen_weights).resolve())
             argv = [
                 self.cfg.python_bin, '-u', str(Path(__file__).with_name('solar_split.py').resolve()),
                 '--structure', str(structure_video.resolve()), '--prompt', str(prompt_file.resolve()),

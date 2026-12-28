@@ -835,4 +835,92 @@ def test_stage3_checkpoint_migrates_only_from_pure_precheck_speedup_runner():
     assert CURRENT_RUNTIME_VERSIONS['v5_runner.py'] == hashlib.sha256(runner_path.read_bytes()).hexdigest()
 
 
+def test_ensure_preserves_immutable_workspace_across_build_compatible_runner(tmp_path, monkeypatch):
+    """_ensure() must not rebuild/mutate scene.blend or build.json in place when an
+    already-frozen workspace was built by a known build-compatible prior v5_runner.py,
+    but MUST still rebuild if sources change or the prior runner SHA is unknown."""
+    from coworld.backends.blender import (
+        BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS,
+        _metadata,
+        source_hashes,
+    )
+    from coworld.v5.pipeline import (
+        _FAST_MASK_PRIOR_V5_RUNNER_SHA,
+        _PRE_FAST_PRECHECK_V5_RUNNER_SHA,
+        _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA,
+        workspace_hash,
+    )
+    from coworld.workspace import canonical, digest, filehash, write
+
+    for sha in (
+        _PRE_FAST_PRECHECK_V5_RUNNER_SHA,
+        _FAST_MASK_PRIOR_V5_RUNNER_SHA,
+        _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA,
+    ):
+        assert sha in BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS
+
+    ir, plan, _ = _mini_scene()
+    backend = BlenderNativeBackend(cfg={})
+    monkeypatch.setattr(backend, '_require_blender', lambda: None)
+
+    ws = tmp_path / 'ws'
+    compiled = backend.compile_parametric(ir, plan, ws)
+    (ws / 'scene_main.py').write_text('def build_scene(scene):\n    pass\n')
+    bound = [
+        p.model_copy(
+            update=dict(
+                source_ref=f'assets/{p.id}.py',
+                source_sha256=compiled.source_hashes[p.id],
+            )
+        )
+        for p in ir.prototypes
+    ]
+    ir_bound = ir.model_copy(update=dict(prototypes=bound))
+    meta = _metadata(ir_bound, plan)
+    write(ws / 'world-ir-meta.json', meta)
+    hashes = source_hashes(ws)
+
+    blend = ws / 'scene.blend'
+    blend.write_bytes(b'FROZEN_BLEND_BYTES')
+    prior_key = digest(canonical([hashes, _PRE_FAST_PRECHECK_V5_RUNNER_SHA]))
+    write(
+        ws / 'build.json',
+        dict(key=prior_key, blend=filehash(blend), sources=hashes, ir_sha256=meta['ir_sha256']),
+    )
+    before_ws_hash = workspace_hash(ws)
+
+    rebuilds = []
+    def fake_worker(action, workspace, log_dir, *a, **kw):
+        rebuilds.append(action)
+        (Path(workspace) / 'scene.blend').write_bytes(b'REBUILT_BLEND_BYTES')
+
+    monkeypatch.setattr(backend, '_worker', fake_worker)
+
+    # 1. Build-compatible prior runner SHA -> zero rebuild, immutable workspace hash preserved!
+    backend._ensure(ws, ir_bound)
+    assert rebuilds == []
+    assert workspace_hash(ws) == before_ws_hash
+
+    # 2. Unknown prior runner SHA -> MUST rebuild.
+    write(
+        ws / 'build.json',
+        dict(
+            key=digest(canonical([hashes, '0' * 64])),
+            blend=filehash(blend),
+            sources=hashes,
+            ir_sha256=meta['ir_sha256'],
+        ),
+    )
+    backend._ensure(ws, ir_bound)
+    assert rebuilds == ['build']
+    assert blend.read_bytes() == b'REBUILT_BLEND_BYTES'
+
+    # 3. Source change with prior runner SHA -> MUST rebuild.
+    rebuilds.clear()
+    (ws / 'scene_main.py').write_text('def build_scene(scene):\n    return 1\n')
+    backend._ensure(ws, ir_bound)
+    assert rebuilds == ['build']
+
+
+
 

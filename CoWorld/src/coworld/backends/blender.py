@@ -38,6 +38,15 @@ from .base import (
 RUNTIME = Path(__file__).resolve().parents[3] / 'runtime/blender'
 BLENDER_RUNNER = RUNTIME / 'v5_runner.py'
 PARAMETRIC_KIT_PY = (RUNTIME / 'v5_kit.py').read_text()
+# Prior v5_runner.py releases whose `build` semantics are byte-compatible with the
+# current runner (changes limited to preview/mask/precheck speedups). Keeping these
+# accepted in _ensure() avoids mutating immutable versions/<hash> workspaces in place
+# when a run resumes after a pure-speedup runner update.
+BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS = (
+    'a7eb1776acc5117b133b0eba739b705115aa372c837f6527b33de81718752cbb',
+    'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2',
+    'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256',
+)
 
 
 def _compute_mask_coverage(mask_paths, id_palette, owners=None):
@@ -527,10 +536,16 @@ class BlenderNativeBackend:
             hashes = source_hashes(ws)
         stamp = ws / 'build.json'
         blend = ws / 'scene.blend'
-        key = digest(canonical([hashes, filehash(BLENDER_RUNNER)]))
+        runner_sha = filehash(BLENDER_RUNNER)
+        key = digest(canonical([hashes, runner_sha]))
         if stamp.exists() and blend.is_file():
             old = read(stamp)
-            if old.get('key') == key and old.get('blend') == filehash(blend):
+            valid_keys = {key}
+            if old.get('sources') == hashes and old.get('ir_sha256') == meta['ir_sha256']:
+                valid_keys.update(
+                    digest(canonical([hashes, prior])) for prior in BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS
+                )
+            if old.get('key') in valid_keys and old.get('blend') == filehash(blend):
                 return meta
         stamp.unlink(missing_ok=True)
         blend.unlink(missing_ok=True)
