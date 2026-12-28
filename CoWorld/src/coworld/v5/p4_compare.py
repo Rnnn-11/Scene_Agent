@@ -18,7 +18,7 @@ def summarize(path, *, matched=True):
     cfg = V5Config.model_validate(read(path / "v5-config.json"))
     report, state = read(path / "experiment-report.json"), read(path / "v5-state.json")
     paired = report["paired_q"]
-    profile = "p7" if cfg.p7 else "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
+    profile = "p8" if cfg.p8 else "p7" if cfg.p7 else "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
     if not cfg.p3 or profile != paired["profile"] or cfg.arm != report["ablation_arm"]:
         raise Failure("invalid_comparison", "profile or arm mismatch")
     if (
@@ -158,7 +158,7 @@ def compare(paths):
     if not controls or len(profiles) != len(set(profiles)) or len(profiles) < 2:
         raise Failure("invalid_comparison", "need a P3, P4-D, P5 or P6 control and distinct profiles")
     base = rows[profiles.index(controls[0])][1]
-    if {"p5", "p6", "p7"}.intersection(profiles) and any(row.get("fixed_camera_overall") is None for _,row in rows):
+    if {"p5", "p6", "p7", "p8"}.intersection(profiles) and any(row.get("fixed_camera_overall") is None for _,row in rows):
         raise Failure("invalid_comparison", "P5 pairs require fixed-camera evidence on both runs")
     for _, row in rows:
         if base.get("fixed_camera_overall") is not None and row.get("fixed_camera_overall") is not None:

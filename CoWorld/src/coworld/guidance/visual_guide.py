@@ -137,6 +137,7 @@ def run_visual_guidance(
     reference_mode: Literal['concept', 'redesign', 'appearance'] = 'appearance',
     p5_audit_fn=None,
     review_anchor_fn=None,
+    recover_palette=False,
     **kwargs,
 ):
     """Keep every rejected reference separate and reuse its receipt after interruption."""
@@ -188,20 +189,96 @@ def run_visual_guidance(
     if (not result.admitted and result.scope == 'global_anchor' and review_anchor_fn
             and reference_mode in ('appearance', 'redesign')):
         result = _review_anchor(
-            all_results, dest, review_anchor_fn, reference_mode=reference_mode
+            all_results, dest, review_anchor_fn, reference_mode=reference_mode,
+            palette_audit=p5_audit_fn if recover_palette else None, options=kwargs,
         ) or result
+        if result.generation_metrics.get('palette_transfer'):
+            attempt_dirs.append(result.bundle_dir)
+            attempts.append(summary(result))
+            result.generation_metrics['cache_hit'] = total_execs == 0
     result.generation_metrics['internal_retries'] = internal_retries
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs
     result.generation_metrics['admission_attempts'] = attempts
     result.generation_metrics['reference_mode'] = reference_mode
-    if result.generation_metrics.get('material_fallback'):
+    if result.generation_metrics.get('material_fallback') or result.generation_metrics.get('palette_transfer'):
         result.generation_metrics['rejected_attempts'] = internal_retries
         write(Path(result.bundle_dir) / 'guidance-result.json', result.model_dump())
     return result
 
 
-def _review_anchor(attempts, dest, review, *, reference_mode: str = 'appearance'):
+def _palette_anchor(best, dest, audit_fn, options, review):
+    """Transfer only global colour statistics. No edited edges or pixels enter the source."""
+    from ..v5.p5_refs import RefAudit, spatial_permission_guards
+
+    donor = Path(best.bundle_dir)
+    source, edited = donor / 'source.png', donor / 'target.png'
+    folder = dest.with_name(dest.name + '-palette')
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / 'target.png'
+    with Image.open(source) as original, Image.open(edited) as candidate:
+        rgb = np.asarray(original.convert('RGB'), dtype=np.float32)
+        palette = np.asarray(candidate.convert('RGB'), dtype=np.float32)
+    # A single monotone curve per channel, with endpoints fixed and slope >= 0.5.
+    # The result is invariant to any permutation of the donor pixels.
+    shift = np.clip(palette.mean((0, 1), dtype=np.float64) - rgb.mean((0, 1), dtype=np.float64), -31, 31)
+    graded = np.rint(rgb + shift * (4 * rgb * (255 - rgb) / 255**2)).astype(np.uint8)
+    if np.array_equal(graded, rgb):
+        return None
+    meta = dict(method='global_rgb_curves_v1', source_sha256=filehash(source),
+                donor_sha256=filehash(edited), shift=shift.tolist())
+    if (review['source_sha256'] != meta['source_sha256'] or review['target_sha256'] != meta['donor_sha256']):
+        raise Failure('stale_revision', 'anchor inputs changed after review')
+    key = digest(canonical(meta))
+    receipt = folder / 'generation.json'
+    if receipt.exists():
+        previous = read(receipt)
+        if previous['key'] != key or not target.is_file() or previous['target'] != filehash(target):
+            raise Failure('stale_revision', 'palette anchor changed')
+    else:
+        Image.fromarray(graded).save(target)
+        write(receipt, dict(key=key, target=filehash(target), metrics=meta))
+    if (dest / 'image-camera-plan.json').is_file():
+        shutil.copyfile(dest / 'image-camera-plan.json', folder / 'image-camera-plan.json')
+    mask, depth = options.get('source_mask'), options.get('source_depth')
+    validation, decision = validate_reference(
+        source, target, source_mask_path=mask, source_depth_path=depth,
+        lookdev_frozen=options.get('lookdev_frozen', False),
+    )
+    raw = audit_fn(source, target, 'appearance', folder)
+    if (not raw or raw.get('source_sha256') != meta['source_sha256']
+            or raw.get('target_sha256') != filehash(target) or filehash(target) != read(receipt)['target']):
+        raise Failure('stale_revision', 'palette audit does not match the new anchor')
+    verdict = RefAudit.model_validate({k: raw[k] for k in RefAudit.model_fields if k in raw})
+    admitted = (decision.admitted and decision.tier in ('Geometry + Appearance', 'Appearance Only', 'Material Only')
+                and verdict.approved and verdict.craft_score >= .65 and not verdict.missing_objects
+                and not verdict.fabricated_objects and not verdict.placeholder_remnants)
+    allowed, forbidden = spatial_permission_guards(
+        allowed_uses=['color_palette'] if admitted else [],
+        forbidden_uses=[*decision.forbidden_uses, 'geometry', 'silhouette', 'layout',
+                        'changing_object_count', 'changing_camera'], geometric_verified=False,
+    )
+    reason = ('Source geometry retained. Global palette cues only.' if admitted else
+              f'Palette candidate rejected ({decision.tier}, craft={verdict.craft_score}): {verdict.reason}')
+    admission = AdmissionDecision(
+        admitted=admitted, tier='Material Only' if admitted else 'Rejected', geometry_authorized=False,
+        allowed_uses=allowed, forbidden_uses=forbidden, reasons=[reason],
+        fallback_mode='none' if admitted else 'code_only',
+        rejection_codes=[] if admitted else (decision.rejection_codes or ['p5_ref_audit']),
+    )
+    metrics = dict(palette_transfer=meta, p5_audit=raw, pre_audit_tier=decision.tier,
+                   donor_bundle=str(donor), donor_review=review)
+    archive_reference_bundle(
+        folder, source_path=source, target_path=target, source_mask_path=mask, source_depth_path=depth,
+        prompt_payload={**best.prompt.model_dump(), 'generation_metrics': metrics},
+        validation=validation, admission=admission,
+    )
+    return best.model_copy(update=dict(bundle_dir=str(folder), admitted=admitted, tier=admission.tier,
+        admission=admission, validation=validation, fallback_mode=admission.fallback_mode,
+        generation_metrics=metrics))
+
+
+def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palette_audit=None, options=None):
     """Recheck one high-quality global candidate. Preserve every rejected bundle."""
     from ..v5.p5_refs import AnchorDetailReview, spatial_permission_guards
 
@@ -246,6 +323,11 @@ def _review_anchor(attempts, dest, review, *, reference_mode: str = 'appearance'
         and verdict.craft_score >= .65
         and not verdict.fabricated_objects
     )
+    if palette_audit and not strict_pass:
+        # The actual PNG conditions Solar. A metadata restriction cannot hide a deleted subject.
+        if verdict.fabricated_objects or verdict.craft_score < .65:
+            return None
+        return _palette_anchor(best, dest, palette_audit, options, raw)
     if not (strict_pass or appearance_fallback):
         return None
 

@@ -350,7 +350,8 @@ def test_required_counterpart_and_its_region_remain_eligible():
     }
 
 
-def test_live_build_mock_compresses_kit_preserves_constraints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["p7", "p8"])
+def test_live_build_mock_compresses_kit_preserves_constraints(tmp_path, monkeypatch, profile):
     from coworld.adapters.codex import CodexAgent
     from coworld.v5.live_drivers import make_live_drivers
 
@@ -374,7 +375,7 @@ def test_live_build_mock_compresses_kit_preserves_constraints(tmp_path, monkeypa
         cfg = V5Config(
             arm="Q3",
             p6=True,
-            p7=active,
+            **{profile: active},
             model_config_frozen={"judge": settings, "author": settings},
         )
         driver = make_live_drivers(run, cfg)

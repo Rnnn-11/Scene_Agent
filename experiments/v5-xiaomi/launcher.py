@@ -289,6 +289,7 @@ def main():
     parser.add_argument('--perf', action='store_true', help='Record stage, render and model timings')
     parser.add_argument('--fast', action='store_true', help='Auto-size CPU workers and cache identical captures')
     parser.add_argument('--p7', action='store_true', help='P6 plus compressed contexts, focused inspection and retry scheduling')
+    parser.add_argument('--p8', action='store_true', help='P7 acceleration plus bounded full-asset design and review for Q3/E3')
     parser.add_argument('--p6', action='store_true', help='P6 designed builds, environment and asset audits')
     parser.add_argument('--p5', action='store_true', help='P5 directed generation and scene review')
     parser.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
@@ -300,7 +301,7 @@ def main():
     if args.action == 'perf':
         from coworld.performance import summary
         if not (run / 'performance/timeline.jsonl').is_file():
-            raise SystemExit('No timings recorded. Use --perf, --fast or --p7 on a new run.')
+            raise SystemExit('No timings recorded. Use --perf, --fast, --p7 or --p8 on a new run.')
         print(json.dumps(summary(run), indent=2))
         return
     if args.action == 'check-coarse':
@@ -347,6 +348,10 @@ def main():
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
     if resume and ((args.p3 and not frozen.get('p3')) or (args.wm0 and not frozen.get('enable_wm0'))):
         raise SystemExit('Cannot enable P3 or WM0 on resume')
+    if resume and args.p8 and not frozen.get('p8'):
+        raise SystemExit('Cannot enable P8 on resume')
+    if args.p8:
+        args.p6 = True
     if resume and args.p6 and not frozen.get('p6'):
         raise SystemExit('Cannot enable P6 on resume')
     for flag in ('perf', 'fast', 'p7'):
@@ -370,7 +375,9 @@ def main():
     for flag in ('perf', 'fast', 'p7'):
         if getattr(args, flag) or frozen.get(flag):
             opts.append('--' + flag)
-    if args.p6 or frozen.get('p6'):
+    if args.p8 or frozen.get('p8'):
+        opts.append('--p8')
+    elif args.p6 or frozen.get('p6'):
         opts.append('--p6')
     elif args.p5 or frozen.get('p5'):
         opts.append('--p5')

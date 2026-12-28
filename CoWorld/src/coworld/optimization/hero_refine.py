@@ -104,7 +104,7 @@ def guidance_view(capture, target_ids):
     return fallback
 
 
-def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_track=None, flexible=False):
+def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_track=None, flexible=False, precise=False, objectives=()):
     names = [c.name for c in before.cameras]
     matching = before.cameras == after.cameras and before.temporal == after.temporal
     if camera_track is not None:
@@ -178,7 +178,7 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
             # views (and at least the 8 most-changed views, plus motion sequences when
             # motion is prioritized).
             by_idx = [k for k in left]
-            keep_idx = {i for i, k in enumerate(by_idx) if diffs[k] >= 1.0}
+            keep_idx = {i for i, k in enumerate(by_idx) if (diffs[k] > 0 if precise else diffs[k] >= 1.0)}
             if importance and importance.get('motion', 0) > 0.25:
                 from ..v5.p4_judge import assessable_motion, camera_sequences
                 paired_all = [c for c in before.cameras if c.name in usable]
@@ -200,6 +200,8 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
             paired = [c for c in before.cameras if c.name in judge_usable]
             meta = dict(weights=importance, frames=[c.frame for c in paired],
                         sequences=camera_sequences(paired), flexible=bool(flexible))
+        if objectives:
+            meta['checks'] = list(objectives)
         verdict = BlindABVerdict.model_validate(judge(left, right, meta))
         write(wd / 'ab-verdict.json', verdict.model_dump())
         reasons = []
@@ -481,11 +483,14 @@ def transact(
                 return finish('reverted_gate', ['lost visibility', *lost])
         if p4 and not any(after.coverage[n]['pixels'] for n in diffs):
             return finish('reverted_ab', ['changed geometry invisible'])
-        verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap,
+        bounded = bool(p4 and getattr(p4.cfg, 'p8', False))
+        objectives = [t['defect'] for t in packet.get('asset_design', [])] if bounded else []
+        verdict, reasons = _blind(before, after, judge, wd, audit=audit_swap and not objectives,
+                                  precise=bounded, objectives=objectives,
                                   importance=p4.importance if p4 else None,
                                   flexible=bool(p4 and getattr(p4.cfg, 'p5', False)))
         if reasons:
-            if (p4 and p4.cfg.graded_ab and verdict and max_repairs and not seed_sources
+            if (not objectives and p4 and p4.cfg.graded_ab and verdict and max_repairs and not seed_sources
                     and not p4.visual_retry and all((candidate / path).is_file() for path in changed)):
                 p4.visual_retry = True
                 if p7_enabled:

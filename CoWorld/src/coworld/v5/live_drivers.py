@@ -154,7 +154,7 @@ _AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camer
 _AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial', 'p6_audit', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
 
 
-def _effective_effort(stage: str, configured: str, *, judge: bool = False) -> str:
+def _effective_effort(stage: str, configured: str, *, judge: bool = False, critical_audit=False) -> str:
     """Lower reasoning effort on lightweight auxiliary stages without ever upgrading configured effort."""
     if judge or (stage not in _AUX_DESIGN_STAGES and stage not in _AUX_REVIEW_STAGES):
         return configured
@@ -162,6 +162,8 @@ def _effective_effort(stage: str, configured: str, *, judge: bool = False) -> st
     env_override = (os.environ.get('COWORLD_AUX_EFFORT') or '').strip().lower()
     if env_override in ('minimal', 'low', 'medium', 'high'):
         target = env_override
+    elif stage == 'p6_audit' and critical_audit:
+        target = 'medium'
     elif stage in _AUX_REVIEW_STAGES:
         target = 'low'
     else:
@@ -179,9 +181,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         config = cfg.model_config_frozen['judge' if judge else 'author']
         if not all(k in config for k in ('model', 'effort', 'timeout_s')):
             raise Failure('invalid_config', 'incomplete model settings')
+        critical_audit = (stage == 'p6_audit' and getattr(cfg, 'p8', False) and
+                          (bool(context.get('prior')) or any(f.get('mandatory') for f in context['families'].values())))
         effective_config = dict(
             config,
-            effort=_effective_effort(stage, config['effort'], judge=judge),
+            effort=_effective_effort(stage, config['effort'], judge=judge, critical_audit=critical_audit),
             shell_tool=False,
         )
         agent = CodexAgent(
@@ -649,6 +653,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                      purpose=s['purpose'], focus_zones=s['focus_zones']) for i, s in enumerate(entries)]
 
     def coarse(ir, plan, *_, prior=None, error=None):
+        from . import p8
         ids = {p.id for p in ir.prototypes if p.authoring_mode != 'parametric'}
         if not ids:
             return {}
@@ -665,6 +670,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     if k in case
                 },
                 scene=ir.model_dump(),
+                **({'exterior_design': p8.DESIGN} if getattr(cfg, 'p8', False) else {}),
                 **({'family_designs': {k: v for k,v in read(run / 'stage2/p6-design.json').items() if k in ids}}
                    if getattr(cfg, 'p6', False) and not cfg.shared_s3_baseline and (run / 'stage2/p6-design.json').is_file() else {}),
                 previous=prior,
@@ -885,7 +891,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             pair.A.motion = pair.B.motion = None
                     return row
                 rows.append(call('p4_compare', dict(A=group, B=group, weights=meta['weights'],
-                                                   frames=frames, sequences=sequences),
+                                                   frames=frames, sequences=sequences,
+                                                   **({'targeted_checks': meta['checks'],
+                                                       'task': 'Compare both sides against these issues. Prefer a clear fix with no substantive regression.'}
+                                                      if meta.get('checks') else {})),
                                  Comparison, [views[k] for views in (a, b) for k in group],
                                  check=validate, judge=True))
             return aggregate(rows, keys, meta['weights'], flexible=bool(meta.get('flexible')))

@@ -738,9 +738,10 @@ def _resolve_paired_limits(cfg: V5Config) -> PairedQLimits:
     if cfg.paired_q_limits:
         return PairedQLimits.model_validate(cfg.paired_q_limits)
     return PairedQLimits(
-        profile_name='p3' if cfg.p3 else 'paired_q',
-        max_repair_rounds=18 if cfg.p3 else 12,
-        max_adaptive_rounds=18 if cfg.p3 else cfg.max_adaptive_rounds,
+        profile_name='p8' if cfg.p8 else 'p3' if cfg.p3 else 'paired_q',
+        max_inspection_rounds=3 if cfg.p8 else 6,
+        max_repair_rounds=12 if cfg.p8 else 18 if cfg.p3 else 12,
+        max_adaptive_rounds=12 if cfg.p8 else 18 if cfg.p3 else cfg.max_adaptive_rounds,
         max_capture_attempts=cfg.max_capture_attempts,
         max_failed_repairs=cfg.max_failed_repairs,
         scheduled_manifest=default_scheduled_manifest(
@@ -1274,6 +1275,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             max_video_requests=paired_limits.max_video_requests,
             research_mode=True,
             allow_silent_backend_switch=False,
+            allow_degraded=cfg.p8,
         )
         video_adapter = drivers.video_adapter
         if control.allow_video and video_adapter is None:
@@ -1416,7 +1418,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 ).validate_ids(ctx).model_dump()
             return requirements.Inventory.model_validate(receipt('inventory-' + digest(canonical(ctx)), extract))
 
-        from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene, p6, p7
+        from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene, p6, p7, p8
         direction_type = p6.Direction if cfg.p6 else p5_art.Direction
         designs = {}
         risks = {}
@@ -1450,6 +1452,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         )
 
         def slots(*, final=False, reserve=0):
+            if cfg.p8 and p8.stalled(state.refinement_outcomes):
+                return 0
             return p5_art.capacity(paired_limits, state.refinement_outcomes, final=final, reserve=reserve)
 
         def promote_p5_scene(target_ws: Path, trial: WorldIR, *, layout=None, lighting=None):
@@ -1695,6 +1699,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 write(wd / 'reference-usage.json', outcome['reference_usage'])
             outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
             outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
+            if cfg.p8 and kwargs.get('packet', {}).get('asset_design'):
+                outcome['asset_batch'] = [t['prototype'] for t in kwargs['packet']['asset_design']]
             outcome['tx_journal'] = str(tx.journal_path)
             if cfg.p7 and qm and outcome['target_id'] in qm.entries:
                 outcome['evidence_key'] = p7.evidence_key(qm.entries[outcome['target_id']])
@@ -1882,7 +1888,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 if cfg.p6:
                     result = p6.review(ir, cap, inventory, brief, drivers.observation_fn, folder,
                                        phase, prior, designs, backend, Path(state.workspace), wm0,
-                                       revision=state.workspace_hash)
+                                       revision=state.workspace_hash, bounded=cfg.p8)
                     if final:
                         env = p6.environment(ir, plan, art_capture(), brief, wm0, drivers.observation_fn,
                                              p5_optional, _resolve_lookdev(ir), phase, revision=state.workspace_hash)
@@ -1903,6 +1909,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         def craft(prefix, report, *, final=False, reserve=0, force_rescue=False):
             direction = direction_type.model_validate(report['direction'])
             batches = p5_art.batches(direction, report['families'])
+            if cfg.p8:
+                ids = receipt(prefix + '-p8-selection', lambda: p8.repair_plan(batches, state.refinement_outcomes))
+                by_id = {t.prototype: t for t in direction.treatments}
+                batches = [[by_id[pid] for pid in group] for group in ids]
             for idx, batch in enumerate(batches):
                 name = f'{prefix}-batch-{idx}'
                 def attempt(label, items, sources=None, *, split_from_batch=False):
@@ -1919,6 +1929,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     before = art_capture([c for c in report.get('cameras', []) if c['name'] in cited])
                     packet = p5_art.author_packet(ir, before, items)
                     if cfg.p6:
+                        if cfg.p8:
+                            packet['production_instruction'] = p8.DESIGN + ' Build the measured repairs within existing solid bounds and preserve all contacts. Use reusable, seed-varied components.'
                         packet['family_designs'] = [designs[t.prototype] for t in items if t.prototype in designs]
                         packet['retain_only'] = bool(sources)
                     edit(label, transact, stage='global_refine', target=prefix,
@@ -1929,7 +1941,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 attempt(name, batch)
                 if name not in state.checkpoints:
                     break
-                if cfg.p6 and len(batch) > 1:
+                if cfg.p6 and not cfg.p8 and len(batch) > 1:
                     parent = _load(run, state.checkpoints[name])
                     for i, treatment in enumerate(batch):
                         path = state.prototype_refs[treatment.prototype]['source_ref']
@@ -2143,7 +2155,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
             if cfg.p6 and not cfg.shared_s3_baseline:
                 concepts = _load(run, state.checkpoints['wm0']) if 'wm0' in state.checkpoints else None
-                designs = receipt('p6-design', lambda: p6.design(ir, brief, concepts, drivers.observation_fn))
+                designs = receipt('p6-design', lambda: p6.design(ir, brief, concepts, drivers.observation_fn, bounded=cfg.p8))
                 write(run / 'stage2/p6-design.json', designs)
                 backend.cfg['asset_designs'] = designs
 
@@ -2526,6 +2538,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         return p5_refs.review_anchor_details(
                                             source, target, audit, call=drivers.observation_fn, brief=brief)
                                     p5_kwargs['review_anchor_fn'] = review_anchor
+                                    p5_kwargs['recover_palette'] = cfg.p8 and purpose == 'WM1'
                         g = run_visual_guidance(
                             daemon,
                             dest_dir=req_dest,
@@ -2539,7 +2552,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             refinement_focus=effective_focus,
                             steps=cfg.qwen_steps,
                             seed=req_seed,
-                            max_repairs=cfg.max_failed_repairs,
+                            max_repairs=1 if cfg.p8 else cfg.max_failed_repairs,
                             lookdev_frozen=_resolve_lookdev(ir).frozen,
                             **p5_kwargs,
                         )
@@ -2803,18 +2816,18 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             report = p5_overview.qualify_overview_cameras(
                                 ir=ir, plan=plan, backend=backend, ws=Path(state.workspace),
                                 out_dir=run / 'stage3/p5-overview', brief=brief,
-                                call=drivers.observation_fn, max_rounds=3,
+                                call=drivers.observation_fn, max_rounds=1 if cfg.p8 else 3,
                             )[2]
-                            if not report['qualified']:
+                            if not report['qualified'] and not cfg.p8:
                                 raise Failure('invalid_inspection', 'P5 overview cameras failed review')
                             return report
 
                         if 'p5-overview-cameras' in state.checkpoints:
                             old_report = _load(run, state.checkpoints['p5-overview-cameras'])
-                            if not old_report.get('qualified'):
+                            if not old_report.get('qualified') and not cfg.p8:
                                 del state.checkpoints['p5-overview-cameras']
                         ov_report = receipt('p5-overview-cameras', qualify)
-                        if not ov_report.get('qualified'):
+                        if not ov_report.get('qualified') and not cfg.p8:
                             raise Failure('invalid_inspection', 'unqualified overview checkpoint')
                         p5_overviews = [CameraSpec.model_validate(c) for c in ov_report['cameras']]
                         if 'p5-art-ready' not in state.checkpoints and 'anchor' in state.checkpoints:
@@ -2842,14 +2855,17 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 run_p5_scene_proposal('p5-pre-layout', layout=pre_dir.layout)
                             if pre_dir.lighting and not pre_dir.lighting.keep_current:
                                 run_p5_scene_proposal('p5-pre-lighting', lighting=pre_dir.lighting)
-                            if pre_dir.treatments or pre_dir.layout or pre_dir.lighting:
+                            if (pre_dir.treatments or pre_dir.layout or pre_dir.lighting) and (
+                                not cfg.p8 or state.workspace_hash != pre['revision']
+                            ):
                                 pre = direct('p5-pre-check', 'pre_check', pre['direction'])
                                 check_dir = direction_type.model_validate(pre['direction'])
                                 if p5_art.critical(check_dir, pre['families']) and (
                                     slots() or 'p5-rebuild-batch-0' in state.checkpoints
                                 ):
                                     craft('p5-rebuild', pre)
-                                    pre = direct('p5-pre-recheck', 'pre_recheck', pre['direction'])
+                                    if not cfg.p8 or state.workspace_hash != pre['revision']:
+                                        pre = direct('p5-pre-recheck', 'pre_recheck', pre['direction'])
                             check_dir = direction_type.model_validate(pre['direction'])
                             remaining = p5_art.critical(check_dir, pre['families'])
                             # Explicit recovery gets another budgeted attempt. A resume
@@ -2859,7 +2875,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 pre = direct('p5-resume-check', 'pre_recheck', pre['direction'])
                                 check_dir = direction_type.model_validate(pre['direction'])
                                 remaining = p5_art.critical(check_dir, pre['families'])
-                            if remaining:
+                            if remaining and not cfg.p8:
                                 state.checkpoints['p5-needs-rebuild'] = _store(run, remaining)
                                 save()
                                 raise Failure('p5_unresolved_placeholder', ', '.join(remaining))
@@ -2973,7 +2989,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         if (anchor is not None and anchor.admitted)
                                         else None
                                     )
-                                    if (not anchor_png and isinstance(video_adapter, SingleGPUVideoAdapter)
+                                    if (not cfg.p8 and not anchor_png and isinstance(video_adapter, SingleGPUVideoAdapter)
                                             and video_adapter.cfg.backend == 'solar_single_gpu'
                                             and not video_adapter.cfg.mock):
                                         raise Failure(
@@ -3142,7 +3158,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         trials = refine_camera(
                             ir, backend, Path(state.workspace), run/'optimization/camera-polish', brief,
                             drivers.observation_fn, judge,
-                            min(3, slots() if cfg.p5 else paired_limits.max_repair_rounds - len(state.refinement_outcomes)),
+                            min(p8.NO_GAIN_LIMIT - p8.losses(state.refinement_outcomes) if cfg.p8 else 3,
+                                slots() if cfg.p5 else paired_limits.max_repair_rounds - len(state.refinement_outcomes)),
                             promote_camera)
                         for i, trial in enumerate(trials):
                             outcome = trial.model_dump()
@@ -3175,8 +3192,14 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                 n.editable for n in ir.nodes if n.prototype_id == tid
                             )
 
+                def can_refine(pid):
+                    if not cfg.p8:
+                        return True
+                    limit = 2 if p5_families.get(pid, {}).get('grade') == 'S' else 1
+                    return p8.attempts(state.refinement_outcomes)[pid] < limit
+
                 def hero(key, pid, seed, *, is_primary: bool = False):
-                    if not qm.entries[pid].editable:
+                    if not qm.entries[pid].editable or not can_refine(pid):
                         return
                     trace_holder: dict[str, Any] = {}
                     mat_previews = _proto_material_previews(pid)
@@ -3760,6 +3783,12 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             selection = qm
                             if cfg.p3 and not inspection_available():
                                 selection = qm.model_copy(update={'max_capture_attempts': 0})
+                            if cfg.p8:
+                                eligible_entries = {k: v for k, v in selection.entries.items()
+                                                    if v.target_kind != 'prototype' or can_refine(k)}
+                                if not eligible_entries:
+                                    break
+                                selection = selection.model_copy(update={'entries': eligible_entries})
                             probe = None
                             if cfg.p7:
                                 protected = p7.protected_targets(
@@ -3861,6 +3890,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             run, dict(version=state.workspace_hash, changed=(state.workspace_hash != fin_rev_before))
                         )
                         save()
+                    if cfg.p8 and p8.stalled(state.refinement_outcomes):
+                        state.stop_decision = dict(state.stop_decision or {}, should_stop=True,
+                                                   reason='no_gain_3', accepted=False)
+                        write(run / 'optimization/stop-decision.json', state.stop_decision)
+                        save()
                     if drivers.diagnose_fn is not None:
                         d_kwargs = dict(
                             ir=ir,
@@ -3939,7 +3973,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     remaining = p5_art.critical(
                         direction_type.model_validate(report['direction']), report['families']
                     )
-                    if remaining and 'p6-delivery-rescue-done' not in state.checkpoints and drivers.author_global_fn:
+                    if remaining and not cfg.p8 and 'p6-delivery-rescue-done' not in state.checkpoints and drivers.author_global_fn:
                         rescue_dir = dict(
                             report['direction'],
                             treatments=[
@@ -4111,6 +4145,20 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     has_temporal_evidence=temporal_ok,
                     independent_judge_isolated=isolated,
                 )
+                if cfg.p8:
+                    degraded = p8.guidance_gaps(cfg.arm, router.receipts)
+                    if degraded:
+                        alignment.checks['p8_guidance_complete'] = False
+                        alignment.gaps.extend(degraded)
+                        if alignment.status == 'aligned':
+                            alignment.status = 'diagnostic_only'
+                    write(run / 'v531/p8-quality.json', dict(
+                        guidance_gaps=degraded,
+                        overview_qualified=_load(run, state.checkpoints['p5-overview-cameras']).get('qualified')
+                            if 'p5-overview-cameras' in state.checkpoints else None,
+                        signoff=read(run / 'stage6/p6-signoff.json'),
+                        repair_batches=[o['asset_batch'] for o in state.refinement_outcomes if o.get('asset_batch')],
+                    ))
                 write(run / 'v531/protocol-alignment.json', alignment.model_dump())
                 usage = read(ledger.export_usage(run)[1])
                 state.metrics = _compute_metrics(
@@ -4156,7 +4204,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 paired_report = {
                     **(dict(fixed_camera_overall=fixed_score['overall'])
                        if 'fixed-verdict' in state.checkpoints and not cfg.external_final else {}),
-                    'profile': 'p7' if cfg.p7 else 'p6' if cfg.p6 else 'p5' if cfg.p5 else (f'p4-{cfg.p4}' if cfg.p4 else paired_limits.profile_name),
+                    'profile': 'p8' if cfg.p8 else 'p7' if cfg.p7 else 'p6' if cfg.p6 else 'p5' if cfg.p5 else (f'p4-{cfg.p4}' if cfg.p4 else paired_limits.profile_name),
                     **(dict(p5_scene_changes=p5_scene_changes, p5_optional_additions=sorted(p5_optional))
                        if cfg.p5 else {}),
                     **(dict(reference_retention=p4_review.retention(state.refinement_outcomes, Path(state.workspace)),
@@ -4197,6 +4245,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         tier_bucket=ext_cfg.tier_bucket,
                         wave3_extensions=ext_cfg.model_dump(),
                         protocol_alignment_status=alignment.status,
+                        **(dict(p8_quality=read(run / 'v531/p8-quality.json')) if cfg.p8 else {}),
                         role_runner=role_runner.telemetry(),
                         reference_router=r_tel,
                         reference_traces_count=len(ledger.list_reference_traces()),

@@ -144,7 +144,10 @@ class EditReview:
             # Exact isolated modules have no author turn. Keep full regression and blind swap checks.
             self.importance = weights(priority)
             return before
-        if self.cfg.active_views:
+        if getattr(self.cfg, 'p8', False) and packet.get('asset_design'):
+            # A measured audit already supplied a concrete defect and exact camera.
+            priority = 'geometry' if any(t['placeholder'] for t in packet['asset_design']) else 'balanced'
+        elif self.cfg.active_views:
             before, report = observe(
                 backend,
                 ws,

@@ -163,6 +163,7 @@ class ReferenceRouter:
         research_mode: bool = True,
         allow_silent_backend_switch: bool = False,
         max_image_requests: int | None = None,
+        allow_degraded: bool = False,
         max_video_requests: int | None = None,
     ):
         self.run_dir = Path(run_dir).resolve()
@@ -173,6 +174,7 @@ class ReferenceRouter:
         self.research_mode = research_mode
         self.allow_silent_backend_switch = allow_silent_backend_switch
         self.max_image_requests = max_image_requests
+        self.allow_degraded = allow_degraded
         self.max_video_requests = max_video_requests
         self.receipts: list[ReferenceReceipt] = []
         self._within_run_cache: dict[str, ReferenceReceipt] = {}
@@ -453,6 +455,9 @@ class ReferenceRouter:
                     reason=f'video_modality_disabled_in_{self.policy.group}',
                     alternative='use_authorized_image_modality_or_code_design',
                 )
+            if self.allow_degraded and self.policy.group == 'E3' and not req.first_frame_ref:
+                return self._deny(req, dkey, input_hashes, reason='missing_admitted_first_frame',
+                                  alternative='continue_without_video_mark_diagnostic')
             if self.policy.group == 'E2' and req.first_frame_ref is not None:
                 return self._deny(
                     req,
@@ -522,6 +527,9 @@ class ReferenceRouter:
 
         retries = 0
         last_err = ''
+        if self.allow_degraded and req.requested_modality == 'image':
+            # Qwen owns its own single retry. Do not repeat a complete failed sequence.
+            max_retries = 0
         for attempt in range(max_retries + 1):
             try:
                 res = executor(req)
@@ -576,6 +584,10 @@ class ReferenceRouter:
                     self._within_run_cache[dkey] = receipt
                 return self._record(receipt)
             except Exception as exc:
+                if self.allow_degraded and isinstance(exc, Failure) and exc.code in (
+                    'stale_revision', 'invalid_config', 'invalid_parent', 'unauthorized_edit'
+                ):
+                    raise
                 last_err = f'{type(exc).__name__}: {exc}'
                 if attempt < max_retries:
                     retries += 1
@@ -607,7 +619,7 @@ class ReferenceRouter:
             )
         )
 
-        if req.requested_modality == 'video':
+        if req.requested_modality == 'video' and not self.allow_degraded:
             raise Failure('video_backend_failed', f'{req.request_id}: {last_err}')
         return failed
 

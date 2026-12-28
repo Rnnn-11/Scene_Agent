@@ -242,12 +242,15 @@ class V5Config(Strict):
     perf: bool = Field(default=False, exclude_if=lambda v: not v)
     fast: bool = Field(default=False, exclude_if=lambda v: not v)
     p7: bool = Field(default=False, exclude_if=lambda v: not v)
+    p8: bool = Field(default=False, exclude_if=lambda v: not v)
     p6: bool = Field(default=False, exclude_if=lambda v: not v)
     p5: bool = Field(default=False, exclude_if=lambda v: not v)
     p4: Literal['A', 'B', 'C', 'D'] | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode='after')
     def p4_controls(self):
+        if self.p8:
+            self.p7 = True
         if self.p7:
             self.p6 = self.fast = True
         if self.fast:

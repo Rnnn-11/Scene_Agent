@@ -665,7 +665,8 @@ def audit_paired_q_runs(
                     cfg_lim = PairedQLimits.model_validate(v5_cfg['paired_q_limits'])
                 else:
                     cfg_lim = PairedQLimits(
-                        max_adaptive_rounds=int(v5_cfg.get('max_adaptive_rounds', 12)),
+                        **(dict(profile_name='p8', max_inspection_rounds=3) if v5_cfg.get('p8') else {}),
+                        max_adaptive_rounds=12 if v5_cfg.get('p8') else int(v5_cfg.get('max_adaptive_rounds', 12)),
                         max_capture_attempts=int(v5_cfg.get('max_capture_attempts', 2)),
                         max_failed_repairs=int(v5_cfg.get('max_failed_repairs', 2)),
                         scheduled_manifest=default_scheduled_manifest(

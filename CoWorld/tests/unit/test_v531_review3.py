@@ -591,12 +591,14 @@ def test_r3_p1_5_live_drivers_wire_real_diagnose_and_joint_edit_hooks(tmp_path):
 
 @pytest.mark.skipif(not all(shutil.which(x) for x in ('blender', 'ffmpeg', 'ffprobe')),
                     reason='needs Blender and ffmpeg')
-@pytest.mark.parametrize('p6,review_global', [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize('p6,review_global', [(False, False), (True, False), (True, True),
+                                                  (True, 'palette'), (True, 'degraded')])
 def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
     """The selected WM2 retry, including its own camera, must reach the video adapter."""
     from coworld.workspace import canonical, digest, filehash
 
     audits = []
+    bounded = review_global in ('palette', 'degraded')
 
     def observe(stage, data, schema, images, **opts):
         if stage == 'p5_overview_camera':
@@ -615,6 +617,14 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
         if stage == 'p5_ref_audit':
             audits.append(data['scope'])
             if review_global and data['scope'] == 'global_anchor':
+                if bounded:
+                    if 'review_instruction' in data:
+                        return schema(approved=False, craft_score=.78, only_unresolved_details=False,
+                                      unresolved_details=[], missing_objects=['upper assembly'],
+                                      reason='Primary silhouette changed.')
+                    if Path(images[1]).parent.name == 'global-anchor-palette':
+                        return schema(approved=review_global == 'palette', craft_score=.8,
+                                      reason='Independent assessment of the new frame.')
                 if 'review_instruction' in data:
                     return schema(approved=True, craft_score=.8, only_unresolved_details=True,
                                   unresolved_details=['trim'], reason='Same body, trim barely resolved.')
@@ -632,7 +642,7 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
             return schema(indices=[0, 2], reason='distinct poses')
         raise AssertionError(stage)
 
-    cfg = V5Config(arm='E3', p5=True, p6=p6, qwen_mock=True, video_backend='solar_single_gpu',
+    cfg = V5Config(arm='E3', p5=True, p6=p6, p8=bounded, qwen_mock=True, video_backend='solar_single_gpu',
                    video_mock=True, blender_capture_size=[128, 96], blender_capture_samples=1,
                    max_capture_attempts=1)
     drivers = V5Drivers(
@@ -654,13 +664,30 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
         assert (tmp_path/'stage2/p6-design.json').exists()
         assert (tmp_path/'stage3/p6-environment.json').exists()
         assert read(tmp_path/'stage3/p5-pre-anchor/audit.json')['hero_beacon']['status']=='verified'
-        assert read(tmp_path/'experiment-report.json')['paired_q']['profile']=='p6'
+        assert read(tmp_path/'experiment-report.json')['paired_q']['profile']==('p8' if bounded else 'p6')
     receipts = {r['request_id']: r for f in (tmp_path/'v531/reference-receipts').glob('*.json')
                 for r in [read(f)]}
-    if review_global:
+    if bounded:
+        report = read(tmp_path/'experiment-report.json')
+        perf = read(tmp_path/'performance/bottlenecks.json')
+        assert perf['cpu_plan']['workers'] >= 1
+        assert perf['counters']['misses'] > 0
+        assert report['paired_q']['max_inspection_rounds'] == 3
+        assert report['paired_q']['max_repair_rounds'] == 12
+        assert (tmp_path/'stage3/p5-pre-anchor/exteriors/coverage.json').exists()
+    if review_global == 'degraded':
+        assert 'missing_wm1_image' in report['p8_quality']['guidance_gaps']
+        assert report['protocol_alignment_status'] != 'aligned'
+        assert not receipts['rq-wm1-global-video']['backend_called']
+        assert not state.get('anchor_result')
+    elif review_global:
         anchor = state['anchor_result']
         assert anchor['tier'] == 'Material Only' and not anchor['admission']['geometry_authorized']
         first = Path(anchor['bundle_dir'])/'target.png'
+        if bounded:
+            assert first.parent.name == 'global-anchor-palette'
+            assert anchor['admission']['allowed_uses'] == ['color_palette']
+            assert not read(tmp_path/'reference/global-anchor/admission.json')['admitted']
         assert receipts['rq-wm1-global']['artifact_hashes'][str(first)] == filehash(first)
         with Image.open(first) as frame:
             checksum = digest(canonical([list(frame.size), digest(frame.convert('RGB').tobytes())]))
@@ -674,3 +701,52 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
         rgb = frame.convert('RGB')
         checksum = digest(canonical([list(rgb.size), digest(rgb.tobytes())]))
     assert video['used_first_frame'] and video['input_hashes']['first_frame'] == checksum
+
+
+@pytest.mark.skipif(not shutil.which('blender'), reason='needs Blender')
+def test_p8_unresolved_placeholder_delivers_without_false_signoff(tmp_path):
+    """A persistent cosmetic issue cannot trap a valid workspace in a manual resume loop."""
+    def observe(stage, data, schema, images, **opts):
+        if stage == 'p5_overview_camera':
+            return schema(approved=False, summary='Prefer a higher angle',
+                          verdicts=[dict(name=v['name'], qualified=False) for v in data['cameras']])
+        if stage == 'p6_design':
+            assert data['exterior_design']
+            return schema(designs=[dict(prototype='hero_beacon', detail='economy', silhouette='pillar',
+                components='body with trim', materials='stone', variation='veining')])
+        if stage == 'p6_environment':
+            return schema(assessment='suitable')
+        if stage == 'p6_audit':
+            return schema(findings=[dict(prototype='hero_beacon', instance='beacon_01',
+                status='placeholder', view=next(iter(data['measured']['beacon_01'])), evidence='plain',
+                design='Finish the rear with recessed trim')])
+        if stage == 'p5_ref_audit':
+            return schema(approved=False, craft_score=.3, reason='unusable')
+        if stage == 'p4_inspection_plan':
+            return schema(priority='material')
+        if stage == 'p4_inspection_review':
+            return schema(action='accept')
+        if stage == 'p4_visual_gap':
+            return opts['check'](schema(gaps=[]))
+        raise AssertionError(stage)
+
+    cfg = V5Config(arm='Q3', p8=True, qwen_mock=True, blender_capture_size=[128, 96],
+                   blender_capture_samples=1, max_capture_attempts=1)
+    drivers = V5Drivers(
+        plan_fn=lambda *_: (_plan(), _ir(), _style()),
+        requirements_fn=lambda ctx: {'requirements': [{'index': 0, 'rules': []}]},
+        coarse_hero_fn=lambda *_: {'hero_beacon': HERO_V1},
+        inspect_fn=lambda *_: {'hero_beacon': {'geometry': .95, 'material': .95, 'spatial': .95}},
+        author_global_fn=lambda *_: None, author_hero_fn=lambda *_: None,
+        observation_fn=observe, independent_judge_fn=_ok_judge,
+        backend_cfg={'sandbox': 'landlock', 'timeout_s': 60},
+    )
+    state = run_v5(tmp_path, PROMPT, cfg, drivers)
+    assert state['status'] == 'scored', state.get('error')
+    assert read(tmp_path/'stage2/p6-design.json')['hero_beacon']['detail'] == 'standard'
+    review = read(tmp_path/'v531/p8-quality.json')
+    assert not review['overview_qualified']
+    assert not review['signoff']['passed']
+    assert review['signoff']['unresolved_placeholders'] == ['hero_beacon']
+    assert 1 <= len(review['repair_batches']) <= 2
+    assert len(state['refinement_outcomes']) <= 3

@@ -8,7 +8,7 @@ from ..backends import CameraSpec, build_inspection_cameras
 from ..contracts import Strict
 from ..workspace import Failure, write
 from ..world.prototype import ParametricControls
-from . import p4_views, p5_art
+from . import p4_views, p5_art, p8
 from .agent_decisions import LookdevAdjustment
 from .evidence import _apply_post_render_gate
 from .inspector import generate_focus_candidates
@@ -60,7 +60,7 @@ def _exact(items, ids):
         raise Failure('invalid_response', 'return one item for every requested prototype')
 
 
-def design(ir, brief, wm0, call):
+def design(ir, brief, wm0, call, *, bounded=False):
     if not call:
         raise Failure('missing_driver', 'P6 design requires an observation driver')
     concepts = wm0_shot_entries(wm0)
@@ -72,6 +72,8 @@ def design(ir, brief, wm0, call):
             style=ir.style_bible.model_dump() if ir.style_bible else None,
             geometry=p4_views.compact(ir,{n.id for n in ir.nodes if n.prototype_id in ids})['nodes'],
             concepts=[s['shot_id'] for s in concepts])
+        if bounded:
+            payload['exterior_design'] = p8.DESIGN
         def check(page):
             _exact(page.designs, ids)
             parametric = {p.id for p in group if p.authoring_mode == 'parametric'}
@@ -80,6 +82,8 @@ def design(ir, brief, wm0, call):
             return page
         page = call('p6_design',payload,DesignPage,[s['path'] for s in concepts],check=check)
         for item in check(DesignPage.model_validate(page)).designs:
+            if bounded and item.detail == 'economy':
+                item = item.model_copy(update={'detail': 'standard'})
             result[item.prototype]=item.model_dump()
     return result
 
@@ -199,7 +203,7 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
     return used
 
 
-def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0,*,revision=None):
+def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0,*,revision=None,bounded=False):
     families=p5_art.priorities(ir,cap,inventory)
     members={p:[n.id for n in ir.nodes if n.prototype_id==p] for p in families}
     required={i for _,r in inventory.rules() for b in r.instances for i in (b.subject_id,b.counterpart_id)}
@@ -211,7 +215,7 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
         family=families[p]
         family['mandatory']=(family['grade'] in ('S','A') or bool(required.intersection(members[p]))
                             or bool(previous.get(p,{}).get('placeholder')))
-        if family['grade']=='D' and not family['mandatory']:
+        if not bounded and family['grade']=='D' and not family['mandatory']:
             records[p]=dict(status='offscreen')
         else:
             pending.append(p)
@@ -220,18 +224,29 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     concepts=wm0_shot_entries(wm0)
     treatments=[]
     max_attempts = 3
-    for start in range(0,len(pending),8):
-        group=pending[start:start+8]
+    initial = {}
+    if bounded and phase in ('pre_anchor', 'final_review', 'delivery_review'):
+        initial = p8.initial_views(ir, families, cap, backend, ws, folder/'exteriors', phase, designs)
+    size = p8.PAGE_SIZE if bounded else 8
+    for start in range(0,len(pending),size):
+        group=pending[start:start+size]
         reshoots={}
         for attempt in range(max_attempts):
             nodes={n for p in group for n in members[p]}
-            pixels={n:{k:v for k,v in cap.coverage[n]['per_view'].items()
+            pixels={n:{k:v for k,v in cap.coverage.get(n, {}).get('per_view', {}).items()
                        if v>=64 and k in cap.rgb_paths} for n in nodes}
             # Each family can nominate a close view and a distinct instance for repetition checks.
             # Always include newly captured reshoot views so requested close-ups are never shadowed.
             names=[r['view'] for r in reshoots.values()]
             for p in group:
                 examples=sorted(members[p],key=lambda n:max(pixels[n].values(),default=0),reverse=True)
+                if bounded:
+                    family_views = list(initial.get(families[p]['best'], []))
+                    for n in examples[:2]:
+                        if pixels[n]:
+                            family_views.append(max(pixels[n], key=pixels[n].get))
+                    names.extend(list(dict.fromkeys(family_views))[:3])
+                    continue
                 for n in examples[:2]:
                     if pixels[n]:
                         names.append(max(pixels[n],key=pixels[n].get))
@@ -242,11 +257,20 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                 scene=p4_views.compact(ir,nodes),measured=measured,
                 families={p:families[p] for p in group},designs={p:designs.get(p) for p in group},
                 prior={p:previous[p] for p in group if p in previous})
+            if bounded:
+                payload['inspection'] = p8.AUDIT
             def check(response):
                 return check_audit(response,group,measured,members,last_frame,reshoots)
             images=[cap.rgb_paths[k] for k in names]+[s['path'] for s in concepts]
-            result=call('p6_audit',payload,Audit,images,check=check)
-            page=check(Audit.model_validate(result))
+            try:
+                result=call('p6_audit',payload,Audit,images,check=check)
+                page=check(Audit.model_validate(result))
+            except Failure as exc:
+                if not bounded or exc.code != 'invalid_response':
+                    raise
+                for p in group:
+                    records[p] = dict(status='need_view', evidence=str(exc)[:400])
+                break
             write(folder/f'page-{start}-{attempt}.json',dict(revision=revision,reshoots=reshoots,views=names,**page.model_dump()))
             requests=[]
             for row in page.findings:
@@ -281,11 +305,15 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     write(folder/'audit.json',records)
     write(folder/'priorities.json',families)
     missing=[p for p in ids if families[p]['mandatory'] and records[p]['status']=='need_view']
-    if missing:
+    if missing and not bounded:
         raise Failure('p6_insufficient_evidence', ', '.join(missing))
     direction=Direction(assessment=f'Inspected {len(pending)} families in {phase}',treatments=treatments)
     write(folder/'direction.json',direction.model_dump())
-    return dict(direction=direction.model_dump(),families=families)
+    report = dict(direction=direction.model_dump(),families=families)
+    if bounded:
+        report['revision'] = revision
+        report['unverified'] = [p for p in ids if records[p]['status']=='need_view']
+    return report
 
 
 def sign_off(report, revision, key, path, *, strict=True):
@@ -296,6 +324,10 @@ def sign_off(report, revision, key, path, *, strict=True):
     record = dict(revision=revision, review=key, assessment=direction.assessment,
                   findings=[t.model_dump() for t in direction.treatments],
                   unresolved_placeholders=remaining, passed=not remaining)
+    if 'unverified' in report:
+        record['unverified'] = report['unverified']
+        record['passed'] = not (report['unverified'] or any(t.placeholder for t in direction.treatments))
+        record['unresolved_placeholders'] = [t.prototype for t in direction.treatments if t.placeholder]
     write(path, record)
     if remaining and strict:
         raise Failure('p6_unresolved_placeholder', ', '.join(remaining))
