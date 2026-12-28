@@ -132,30 +132,62 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
     valid = p4_views.checked(backend,ws,folder/'precheck',ir,raw)
     covered = {nid for _, nid in valid}
     missing = [s for s in shots if s.subject not in covered]
+    is_retry = isinstance(page, str) and '_r' in page
+    dist_scales = (3.2, 4.2) if is_retry else (2.4, 3.2)
+
+    def _fallback_candidates(target_id, prefix, frame):
+        # Prefer pulled-back whole-object framing (2.4x–3.2x span) over tight crops so
+        # slender/small assets (lanterns, bollards) show full silhouette + ground contact.
+        cands = list(
+            generate_focus_candidates(
+                ir, target_id,
+                azimuths_deg=(0.0, 90.0, 180.0, 270.0),
+                elevation_scales=(0.45, 0.95),
+                distance_scales=dist_scales,
+            )
+        )
+        cands.extend(build_inspection_cameras(ir, hero_target=target_id)[1])
+        return [
+            (c.model_copy(update={'name': f'{prefix}_{j}', 'frame': frame}), target_id)
+            for j, c in enumerate(cands)
+        ]
+
     if missing:
-        is_retry = isinstance(page, str) and '_r' in page
-        dist_scales = (3.2, 4.2) if is_retry else (2.4, 3.2)
         fallback_raw = []
         for i, s in enumerate(missing):
-            # Prefer pulled-back whole-object framing (2.4x–3.2x span) over tight crops so
-            # slender/small assets (lanterns, bollards) show full silhouette + ground contact.
-            cands = list(
-                generate_focus_candidates(
-                    ir, s.subject,
-                    azimuths_deg=(0.0, 90.0, 180.0, 270.0),
-                    elevation_scales=(0.45, 0.95),
-                    distance_scales=dist_scales,
-                )
-            )
-            cands.extend(build_inspection_cameras(ir, hero_target=s.subject)[1])
-            for j, c in enumerate(cands):
-                fallback_raw.append(
-                    (c.model_copy(update={'name': f'p6_fallback_{page}_{i}_{j}', 'frame': s.frame}), s.subject)
-                )
+            fallback_raw.extend(_fallback_candidates(s.subject, f'p6_fallback_{page}_{i}', s.frame))
         for cam, nid in p4_views.checked(backend, ws, folder / 'precheck-fallback', ir, fallback_raw):
             if nid not in covered:
                 valid.append((cam, nid))
                 covered.add(nid)
+
+    # If a specific instance is completely boxed in by neighbors, fall back to an unobstructed
+    # sibling instance of the same prototype (highest existing visibility first).
+    still_missing = [s for s in shots if s.subject not in covered]
+    if still_missing:
+        proto_by_node = {n.id: n.prototype_id for n in ir.nodes if n.prototype_id}
+        sib_raw = []
+        sib_to_proto = {}
+        for i, s in enumerate(still_missing):
+            pid = proto_by_node.get(s.subject)
+            if not pid:
+                continue
+            sibs = [n.id for n in ir.nodes if n.prototype_id == pid and n.id != s.subject and n.id not in covered]
+            sibs.sort(
+                key=lambda nid: max(cap.coverage.get(nid, {}).get('per_view', {}).values(), default=0),
+                reverse=True,
+            )
+            for k, sib in enumerate(sibs[:4]):
+                sib_to_proto[sib] = pid
+                sib_raw.extend(_fallback_candidates(sib, f'p6_sibling_{page}_{i}_{k}', s.frame))
+        covered_protos = set()
+        if sib_raw:
+            for cam, nid in p4_views.checked(backend, ws, folder / 'precheck-sibling', ir, sib_raw):
+                pid = sib_to_proto.get(nid)
+                if pid and pid not in covered_protos and nid not in covered:
+                    valid.append((cam, nid))
+                    covered.add(nid)
+                    covered_protos.add(pid)
     if not valid:
         return {}
     extra = backend.capture_views_and_masks(ws,folder/'views',ir=ir,
@@ -235,9 +267,16 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
             used=_capture([r.shot for r in requests],cap,backend,ws,extra_dir,ir,page_tag)
             if not used:
                 break
-            # A failed capture retains need_view, even if a sibling is visible elsewhere.
-            reshoots = {r.prototype: dict(instance=r.instance, view=used[r.instance])
-                        for r in requests if r.instance in used}
+            # Bind each reshoot to the exact captured instance (preferring the requested instance,
+            # or an unobstructed sibling captured when the requested instance failed all prechecks).
+            reshoots = {}
+            for r in requests:
+                if r.instance in used:
+                    reshoots[r.prototype] = dict(instance=r.instance, view=used[r.instance])
+                else:
+                    sib = next((nid for nid in members[r.prototype] if nid in used), None)
+                    if sib is not None:
+                        reshoots[r.prototype] = dict(instance=sib, view=used[sib])
             group = list(reshoots)
     write(folder/'audit.json',records)
     write(folder/'priorities.json',families)
@@ -249,13 +288,15 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     return dict(direction=direction.model_dump(),families=families)
 
 
-def sign_off(report, revision, key, path):
+def sign_off(report, revision, key, path, *, strict=True):
     if report.get('revision') != revision:
         raise Failure('stale_revision', 'asset review differs from delivery')
     direction = Direction.model_validate(report['direction'])
     remaining = p5_art.critical(direction, report['families'])
-    write(path, dict(revision=revision, review=key, assessment=direction.assessment,
-                     findings=[t.model_dump() for t in direction.treatments],
-                     unresolved_placeholders=remaining, passed=not remaining))
-    if remaining:
+    record = dict(revision=revision, review=key, assessment=direction.assessment,
+                  findings=[t.model_dump() for t in direction.treatments],
+                  unresolved_placeholders=remaining, passed=not remaining)
+    write(path, record)
+    if remaining and strict:
         raise Failure('p6_unresolved_placeholder', ', '.join(remaining))
+    return record

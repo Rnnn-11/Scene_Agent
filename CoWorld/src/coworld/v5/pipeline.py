@@ -1506,11 +1506,20 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             save()
             return outcome
 
-        def edit(name, fn, *, trace_context: dict | None = None, trace_holder: dict | None = None, **kwargs):
+        def edit(
+            name,
+            fn,
+            *,
+            trace_context: dict | None = None,
+            trace_holder: dict | None = None,
+            split_from_batch: bool = False,
+            force_rescue: bool = False,
+            **kwargs,
+        ):
             if name in state.checkpoints:
                 return
             if is_paired_arm:
-                used_repairs = len(state.refinement_outcomes)
+                used_repairs = p5_art.counted_rounds(state.refinement_outcomes) if cfg.p5 else len(state.refinement_outcomes)
                 used_commits = sum(1 for o in state.refinement_outcomes if o.get('accepted'))
                 stage_reserve = paired_limits.reserved_repair_rounds_after(
                     state.current_stage, is_adaptive=name.startswith('adaptive-')
@@ -1519,10 +1528,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     adaptive = paired_limits.reserved_repair_rounds_after('stage5_region')
                     regions = sum(e.editable and e.target_kind == 'region' for e in qm.entries.values())
                     stage_reserve = min(stage_reserve, adaptive + regions)
-                if cfg.p5 and name.startswith('p5-final-'):
+                if cfg.p5 and (name.startswith('p5-final-') or force_rescue):
                     stage_reserve = 0
                 effective_repair_limit = max(1, paired_limits.max_repair_rounds - stage_reserve)
-                if (
+                if force_rescue:
+                    pass  # Single bounded delivery rescue attempt before honest sign-off.
+                elif split_from_batch:
+                    if used_commits >= paired_limits.max_candidate_commits:
+                        return
+                elif (
                     (cfg.p5 and not slots(final=name.startswith('p5-final-')))
                     or used_repairs >= effective_repair_limit
                     or used_commits >= paired_limits.max_candidate_commits
@@ -1636,6 +1650,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 )
                 record_adoption_trace(run_dir=run, trace=trace, ledger=ledger)
             outcome = result.model_dump()
+            if split_from_batch:
+                outcome['split_from_batch'] = True
             if review:
                 outcome['visual_retry'] = review.visual_retry
                 outcome['reference_usage'] = dict(
@@ -1837,14 +1853,20 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             # Older P5 reports predate version binding. Never reapply an already committed edit.
             return dict(result, revision=result.get('revision', state.workspace_hash))
 
-        def craft(prefix, report, *, final=False, reserve=0):
+        def craft(prefix, report, *, final=False, reserve=0, force_rescue=False):
             direction = direction_type.model_validate(report['direction'])
             batches = p5_art.batches(direction, report['families'])
             for idx, batch in enumerate(batches):
                 name = f'{prefix}-batch-{idx}'
-                def attempt(label, items, sources=None):
-                    if label in state.checkpoints or not slots(final=final, reserve=reserve):
+                def attempt(label, items, sources=None, *, split_from_batch=False):
+                    if label in state.checkpoints:
                         return
+                    if not force_rescue:
+                        if split_from_batch:
+                            if sum(1 for o in state.refinement_outcomes if o.get('accepted')) >= paired_limits.max_candidate_commits:
+                                return
+                        elif not slots(final=final, reserve=reserve):
+                            return
                     allowed = {state.prototype_refs[t.prototype]['source_ref'] for t in items}
                     cited = {t.view for t in items}
                     before = art_capture([c for c in report.get('cameras', []) if c['name'] in cited])
@@ -1854,7 +1876,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         packet['retain_only'] = bool(sources)
                     edit(label, transact, stage='global_refine', target=prefix,
                          before=before, allowed=allowed, author=drivers.author_global_fn,
-                         packet=packet, tier='code_only', seed_sources=sources)
+                         packet=packet, tier='code_only', seed_sources=sources,
+                         split_from_batch=split_from_batch, force_rescue=force_rescue)
 
                 attempt(name, batch)
                 if name not in state.checkpoints:
@@ -1865,7 +1888,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         path = state.prototype_refs[treatment.prototype]['source_ref']
                         source = parent.get('split_sources', {}).get(path)
                         if source:
-                            attempt(f'{name}-split-{i}', [treatment], {path: source})
+                            attempt(f'{name}-split-{i}', [treatment], {path: source}, split_from_batch=True)
+                if force_rescue:
+                    break
 
         try:
             state.status, state.error = 'running', None
@@ -3828,9 +3853,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 gate = backend.validate_gates(ws, run / 'stage6/final-gates', ir=ir, **gate_kw)
                 if not gate.passed:
                     raise Failure('final_gate_failed', str(gate.errors))
+                p6_signoff_record = None
                 if cfg.p6:
                     # The last review may precede accepted craft, layout, lighting or seam edits.
-                    # Sign off only the selected version. Never schedule edits from this pass.
+                    # Sign off only the selected version; if critical placeholders remain, allow one
+                    # bounded targeted rescue before honest sign-off recording and Stage 7 scoring.
                     revision = state.workspace_hash
                     if workspace_hash(ws) != revision:
                         raise Failure('stale_revision', 'selected workspace changed before sign-off')
@@ -3839,13 +3866,51 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     if report.get('revision') != revision:
                         key = 'p6-delivery-review-' + revision
                         report = direct(key, 'delivery_review', report.get('direction'), final=True)
-                    p6.sign_off(report, revision, key, run / 'stage6/p6-signoff.json')
+                    remaining = p5_art.critical(
+                        direction_type.model_validate(report['direction']), report['families']
+                    )
+                    if remaining and 'p6-delivery-rescue-done' not in state.checkpoints and drivers.author_global_fn:
+                        rescue_dir = dict(
+                            report['direction'],
+                            treatments=[
+                                t for t in report['direction'].get('treatments', [])
+                                if t.get('prototype') in remaining
+                            ],
+                            layout=None,
+                            lighting=None,
+                        )
+                        craft(
+                            'p6-delivery-rescue',
+                            dict(report, direction=rescue_dir),
+                            final=True,
+                            force_rescue=True,
+                        )
+                        state.checkpoints['p6-delivery-rescue-done'] = _store(
+                            run, dict(before=revision, after=state.workspace_hash, targets=remaining)
+                        )
+                        save()
+                        if state.workspace_hash != revision:
+                            ws = Path(state.workspace)
+                            revision = state.workspace_hash
+                            gate = backend.validate_gates(ws, run / 'stage6/final-gates', ir=ir, **gate_kw)
+                            if not gate.passed:
+                                raise Failure('final_gate_failed', str(gate.errors))
+                            key = 'p6-delivery-review-' + revision
+                            report = direct(key, 'delivery_review', report.get('direction'), final=True)
+                    p6_signoff_record = p6.sign_off(
+                        report, revision, key, run / 'stage6/p6-signoff.json', strict=False
+                    )
                 dest = run / 'deliverable'
                 if not dest.exists():
                     backend.export_deliverable(ws, dest)
                 if workspace_hash(dest) != state.workspace_hash:
                     raise Failure('stale_revision', 'delivery differs from selected version')
                 state.deliverable = read(dest / 'manifest.json')
+                if p6_signoff_record is not None:
+                    state.deliverable['p6_signoff_passed'] = bool(p6_signoff_record['passed'])
+                    state.deliverable['p6_unresolved_placeholders'] = list(
+                        p6_signoff_record['unresolved_placeholders']
+                    )
                 if cfg.case:
                     state.deliverable['case_id'] = cfg.case.get('case_id')
                     state.deliverable['case_sha256'] = cfg.case.get('content_sha256')

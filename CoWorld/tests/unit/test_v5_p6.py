@@ -497,3 +497,92 @@ def test_p6_second_reshoot_and_pulled_back_fallback(tmp_path, monkeypatch):
     assert seen_dists[0] >= 2.2
     assert seen_dists["0_r1"] >= 3.0
 
+
+def test_p6_split_budget_sibling_fallback_and_non_strict_signoff(tmp_path, monkeypatch):
+    """Verify: (1) batch-split replays don't double-charge max_repair_rounds;
+    (2) trapped target instance falls back to an unobstructed same-prototype sibling;
+    (3) sign_off(strict=False) records unresolved placeholders honestly without aborting."""
+    from coworld.v5 import p4_views
+    from coworld.v5.paired_q import PairedQLimits
+
+    # 1. Split replays share the parent repair round while still counting accepted commits.
+    limits = PairedQLimits(max_repair_rounds=12, max_candidate_commits=12)
+    outcomes = [
+        {"accepted": False},  # failed parent batch (counts as 1 round)
+        {"accepted": False, "split_from_batch": True},
+        {"accepted": False, "split_from_batch": True},
+        {"accepted": True, "split_from_batch": True},
+    ]
+    assert p5_art.counted_rounds(outcomes) == 1
+    assert p5_art.capacity(limits, outcomes, final=False) == 12 - 1 - 3
+
+    # 2. Sibling fallback when requested instance fails all prechecks.
+    ir = _ir(1)
+    ir.nodes.append(ir.nodes[0].model_copy(update={"id": "obj_0_sib", "base": [6, 0, 0]}))
+    cap = _cap(tmp_path, ir)
+    cap.mask_paths = {"test": cap.rgb_paths["test"]}
+    cap.temporal = {}
+    cap.coverage["obj_0_sib"]["per_view"]["test"] = 2400
+
+    def fake_checked(backend, ws, folder, ir_arg, raw):
+        if folder.name in ("precheck", "precheck-fallback"):
+            return []  # obj_0 is completely trapped
+        assert folder.name == "precheck-sibling"
+        assert raw and raw[0][1] == "obj_0_sib"
+        return [raw[0]]
+
+    monkeypatch.setattr(p4_views, "checked", fake_checked)
+    monkeypatch.setattr(p6, "_apply_post_render_gate", lambda extra, **kw: set())
+
+    class DummyBackend:
+        def capture_views_and_masks(self, ws, out, *, ir, cameras, interior):
+            names = [c.name for c in cameras]
+            return SimpleNamespace(
+                cameras=cameras,
+                rgb_paths={n: cap.rgb_paths["test"] for n in names},
+                mask_paths={n: cap.rgb_paths["test"] for n in names},
+                temporal={},
+                coverage={
+                    "obj_0": {"per_view": {n: 0 for n in names}},
+                    "obj_0_sib": {"per_view": {n: 1100 for n in names}},
+                },
+            )
+
+    seen_reshoots = []
+
+    def audit(stage, data, schema, images, **kw):
+        if data["attempt"] == 0:
+            return schema(findings=[dict(
+                prototype="art_0", instance="obj_0", status="need_view", evidence="blocked",
+                shot=dict(subject="obj_0", position=[1, 2, 3], target=[0, 1, 0], fov=45, purpose="geometry", reason="side"),
+            )])
+        seen_reshoots.append(data["reshoots"]["art_0"])
+        r = data["reshoots"]["art_0"]
+        assert r["instance"] == "obj_0_sib" and r["view"].startswith("p6_sibling_0_0_0_")
+        return schema(findings=[dict(
+            prototype="art_0", instance=r["instance"], status="verified", evidence="sibling clear", view=r["view"],
+        )])
+
+    report = p6.review(ir, cap, Inventory(requirements=[]), {}, audit, tmp_path / "sib", "pre_anchor",
+                       None, {}, DummyBackend(), tmp_path, None)
+    assert len(seen_reshoots) == 1
+    assert report["direction"]["treatments"] == []
+
+    # 3. Non-strict sign_off records failure honestly without raising; strict=True still raises.
+    placeholder_report = dict(
+        revision="rev1",
+        direction=dict(
+            assessment="one placeholder left",
+            treatments=[dict(
+                prototype="art_0", instance="obj_0", view="test", grade="A",
+                defect="boxy", design="rebuild", placeholder=True,
+            )],
+        ),
+        families={"art_0": {"grade": "A", "rank": 0.3, "mandatory": True}},
+    )
+    rec = p6.sign_off(placeholder_report, "rev1", "k", tmp_path / "signoff_nonstrict.json", strict=False)
+    assert rec["passed"] is False and rec["unresolved_placeholders"] == ["art_0"]
+    with pytest.raises(Failure, match="art_0"):
+        p6.sign_off(placeholder_report, "rev1", "k", tmp_path / "signoff_strict.json", strict=True)
+
+

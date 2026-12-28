@@ -155,9 +155,14 @@ def author_packet(ir,cap,batch):
             'S means close hero craft, A full structural detail, B recognizable construction, C economical '
             'but convincing silhouette, D minimal off-screen geometry. Implement the explicit treatments.'))
 
+def counted_rounds(outcomes):
+    """Count primary repair rounds without double-charging P6 batch-split replays."""
+    return sum(1 for o in outcomes if not o.get('split_from_batch'))
+
+
 def capacity(limits, outcomes, *, final=False, reserve=0):
     """All P5 proposal paths share both ceilings. Hold slots for craft, layout and lighting."""
-    slots = min(limits.max_repair_rounds - len(outcomes),
+    slots = min(limits.max_repair_rounds - counted_rounds(outcomes),
                 limits.max_candidate_commits - sum(bool(o.get('accepted')) for o in outcomes))
     if not final:
         reserve = max(reserve, min(3, limits.max_repair_rounds // 3, limits.max_candidate_commits // 3))
