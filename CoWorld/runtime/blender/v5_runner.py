@@ -11,6 +11,7 @@ import traceback
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
@@ -24,6 +25,56 @@ def world(pt):
 
 def logical(pt):
     return AXIS.inverted() @ pt
+
+
+def _logical_array(pts_np):
+    """Exact inverse of AXIS (+90 deg X): (wx, wy, wz) -> (wx, wz, -wy)."""
+    out = np.empty_like(pts_np)
+    out[:, 0] = pts_np[:, 0]
+    out[:, 1] = pts_np[:, 2]
+    out[:, 2] = -pts_np[:, 1]
+    return out
+
+
+def _world_array(log_np):
+    """Exact AXIS (+90 deg X): (x, y, z) -> (x, -z, y)."""
+    out = np.empty_like(log_np)
+    out[:, 0] = log_np[:, 0]
+    out[:, 1] = -log_np[:, 2]
+    out[:, 2] = log_np[:, 1]
+    return out
+
+
+def _aabb_point_dist_sq(p, bounds):
+    dx = bounds[0][0] - p[0] if p[0] < bounds[0][0] else (p[0] - bounds[0][1] if p[0] > bounds[0][1] else 0.0)
+    dy = bounds[1][0] - p[1] if p[1] < bounds[1][0] else (p[1] - bounds[1][1] if p[1] > bounds[1][1] else 0.0)
+    dz = bounds[2][0] - p[2] if p[2] < bounds[2][0] else (p[2] - bounds[2][1] if p[2] > bounds[2][1] else 0.0)
+    return dx * dx + dy * dy + dz * dz
+
+
+def _is_dynamic_object(obj):
+    cur = obj
+    while cur is not None:
+        ad = getattr(cur, 'animation_data', None)
+        if ad and (ad.action or ad.drivers):
+            return True
+        if getattr(cur, 'constraints', None):
+            return True
+        cur = getattr(cur, 'parent', None)
+    data = getattr(obj, 'data', None)
+    if data is not None:
+        ad = getattr(data, 'animation_data', None)
+        if ad and (ad.action or ad.drivers):
+            return True
+        sk = getattr(data, 'shape_keys', None)
+        if sk is not None and sk.animation_data and (sk.animation_data.action or sk.animation_data.drivers):
+            return True
+    for mod in getattr(obj, 'modifiers', ()):
+        if getattr(mod, 'type', None) in (
+            'ARMATURE', 'HOOK', 'WAVE', 'CLOTH', 'SOFT_BODY', 'FLUID', 'DYNAMIC_PAINT', 'NODES'
+        ):
+            return True
+    return False
 
 
 def signature(obj):
@@ -66,43 +117,78 @@ def geometry(obj, graph):
     mesh = evaluated.to_mesh()
     try:
         mesh.calc_loop_triangles()
-        points = [evaluated.matrix_world @ v.co for v in mesh.vertices]
-        triangles = [tuple(t.vertices) for t in mesh.loop_triangles if t.area > 1e-12]
-        if not triangles or not all(math.isfinite(v) for p in points for v in p):
+        n_verts = len(mesh.vertices)
+        n_lt = len(mesh.loop_triangles)
+        if n_verts == 0 or n_lt == 0:
             raise ValueError('empty or invalid mesh ' + obj.name)
-        tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
-        bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
+        co = np.empty(n_verts * 3, dtype=np.float64)
+        mesh.vertices.foreach_get('co', co)
+        co = co.reshape((n_verts, 3))
+        mat_w = np.asarray(evaluated.matrix_world, dtype=np.float64)
+        pts_np = co @ mat_w[:3, :3].T + mat_w[:3, 3]
+        if not np.all(np.isfinite(pts_np)):
+            raise ValueError('empty or invalid mesh ' + obj.name)
+
+        areas = np.empty(n_lt, dtype=np.float64)
+        mesh.loop_triangles.foreach_get('area', areas)
+        tri_idx = np.empty(n_lt * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get('vertices', tri_idx)
+        tri_np = tri_idx.reshape((n_lt, 3))[areas > 1e-12]
+        if tri_np.shape[0] == 0:
+            raise ValueError('empty or invalid mesh ' + obj.name)
+
+        tree = BVHTree.FromPolygons(pts_np.tolist(), tri_np.tolist(), all_triangles=True)
+        mins = pts_np.min(axis=0)
+        maxs = pts_np.max(axis=0)
+        bounds = [(float(mins[i]), float(maxs[i])) for i in range(3)]
+
         mats = [
             (signature(s.material), list(s.material.diffuse_color)) if s.material else None
             for s in obj.material_slots
         ]
-        uv = [
-            [tuple(round(float(c), 5) for c in pt.uv) for pt in layer.data]
-            for layer in mesh.uv_layers
-        ]
-        # Round coordinates to 0.01 mm and canonicalize polygon vertex sets so Blender C++
-        # ASLR non-determinism in bmesh.ops.recalc_face_normals (winding flips and quad
-        # triangulation diagonal flips on open shells) cannot trigger false reverted_diffusion.
-        norm_points = [tuple(round(float(c), 5) for c in p) for p in points]
-        canon_polys = sorted(tuple(sorted(p.vertices)) for p in mesh.polygons)
-        key = hashlib.sha256(
-            repr(
-                (
-                    norm_points,
-                    canon_polys,
-                    mats,
-                    uv,
-                    [p.material_index for p in mesh.polygons],
-                )
-            ).encode()
-        ).hexdigest()
-        edge_counts = {}
-        for a, b, c in triangles:
-            for u, v in ((a, b), (b, c), (c, a)):
-                e = (u, v) if u < v else (v, u)
-                edge_counts[e] = edge_counts.get(e, 0) + 1
-        is_closed = bool(edge_counts) and all(cnt >= 2 and cnt % 2 == 0 for cnt in edge_counts.values())
-        return tree, points, bounds, key, obj.name, triangles, is_closed
+
+        # Canonicalized deterministic hash (0.01 mm quantization, winding/diagonal-flip invariant).
+        h = hashlib.sha256()
+        h.update(b'v2:')
+        q_pts = np.rint(pts_np * 100000.0).astype(np.int64)
+        h.update(q_pts.tobytes())
+
+        n_polys = len(mesh.polygons)
+        if n_polys:
+            loop_totals = np.empty(n_polys, dtype=np.int32)
+            mesh.polygons.foreach_get('loop_total', loop_totals)
+            mat_indices = np.empty(n_polys, dtype=np.int32)
+            mesh.polygons.foreach_get('material_index', mat_indices)
+            first_k = int(loop_totals[0])
+            if np.all(loop_totals == first_k):
+                poly_verts = np.empty(n_polys * first_k, dtype=np.int32)
+                mesh.polygons.foreach_get('vertices', poly_verts)
+                pv = np.sort(poly_verts.reshape((n_polys, first_k)), axis=1)
+                row_view = np.ascontiguousarray(pv).view(np.dtype((np.void, pv.dtype.itemsize * first_k))).ravel()
+                pv_sorted = np.sort(row_view)
+                h.update(pv_sorted.tobytes())
+            else:
+                canon_polys = sorted(tuple(sorted(p.vertices)) for p in mesh.polygons)
+                h.update(repr(canon_polys).encode())
+            h.update(mat_indices.tobytes())
+
+        for layer in mesh.uv_layers:
+            n_uv = len(layer.data)
+            if n_uv:
+                uv_buf = np.empty(n_uv * 2, dtype=np.float64)
+                layer.data.foreach_get('uv', uv_buf)
+                h.update(np.rint(uv_buf * 100000.0).astype(np.int64).tobytes())
+        h.update(repr(mats).encode())
+        key = h.hexdigest()
+
+        # Vectorized closed-manifold edge parity check (every undirected edge appears an even >=2 times).
+        edges = np.vstack((tri_np[:, [0, 1]], tri_np[:, [1, 2]], tri_np[:, [2, 0]]))
+        edges.sort(axis=1)
+        stride = np.int64(n_verts + 1)
+        edge_keys = edges[:, 0].astype(np.int64) * stride + edges[:, 1].astype(np.int64)
+        _, counts = np.unique(edge_keys, return_counts=True)
+        is_closed = bool(counts.size) and bool(np.all((counts >= 2) & ((counts & 1) == 0)))
+        return tree, pts_np, bounds, key, obj.name, tri_np, is_closed
     finally:
         evaluated.to_mesh_clear()
 
@@ -110,6 +196,7 @@ def geometry(obj, graph):
 def inside(tree, point):
     # Ray parity also detects a closed surface entirely enclosed by another.
     direction = Vector((1, 0.271, 0.613)).normalized()
+    point = Vector(point)
     hits = 0
     while hits < 512:
         hit, _, _, dist = tree.ray_cast(point, direction)
@@ -126,6 +213,28 @@ def overlap(a, b):
     if any(min(x[1], y[1]) - max(x[0], y[0]) <= 0.001 for x, y in zip(a[2], b[2])):
         return 0
     return len(a[0].overlap(b[0])) or int(inside(a[0], b[1][0]) or inside(b[0], a[1][0]))
+
+
+def _in_volume_mask(log_pts, v):
+    """Vectorized version of in_volume for (N, 3) logical XYZ array."""
+    bx, by, bz = v['base']
+    sx, sy, sz = v['size']
+    dx = log_pts[:, 0] - bx
+    dy = log_pts[:, 1] - by
+    dz = log_pts[:, 2] - bz
+    yaw = math.radians(v['yaw'])
+    if yaw != 0.0:
+        c, s = math.cos(-yaw), math.sin(-yaw)
+        lx = c * dx + s * dz
+        lz = -s * dx + c * dz
+    else:
+        lx, lz = dx, dz
+    return (
+        (np.abs(lx) <= sx * 0.5 + 0.005)
+        & (dy >= -0.005)
+        & (dy <= sy + 0.005)
+        & (np.abs(lz) <= sz * 0.5 + 0.005)
+    )
 
 
 def in_volume(p, v):
@@ -148,7 +257,7 @@ def void_mesh(v):
     ]
     faces = [(0, 1, 2, 3), (7, 6, 5, 4)] + [(i, i + 4, (i + 1) % 4 + 4, (i + 1) % 4) for i in range(4)]
     bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
-    return BVHTree.FromPolygons(points, faces), points, bounds
+    return BVHTree.FromPolygons(points, faces), np.asarray([tuple(p) for p in points], dtype=np.float64), bounds
 
 
 def cameras():
@@ -158,23 +267,37 @@ def cameras():
 
 
 def nearest_surface(moving, others):
-    """Prune part pairs whose box distance already exceeds the best exact distance."""
+    """Prune part pairs and vertices whose box distance already exceeds the best exact distance."""
     best = math.inf
+    pairs = []
     for part in moving:
         for other in others:
-            lower = sum(max(0, x[0] - y[1], y[0] - x[1]) ** 2 for x, y in zip(part[2], other[2]))
-            if lower > best * best:
-                continue
-            for pt in part[1]:
-                hit = (
-                    other[0].find_nearest(pt, best)
-                    if math.isfinite(best)
-                    else other[0].find_nearest(pt)
-                )
-                if hit[0] is not None:
-                    best = min(best, hit[3])
-                    if best == 0:
-                        return 0.0
+            lower = sum(max(0.0, x[0] - y[1], y[0] - x[1]) ** 2 for x, y in zip(part[2], other[2]))
+            pairs.append((lower, part, other))
+    pairs.sort(key=lambda item: item[0])
+    for lower, part, other in pairs:
+        if lower >= best * best:
+            break
+        pts_np = part[1]
+        if math.isfinite(best):
+            b = other[2]
+            dx = np.maximum(0.0, np.maximum(b[0][0] - pts_np[:, 0], pts_np[:, 0] - b[0][1]))
+            dy = np.maximum(0.0, np.maximum(b[1][0] - pts_np[:, 1], pts_np[:, 1] - b[1][1]))
+            dz = np.maximum(0.0, np.maximum(b[2][0] - pts_np[:, 2], pts_np[:, 2] - b[2][1]))
+            cand_pts = pts_np[(dx * dx + dy * dy + dz * dz) < best * best]
+        else:
+            cand_pts = pts_np
+        for row in cand_pts.tolist():
+            pt = Vector(row)
+            hit = (
+                other[0].find_nearest(pt, best)
+                if math.isfinite(best)
+                else other[0].find_nearest(pt)
+            )
+            if hit[0] is not None:
+                best = min(best, hit[3])
+                if best == 0.0:
+                    return 0.0
     return best if math.isfinite(best) else None
 
 
@@ -185,8 +308,8 @@ def contact_evidence(left, right):
     if pairs:
         limits = [[math.inf, -math.inf] for _ in range(3)]
         for i, j in pairs:
-            a = [logical(left[1][k]) for k in left[5][i]]
-            b = [logical(right[1][k]) for k in right[5][j]]
+            a = [logical(Vector(left[1][k])) for k in left[5][i]]
+            b = [logical(Vector(right[1][k])) for k in right[5][j]]
             for axis, (u, v) in enumerate(zip(zip(*a), zip(*b))):
                 limits[axis][0] = min(limits[axis][0], max(min(u), min(v)))
                 limits[axis][1] = max(limits[axis][1], min(max(u), max(v)))
@@ -255,6 +378,21 @@ def structural_envelopes(data, nodes):
 
 
 def envelope_violation(points, node, solids, region):
+    if isinstance(points, np.ndarray):
+        if region is None:
+            inside_any = np.zeros(points.shape[0], dtype=bool)
+            for v in solids:
+                inside_any |= _in_volume_mask(points, v)
+            bad = np.flatnonzero(~inside_any)
+            return Vector(points[int(bad[0])].tolist()) if bad.size else None
+        center, size = region['center'], region['extents']
+        ok = (
+            _in_volume_mask(points, node)
+            & (np.abs(points[:, 0] - center[0]) <= size[0] * 0.5 + 0.001)
+            & (np.abs(points[:, 2] - center[2]) <= size[2] * 0.5 + 0.001)
+        )
+        bad = np.flatnonzero(~ok)
+        return Vector(points[int(bad[0])].tolist()) if bad.size else None
     if region is None:
         return next((p for p in points if not any(in_volume(p, v) for v in solids)), None)
     center, size = region['center'], region['extents']
@@ -290,22 +428,67 @@ def validate(data):
     for r in relations:
         if r['relation'] == 'supported_by':
             supports.setdefault(r['subject'], []).append(r['target'])
+    motion_by_id = {t['node_id']: t for t in data['motion']}
+    dynamic_nids = set(motion_by_id) | {
+        nid for nid, objs in meshes.items() if any(_is_dynamic_object(o) for o in objs)
+    }
     starts = {}
-    for frame in data['frames']:
+    static_parts = {}
+    static_stamps = {}
+    static_support = {}
+    static_node_errors = {}
+    static_overlap_errors = None
+    static_rel_cache = {}
+    static_rel_errors = None
+    for frame_idx, frame in enumerate(data['frames']):
         print('[V5] validating frame', frame, flush=True)
         scene.frame_set(frame)
         graph = bpy.context.evaluated_depsgraph_get()
-        parts = {k: [geometry(o, graph) for o in v] for k, v in meshes.items()}
+        if frame_idx == 0:
+            parts = {k: [geometry(o, graph) for o in v] for k, v in meshes.items()}
+            for k, plist in parts.items():
+                if k not in dynamic_nids:
+                    static_parts[k] = plist
+                    static_stamps[k] = sorted(p[3] for p in plist)
+        else:
+            parts = dict(static_parts)
+            for k in dynamic_nids:
+                if k in meshes:
+                    parts[k] = [geometry(o, graph) for o in meshes[k]]
         print('[V5] evaluated mesh parts', sum(map(len, parts.values())), flush=True)
-        stamps[str(frame)] = {k: sorted(p[3] for p in v) for k, v in parts.items()}
+        if frame_idx == 0:
+            stamps[str(frame)] = {k: sorted(p[3] for p in v) for k, v in parts.items()}
+        else:
+            frame_stamps = dict(static_stamps)
+            for k in dynamic_nids:
+                if k in parts:
+                    frame_stamps[k] = sorted(p[3] for p in parts[k])
+            stamps[str(frame)] = frame_stamps
         sample = {'frame': frame, 'motion': {}, 'cameras': {}, 'support': {}, 'clearance': {}}
-        for nid in sorted(set(parts) & set(nodes)):
+        sorted_valid_nids = sorted(set(parts) & set(nodes))
+        for nid in sorted_valid_nids:
             node = nodes[nid]
-            points = [logical(pt) for part in parts[nid] for pt in part[1]]
-            center = sum(points, Vector((0, 0, 0))) / len(points)
+            targets = supports.get(nid, [])
+            is_static_check = (
+                frame_idx > 0
+                and nid not in dynamic_nids
+                and nid in static_support
+                and not (set(targets) & dynamic_nids)
+                and node.get('support') not in dynamic_nids
+            )
+            if is_static_check:
+                sample['support'][nid] = dict(static_support[nid])
+                for err in static_node_errors.get(nid, ()):
+                    errors.append(dict(err, frame=frame) if 'frame' in err else dict(err))
+                continue
+
+            node_errs = []
+            pts_world = np.vstack([part[1] for part in parts[nid]])
+            pts_log = _logical_array(pts_world)
+            center = Vector(pts_log.mean(axis=0).tolist())
             starts.setdefault(nid, center)
             delta = center - starts[nid]
-            track = next((t for t in data['motion'] if t['node_id'] == nid), None)
+            track = motion_by_id.get(nid)
             if track:
                 others = [tree for other in parts if other != nid for tree in parts[other]]
                 sample['motion'][nid] = dict(
@@ -318,7 +501,7 @@ def validate(data):
                         track['points'][0]
                     )
                     if (delta - expected).length > 0.005:
-                        errors.append(dict(kind='motion_mismatch', ids=[nid], frame=frame))
+                        node_errs.append(dict(kind='motion_mismatch', ids=[nid], frame=frame))
             else:
                 delta = Vector((0, 0, 0))
             for owner, v, void in voids:
@@ -327,7 +510,7 @@ def validate(data):
                 if (nid, owner) in through and v.get('passage'):
                     continue
                 if any(overlap(part, void) for part in parts[nid]):
-                    errors.append(
+                    node_errs.append(
                         dict(
                             kind='mesh_void_intrusion',
                             ids=[nid, owner],
@@ -336,12 +519,11 @@ def validate(data):
                             role=v['role'],
                         )
                     )
-            base = min(p.y for p in points)
+            base = float(pts_log[:, 1].min())
             grounded = any(
                 v.get('ground_y') is not None and abs(v['base'][1] - base) <= 0.015
                 for v in node['bounds']
             )
-            targets = supports.get(nid, [])
             support = targets[-1] if targets else (None if grounded else node.get('support'))
             sample['support'][nid] = dict(base_y=base)
             # A multi-bearing structure can rest on terrain and touch other
@@ -358,14 +540,27 @@ def validate(data):
                     gap = abs(base - node['support_y'])
                     sample['support'][nid]['gap_m'] = gap
                     if gap > 0.015:
-                        errors.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
+                        node_errs.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
             if support in parts and node['grounded']:
-                contacts_below = [p for p in points if abs(p.y - base) < 0.002]
-                gap = min(
-                    part[0].find_nearest(world(p))[3]
-                    for p in contacts_below
-                    for part in parts[support]
-                )
+                contacts_below = pts_world[np.abs(pts_log[:, 1] - base) < 0.002]
+                gap = math.inf
+                sup_parts = parts[support]
+                for row in contacts_below.tolist():
+                    wpt = Vector(row)
+                    for part in sup_parts:
+                        if math.isfinite(gap) and _aabb_point_dist_sq(row, part[2]) >= gap * gap:
+                            continue
+                        hit = (
+                            part[0].find_nearest(wpt, gap)
+                            if math.isfinite(gap)
+                            else part[0].find_nearest(wpt)
+                        )
+                        if hit[0] is not None and hit[3] < gap:
+                            gap = hit[3]
+                            if gap == 0.0:
+                                break
+                    if gap == 0.0:
+                        break
                 # A shared explicit floor allows lateral bracing. Require actual
                 # mesh contact at the same strict distance as a bottom support.
                 other = nodes[support]
@@ -386,7 +581,7 @@ def validate(data):
                     gap = min(gap, side)
                 sample['support'][nid]['gap_m'] = gap
                 if gap > 0.015:
-                    errors.append(
+                    node_errs.append(
                         dict(
                             kind='support_gap',
                             ids=[nid, support],
@@ -395,11 +590,14 @@ def validate(data):
                         )
                     )
             solids = [v for v in node['bounds'] if v['kind'] == 'solid']
-            violation = envelope_violation(
-                (p - delta for p in points), node, solids, envelopes.get(nid)
+            pts_shifted = (
+                pts_log - np.array([delta.x, delta.y, delta.z], dtype=np.float64)
+                if (delta.x or delta.y or delta.z)
+                else pts_log
             )
+            violation = envelope_violation(pts_shifted, node, solids, envelopes.get(nid))
             if violation is not None:
-                errors.append(
+                node_errs.append(
                     dict(
                         kind='outside_envelope',
                         ids=[nid],
@@ -409,53 +607,104 @@ def validate(data):
                     )
                 )
             for volume in solids:
-                subset = [p.y - delta.y for p in points if in_volume(p - delta, volume)]
-                if subset and volume.get('ground_y') is not None:
-                    gap = min(subset) - volume['ground_y']
+                mask = _in_volume_mask(pts_shifted, volume)
+                has_subset = bool(np.any(mask))
+                min_sub_y = float(pts_shifted[mask, 1].min()) if has_subset else None
+                if has_subset and volume.get('ground_y') is not None:
+                    gap = min_sub_y - volume['ground_y']
                     sample['support'][nid].setdefault('ground_gap_m', {})[volume['id']] = gap
                     if abs(gap) > 0.015:
-                        errors.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
+                        node_errs.append(dict(kind='ground_gap', ids=[nid], frame=frame, gap_m=gap))
                 # A single long face can span a small structural sample without
                 # placing a vertex inside it. Require actual BVH occupancy in
                 # that case. Grounded samples still need measured foot heights.
-                if not subset and nid in envelopes and not volume['grounded']:
+                if not has_subset and nid in envelopes and not volume['grounded']:
                     probe = void_mesh(volume)
                     if any(overlap(part, probe) for part in parts[nid]):
                         continue
-                if not subset or (
+                if not has_subset or (
                     volume['grounded']
                     and node['grounded']
-                    and abs(min(subset) - volume['base'][1]) > 0.015
+                    and abs(min_sub_y - volume['base'][1]) > 0.015
                 ):
-                    errors.append(
+                    node_errs.append(
                         dict(kind='unsupported_or_missing_solid', ids=[nid], volume=volume['id'])
                     )
-        for i, a in enumerate(sorted(parts)):
-            for b in sorted(parts)[i + 1 :]:
-                rel = contacts.get(frozenset((a, b)))
-                for left in parts[a]:
-                    for right in parts[b]:
-                        hits = overlap(left, right)
-                        if not hits:
-                            continue
-                        if rel and rel['relation'] == 'floats_on':
-                            # Validate draft once per object below. A thin surface's
-                            # intersection thickness does not measure immersion.
-                            continue
-                        if rel:
-                            depths = [
-                                min(x[1], y[1]) - max(x[0], y[0]) for x, y in zip(left[2], right[2])
-                            ]
-                            lower, upper = rel['allowed_immersion_m'] or (0, 0)
-                            depth = min(depths)
-                            if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
+            errors.extend(node_errs)
+            if (
+                frame_idx == 0
+                and nid not in dynamic_nids
+                and not (set(targets) & dynamic_nids)
+                and node.get('support') not in dynamic_nids
+            ):
+                static_support[nid] = dict(sample['support'][nid])
+                static_node_errors[nid] = list(node_errs)
+
+        part_names = sorted(parts)
+        if frame_idx == 0:
+            static_overlap_errors = []
+            for i, a in enumerate(part_names):
+                for b in part_names[i + 1 :]:
+                    rel = contacts.get(frozenset((a, b)))
+                    pair_static = a not in dynamic_nids and b not in dynamic_nids
+                    for left in parts[a]:
+                        for right in parts[b]:
+                            hits = overlap(left, right)
+                            if not hits:
                                 continue
-                        errors.append(
-                            dict(
+                            if rel and rel['relation'] == 'floats_on':
+                                continue
+                            if rel:
+                                depths = [
+                                    min(x[1], y[1]) - max(x[0], y[0]) for x, y in zip(left[2], right[2])
+                                ]
+                                lower, upper = rel['allowed_immersion_m'] or (0, 0)
+                                depth = min(depths)
+                                if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
+                                    continue
+                            err = dict(
                                 kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame,
                                 **contact_evidence(left, right)
                             )
-                        )
+                            errors.append(err)
+                            if pair_static:
+                                static_overlap_errors.append(err)
+        else:
+            for err in static_overlap_errors:
+                errors.append(dict(err, frame=frame))
+            for i, a in enumerate(part_names):
+                a_dyn = a in dynamic_nids
+                for b in part_names[i + 1 :]:
+                    if not a_dyn and b not in dynamic_nids:
+                        continue
+                    rel = contacts.get(frozenset((a, b)))
+                    for left in parts[a]:
+                        for right in parts[b]:
+                            hits = overlap(left, right)
+                            if not hits:
+                                continue
+                            if rel and rel['relation'] == 'floats_on':
+                                continue
+                            if rel:
+                                depths = [
+                                    min(x[1], y[1]) - max(x[0], y[0]) for x, y in zip(left[2], right[2])
+                                ]
+                                lower, upper = rel['allowed_immersion_m'] or (0, 0)
+                                depth = min(depths)
+                                if lower - rel['tolerance_m'] <= depth <= upper + rel['tolerance_m']:
+                                    continue
+                            errors.append(
+                                dict(
+                                    kind='l4_mesh_overlap', ids=[a, b], triangle_hits=hits, frame=frame,
+                                    **contact_evidence(left, right)
+                                )
+                            )
+
+        if frame_idx == 0:
+            static_rel_errors = []
+        else:
+            for err in static_rel_errors:
+                errors.append(dict(err, frame=frame))
         for rel in relations:
             a, b = rel['subject'], rel['target']
             if (
@@ -472,8 +721,16 @@ def validate(data):
                 )
             ):
                 continue
+            rel_static = a not in dynamic_nids and b not in dynamic_nids
+            if frame_idx > 0 and rel_static and rel['id'] in static_rel_cache:
+                cached_dist, cached_draft = static_rel_cache[rel['id']]
+                sample['clearance'][rel['id']] = cached_dist
+                if cached_draft is not None:
+                    sample.setdefault('immersion', {})[rel['id']] = cached_draft
+                continue
             distance = min(nearest_surface(parts[a], parts[b]), nearest_surface(parts[b], parts[a]))
             sample['clearance'][rel['id']] = distance
+            draft = None
             if rel['relation'] == 'floats_on':
                 # Blender world Z is logical Y. Use the declared target as surface.
                 draft = max(p[2][2][1] for p in parts[b]) - min(p[2][2][0] for p in parts[a])
@@ -481,8 +738,11 @@ def validate(data):
                 lo, hi = rel['allowed_immersion_m'] or (0.05, 0.5)
                 tol = rel['tolerance_m']
                 if not lo - tol - 1e-6 <= draft <= hi + tol + 1e-6:
-                    errors.append(dict(kind='invalid_immersion', ids=[a, b], frame=frame,
-                                       measured_m=draft, allowed_m=[lo, hi]))
+                    err = dict(kind='invalid_immersion', ids=[a, b], frame=frame,
+                               measured_m=draft, allowed_m=[lo, hi])
+                    errors.append(err)
+                    if frame_idx == 0 and rel_static:
+                        static_rel_errors.append(err)
             if rel['relation'] == 'clearance_from':
                 failed = distance + 0.001 < rel['min_clearance_m']
             else:
@@ -490,11 +750,17 @@ def validate(data):
                     overlap(left, right) for left in parts[a] for right in parts[b]
                 )
             if failed:
-                errors.append(dict(kind='mesh_clearance', ids=[a, b], measured_m=distance, frame=frame))
+                err = dict(kind='mesh_clearance', ids=[a, b], measured_m=distance, frame=frame)
+                errors.append(err)
+                if frame_idx == 0 and rel_static:
+                    static_rel_errors.append(err)
+            if frame_idx == 0 and rel_static:
+                static_rel_cache[rel['id']] = (distance, draft)
         if set(cameras()) != set(range(len(data['cameras']))):
             errors.append(dict(kind='missing_camera'))
         for i, cam in cameras().items():
             p = cam.matrix_world.translation
+            p_xyz = (float(p[0]), float(p[1]), float(p[2]))
             path = data['cameras'][i]
             if frame in path['frames']:
                 planned = path['points'][path['frames'].index(frame)]
@@ -507,12 +773,20 @@ def validate(data):
             inside_obj = None
             for oid, objects in parts.items():
                 for t in objects:
-                    d = t[0].find_nearest(p)[3]
-                    if d < nearest_dist:
-                        nearest_dist = d
+                    in_bb = _in_bbox(p, t[2])
+                    if not in_bb and math.isfinite(nearest_dist):
+                        if _aabb_point_dist_sq(p_xyz, t[2]) >= nearest_dist * nearest_dist:
+                            continue
+                    hit = (
+                        t[0].find_nearest(p, nearest_dist)
+                        if math.isfinite(nearest_dist)
+                        else t[0].find_nearest(p)
+                    )
+                    if hit[0] is not None and hit[3] < nearest_dist:
+                        nearest_dist = hit[3]
                         nearest_nid = oid
                         nearest_obj = t[4]
-                    if inside_nid is None and t[6] and _in_bbox(p, t[2]):
+                    if inside_nid is None and t[6] and in_bb:
                         parities = [_ray_parity(t[0], p, ray_dir) for ray_dir in PARITY_DIRS]
                         valid_p = [val for val in parities if val is not None]
                         if valid_p and all(valid_p):

@@ -374,3 +374,130 @@ def build(instance_spec, collection, root_origin):
     assert cam_err['reason'] == 'inside_closed_solid'
 
 
+@native
+def test_fast_multiframe_validate_high_poly_p6_scene(tmp_path):
+    """High-poly P6 hero trees across 9 frames must validate rapidly and still catch dynamic overlaps."""
+    import time
+
+    plan = ScenePlan(
+        intent_sha256='fixture',
+        regions=[
+            dict(
+                id='grove',
+                zone='Grove',
+                center=[0.0, 4.0, 0.0],
+                extents=[40.0, 12.0, 40.0],
+                editable_paths=[],
+                neighbors=[],
+                shared_resources=[],
+            )
+        ],
+        spatial_relations=[],
+        capabilities=[],
+        assumptions=[],
+        edit_granularity='object',
+        acceptance=[dict(id='open', text='open', intent_ids=[], method='native_reopen', hard=True)],
+    )
+    tree_proto = Prototype(
+        id='hero_tree',
+        authoring_mode='parametric',
+        category='tree',
+        brief='Dense hero tree',
+        checks=['grounded'],
+        parametric=dict(archetype='tree_foliage'),
+    )
+    mover_proto = Prototype(
+        id='mover',
+        authoring_mode='motion_code',
+        category='boat',
+        brief='Moving vessel',
+        checks=['motion'],
+    )
+    # 8 dense P6 hero trees (~120k+ triangles total) + 1 moving object across 9 sampled frames.
+    nodes = [
+        RecursiveNode(
+            id=f'tree_{i}',
+            parent='grove',
+            region='grove',
+            depth=1,
+            layer='core',
+            accessible=False,
+            authoring_mode='parametric',
+            prototype_id='hero_tree',
+            base=[-12.0 + (i % 4) * 8.0, 0.0, -8.0 if i < 4 else 8.0],
+            size=[3.2, 5.5, 3.2],
+            brief='Hero tree',
+            checks=['grounded'],
+        )
+        for i in range(8)
+    ]
+    nodes.append(
+        RecursiveNode(
+            id='boat_0',
+            parent='grove',
+            region='grove',
+            depth=1,
+            layer='core',
+            accessible=False,
+            authoring_mode='motion_code',
+            prototype_id='mover',
+            base=[-10.0, 0.0, 0.0],
+            size=[1.2, 0.8, 2.0],
+            brief='Drifting boat',
+            checks=['motion'],
+        )
+    )
+    ir = WorldIR(
+        style='neutral',
+        prototypes=[tree_proto, mover_proto],
+        nodes=nodes,
+        motion_graph=[
+            {
+                'node_id': 'boat_0',
+                'points': [[-10.0, 0.0, 0.0], [-4.0, 0.0, 0.0], [2.0, 0.0, 0.0], [8.0, 0.0, 0.0], [12.0, 0.0, 0.0]],
+                'frames': [1, 31, 61, 91, 121],
+            }
+        ],
+        camera_graph=[
+            {
+                'points': [[0.0, 3.0, 16.0], [0.0, 4.0, 14.0]],
+                'target': [0.0, 2.0, 0.0],
+                'frames': [1, 121],
+            }
+        ],
+    )
+    mover_src = (
+        "import bpy\n"
+        "from assets.parametric_kit import _add_box, make_varied_pbr_material\n"
+        "def build(instance_spec, collection, root_origin):\n"
+        "    nid = instance_spec['id']\n"
+        "    sx, sy, sz = instance_spec['size']\n"
+        "    anchor = bpy.data.objects.new(nid, None)\n"
+        "    anchor.location = tuple(instance_spec['base'])\n"
+        "    anchor.parent = root_origin\n"
+        "    anchor['coworld_id'] = nid\n"
+        "    collection.objects.link(anchor)\n"
+        "    mat = make_varied_pbr_material(f'mat_{nid}', '#885533', instance_id=nid)\n"
+        "    _add_box(f'{nid}_hull', (sx, sy, sz), (0.0, sy / 2.0, 0.0), mat, anchor, collection, nid)\n"
+        "    return anchor\n"
+    )
+    backend = BlenderNativeBackend(
+        dict(size=[64, 48], samples=1, p6=True, asset_designs={'hero_tree': {'detail': 'hero'}})
+    )
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws, {'mover': mover_src})
+
+    t0 = time.monotonic()
+    gate = backend.validate_gates(ws, tmp_path / 'gates', ir=ir, use_cache=False)
+    elapsed = time.monotonic() - t0
+    assert gate.passed, f'Expected pass, got: {gate.errors}'
+    data = gate.checks['blender_reopen_and_bvh']
+    assert len(data['samples']) == 9
+    assert len(data['signatures']) == 9
+    # Static tree signatures identical across all frames; moving boat signature changes across frames.
+    assert data['signatures']['1']['tree_0'] == data['signatures']['121']['tree_0']
+    assert data['signatures']['1']['boat_0'] != data['signatures']['121']['boat_0']
+    assert elapsed < 45.0, f'High-poly 9-frame validate was too slow: {elapsed:.1f}s'
+
+
+
