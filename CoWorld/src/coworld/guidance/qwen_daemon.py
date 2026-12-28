@@ -112,6 +112,20 @@ class QwenDaemonClient:
             "TRANSFORMERS_OFFLINE": "1",
             "OMP_NUM_THREADS": "4",
         }
+        # Ensure libz.so.1 is discoverable by Pillow in portable venvs without slow directory walks.
+        for lib_dir in (
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib64",
+            "/usr/lib64",
+            "/usr/lib",
+            "/lib",
+        ):
+            if Path(lib_dir, "libz.so.1").is_file():
+                parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+                if lib_dir not in parts:
+                    env["LD_LIBRARY_PATH"] = os.pathsep.join([lib_dir, *parts])
+                break
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_handle = self.log_path.open("a", encoding="utf-8")

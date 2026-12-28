@@ -192,6 +192,12 @@ def test_solar_neutral_baseline_start_and_resume(tmp_path, monkeypatch, arm):
 
     monkeypatch.setattr(subprocess, 'run', invoke)
     monkeypatch.setattr(subprocess, 'Popen', launch)
+    # Explicit `check` runs full preflight (Solar + Qwen + Blender smoke).
+    monkeypatch.setattr(sys, 'argv', ['launcher.py', 'check', '--run', 'new', '--arm', arm, '--baseline-run', 'prior'])
+    launcher.main()
+    assert len(checks) == 1 and len(qwen_checks) == (1 if arm == 'E3' else 0) and len(launches) == 0
+
+    # `start` and `resume` skip slow preflight checks and launch directly after fast validation.
     start = ['launcher.py', 'start', '--run', 'new', '--arm', arm, '--baseline-run', 'prior']
     monkeypatch.setattr(sys, 'argv', start)
     launcher.main()
@@ -204,8 +210,8 @@ def test_solar_neutral_baseline_start_and_resume(tmp_path, monkeypatch, arm):
     monkeypatch.setattr(sys, 'argv', ['launcher.py', 'resume', '--run', 'new'])
     launcher.main()
     assert prepares[1][-2:] == ['--resume', '--prepare-only']
-    assert len(launches) == len(checks) == 2
-    assert len(qwen_checks) == (2 if arm == 'E3' else 0)
+    assert len(launches) == 2 and len(checks) == 1
+    assert len(qwen_checks) == (1 if arm == 'E3' else 0)
     if arm == 'E3':
         monkeypatch.setenv('QWEN_PYTHON', sys.executable)
         monkeypatch.setenv('QWEN_WEIGHTS', str(weights))

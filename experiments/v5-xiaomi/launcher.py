@@ -95,8 +95,41 @@ def smoke(sandbox, tmp, *, return_scene=False):
     return next(iter(cap.rgb_paths.values()))
 
 
+def _ensure_libz_ld_path(env):
+    """Add libz.so.1 directory via O(1) standard paths or ldconfig (never walk large trees)."""
+    for candidate in (
+        '/lib/x86_64-linux-gnu',
+        '/usr/lib/x86_64-linux-gnu',
+        '/lib64',
+        '/usr/lib64',
+        '/usr/lib',
+        '/lib',
+        '/usr/local/lib',
+    ):
+        if Path(candidate, 'libz.so.1').is_file():
+            existing = env.get('LD_LIBRARY_PATH', '')
+            parts = [p for p in existing.split(os.pathsep) if p]
+            if candidate not in parts:
+                env['LD_LIBRARY_PATH'] = os.pathsep.join([candidate, *parts])
+            return
+    if shutil.which('ldconfig'):
+        try:
+            out = subprocess.check_output(['ldconfig', '-p'], text=True, timeout=5, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in out.splitlines():
+            if 'libz.so.1' in line and '=>' in line:
+                lib_dir = str(Path(line.split('=>', 1)[1].strip()).parent)
+                existing = env.get('LD_LIBRARY_PATH', '')
+                parts = [p for p in existing.split(os.pathsep) if p]
+                if lib_dir and lib_dir not in parts:
+                    env['LD_LIBRARY_PATH'] = os.pathsep.join([lib_dir, *parts])
+                return
+
+
 def environment():
     env = os.environ.copy()
+    _ensure_libz_ld_path(env)
     real = Path(env.get('MIFY_CODEX_BIN', LEGACY / 'Xiaomi-World/.bin/node/bin/codex')).absolute()
     blender = Path(env.get('BLENDER_BIN', LEGACY / '3dcodeverse/.bin/blender52/blender')).absolute()
     for path in (real, blender, TOOLS / 'serial/codex', TOOLS / 'bin/codex'):
@@ -372,62 +405,62 @@ def main():
         )
     }
     public.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-    subprocess.run(['codex', '--version'], env=public, check=True, timeout=90)
-    if arm in ('E2', 'E3') and args.action != 'check-qwen':
-        check_solar(public)
-    with tempfile.TemporaryDirectory() as folder:
-        try:
-            image = smoke(config_data['blender_sandbox'], Path(folder))
-        except (Failure, RuntimeError, OSError) as exc:
-            run.parent.mkdir(parents=True, exist_ok=True)
-            path = run.parent / f'{run.name}.blender-check.log'
-            reason = getattr(exc, 'code', type(exc).__name__)
-            with path.open('w') as log:
-                for entry in ('scene/build.log', 'gate/validate.log', 'views/capture.log'):
-                    source = Path(folder) / entry
-                    if source.is_file():
-                        log.write(f'=== {entry} ===\n')
-                        with source.open(errors='replace') as stream:
-                            shutil.copyfileobj(stream, log)
-                log.write(f'\n{reason}: {exc}\n')
-            raise SystemExit(
-                f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
-                f'Blender diagnostics: {path}'
-            ) from exc
-        if '--enable-wm0' in opts:
-            subprocess.run(
-                [flux_python, '-c', 'import torch; from diffusers import FluxPipeline; '
-                 'print("FLUX CUDA", torch.cuda.get_device_name(0))'],
-                env=public, check=True, timeout=180,
-            )
-        if opts and arm != 'E2':
-            subprocess.run(
-                [
-                    opts[1],
-                    '-c',
-                    'import torch; from diffusers import QwenImageEditPipeline; '
-                    'print("CUDA",torch.cuda.get_device_name(0))',
-                ],
-                env=public,
-                check=True,
-                timeout=300,
-            )
-        if args.action == 'check-qwen':
-            from coworld.guidance import QwenDaemonClient
-
-            if not opts:
-                raise SystemExit('Arm C has no Qwen guidance')
-            log = run.parent / f'{run.name}.qwen-check.log'
-            print('Local Qwen diagnostics', log)
-            with QwenDaemonClient(weights=opts[3], python_bin=opts[1], log_path=log) as daemon:
-                daemon.edit(
-                    image=image,
-                    prompt='Use a warm ochre material',
-                    out=Path(folder) / 'edited.png',
-                    steps=4,
-                )
-                print(daemon.telemetry)
     if args.action.startswith('check'):
+        subprocess.run(['codex', '--version'], env=public, check=True, timeout=90)
+        if arm in ('E2', 'E3') and args.action != 'check-qwen':
+            check_solar(public)
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                image = smoke(config_data['blender_sandbox'], Path(folder))
+            except (Failure, RuntimeError, OSError) as exc:
+                run.parent.mkdir(parents=True, exist_ok=True)
+                path = run.parent / f'{run.name}.blender-check.log'
+                reason = getattr(exc, 'code', type(exc).__name__)
+                with path.open('w') as log:
+                    for entry in ('scene/build.log', 'gate/validate.log', 'views/capture.log'):
+                        source = Path(folder) / entry
+                        if source.is_file():
+                            log.write(f'=== {entry} ===\n')
+                            with source.open(errors='replace') as stream:
+                                shutil.copyfileobj(stream, log)
+                    log.write(f'\n{reason}: {exc}\n')
+                raise SystemExit(
+                    f'Isolated Blender preflight failed before any Mify call [{reason}]: {exc}\n'
+                    f'Blender diagnostics: {path}'
+                ) from exc
+            if '--enable-wm0' in opts:
+                subprocess.run(
+                    [flux_python, '-c', 'import torch; from diffusers import FluxPipeline; '
+                     'print("FLUX CUDA", torch.cuda.get_device_name(0))'],
+                    env=public, check=True, timeout=180,
+                )
+            if opts and arm != 'E2':
+                subprocess.run(
+                    [
+                        opts[1],
+                        '-c',
+                        'import torch; from diffusers import QwenImageEditPipeline; '
+                        'print("CUDA",torch.cuda.get_device_name(0))',
+                    ],
+                    env=public,
+                    check=True,
+                    timeout=300,
+                )
+            if args.action == 'check-qwen':
+                from coworld.guidance import QwenDaemonClient
+
+                if not opts:
+                    raise SystemExit('Arm C has no Qwen guidance')
+                log = run.parent / f'{run.name}.qwen-check.log'
+                print('Local Qwen diagnostics', log)
+                with QwenDaemonClient(weights=opts[3], python_bin=opts[1], log_path=log) as daemon:
+                    daemon.edit(
+                        image=image,
+                        prompt='Use a warm ochre material',
+                        out=Path(folder) / 'edited.png',
+                        steps=4,
+                    )
+                    print(daemon.telemetry)
         print('Offline preflight passed. No Mify calls.')
         return
     cmd = CLI + ['generate', '--v5', '--backend', 'blender', '--run', args.run]
