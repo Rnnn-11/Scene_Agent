@@ -13,6 +13,7 @@ from pydantic import Field
 from ..adapters.codex import CodexAgent
 from ..backends.blender import PARAMETRIC_KIT_PY
 from ..contracts import Strict
+from ..performance import invocation, timing, wait_for
 from ..optimization import BlindABVerdict
 from ..scene_records import SceneIntent, ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, lock, read, write
@@ -189,7 +190,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload = dict(input=context, response_schema=schema.model_json_schema())
         images = [Path(p) for p in images]
 
-        with tempfile.TemporaryDirectory() as tmp, lock(run.parent / '.v5-model.lock'):
+        with tempfile.TemporaryDirectory() as tmp, wait_for(lock(run.parent / '.v5-model.lock'), 'model_wait'):
             root = Path(tmp)
             attachments = []
             for i, path in enumerate(images):
@@ -311,15 +312,17 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             if idx == 0 or transient_rate_limit_or_5xx(dest):
                                 continue
                         try:
-                            raw = agent.invoke(
-                                stage,
-                                root,
-                                dest,
-                                payload,
-                                images=attachments,
-                                role=role,
-                                target_id=key,
-                            )
+                            with invocation(stage, dest, bool(idx or retry), len(attachments),
+                                            len(canonical(payload)) if getattr(cfg, 'perf', False) else 0):
+                                raw = agent.invoke(
+                                    stage,
+                                    root,
+                                    dest,
+                                    payload,
+                                    images=attachments,
+                                    role=role,
+                                    target_id=key,
+                                )
                             break
                         except Failure as exc:
                             is_429 = transient_rate_limit_or_5xx(dest)
@@ -336,7 +339,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                                 if os.environ.get('COWORLD_RETRY_BACKOFF_S') is not None:
                                     delay = max(0.0, float(os.environ['COWORLD_RETRY_BACKOFF_S']))
                                 if delay > 0.0:
-                                    time.sleep(delay)
+                                    with timing('model_backoff'):
+                                        time.sleep(delay)
                 response = None
                 try:
                     response = schema.model_validate(
@@ -618,14 +622,18 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 'material_weathering(mat, grain_xyz, relief=.006), '
                 'scatter_surface(name, bounds_min, bounds_max, count, item_size, mat, anchor, collection, seed_salt="scatter", shape="pebble", jitter=.35). '
                 'Use positive radii. Set anchor["coworld_id"] before calling.'))
+        needs_kit = not (
+            getattr(cfg, 'p4', None) == 'D' and context.get('sources')
+            and all('parametric' not in src for src in context['sources'].values())
+        )
+        if getattr(cfg, 'p7', False):
+            from .p7 import build_context
+            context = build_context(context, PARAMETRIC_KIT_PY if needs_kit else None)
+            needs_kit = False
         return call(
             'v5_build',
-            dict(
-                context, allowed_paths=sorted(allowed), require_all=required,
-                **({} if getattr(cfg, 'p4', None) == 'D' and context.get('sources')
-                   and all('parametric' not in src for src in context['sources'].values())
-                   else dict(kit=PARAMETRIC_KIT_PY))
-            ),
+            dict(context, allowed_paths=sorted(allowed), require_all=required,
+                 **(dict(kit=PARAMETRIC_KIT_PY) if needs_kit else {})),
             Modules,
             images,
             check=validate,
@@ -686,6 +694,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         from . import p4_quality, p4_views
         active = getattr(cfg, 'active_views', False)
         subjects = set(cap['subject_ids']) if 'subject_ids' in cap else None
+        if getattr(cfg, 'p7', False) and subjects is not None:
+            from .p7 import inspection_views
+            names = inspection_views(cap, subjects)
+            if not names:
+                return {}
         scene = p4_views.compact(ir, subjects) if active else ir.model_dump()
 
         def validate(out):

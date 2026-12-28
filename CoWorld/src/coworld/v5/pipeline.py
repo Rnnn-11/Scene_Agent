@@ -2,17 +2,17 @@
 
 import inspect as py_inspect
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ..performance import tracking, worker_limit
 from ..backends import CameraSpec, CaptureBundle, make_backend
 from ..backends.blender import source_hashes
 from ..guidance import (
@@ -496,10 +496,7 @@ def _render_and_encode_structure_video(
     # Bound Blender worker time and per-process RGB memory for full H3 clips; skip unused ID mask pass.
     # Render independent 16-frame batches concurrently (default 4 workers via COWORLD_BLENDER_WORKERS).
     batches = [(start, traj_cams[start : start + 16]) for start in range(0, num_frames, 16)]
-    try:
-        max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
-    except (TypeError, ValueError):
-        max_workers = 4
+    max_workers = worker_limit(backend, ws)
     workers = min(len(batches), max_workers)
 
     supports_parallel = (
@@ -1074,7 +1071,7 @@ def _build_coarse(run, ir, plan, state, cfg, drivers, backend, receipt, freeze):
 def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, prepare_only=False):
     run = Path(run_dir).resolve()
     run.mkdir(parents=True, exist_ok=True)
-    with lock(run.parent / f'.{run.name}.v5.lock'):
+    with lock(run.parent / f'.{run.name}.v5.lock'), ExitStack() as stack:
         state_path = run / 'v5-state.json'
         prompt_path = run / 'prompt.txt'
         config_path = run / 'v5-config.json'
@@ -1249,7 +1246,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
         if prepare_only or state.current_stage == 'done':
             return state.model_dump()
 
+        perf = stack.enter_context(tracking(run, cfg.perf))
         backend = make_backend('blender', runtime)
+        if perf:
+            perf.switch(state.current_stage)
+            backend.configure_performance(perf, cfg.fast)
         control = _build_experiment_control(cfg, run)
         flags = cfg.flags()
         ledger = Ledger(run / 'ledger.sqlite')
@@ -1371,6 +1372,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             write(state_path, state.model_dump())
 
         def finish(next_stage):
+            if perf:
+                perf.switch(next_stage)
             state.completed_stages.append(state.current_stage)
             state.current_stage = next_stage
             save()
@@ -1413,7 +1416,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 ).validate_ids(ctx).model_dump()
             return requirements.Inventory.model_validate(receipt('inventory-' + digest(canonical(ctx)), extract))
 
-        from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene, p6
+        from . import p4_views, p4_quality, p4_review, p5_art, p5_overview, p5_refs, p5_scene, p6, p7
         direction_type = p6.Direction if cfg.p6 else p5_art.Direction
         designs = {}
         risks = {}
@@ -1498,6 +1501,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 overviews=p5_overviews,
             )
             outcome = result.model_dump()
+            if cfg.p7 and qm and outcome['target_id'] in qm.entries:
+                outcome['evidence_key'] = p7.evidence_key(qm.entries[outcome['target_id']])
             if cfg.p3:
                 outcome['feedback'] = refinement.feedback(outcome, wd, parent, state.workspace_hash)
                 write(wd / 'author-feedback.json', outcome['feedback'])
@@ -1633,6 +1638,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         **kwargs,
                     )
 
+            started = time.monotonic()
             role_runner.run_task(
                 spec=builder_spec,
                 task_id=f'edit:{name}',
@@ -1642,6 +1648,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 ),
             )
             result = holder['result']
+            if perf:
+                perf.event('edit', time.monotonic()-started, status=result.status, accepted=result.accepted)
             if result.accepted:
                 tx.commit(verify_fn=lambda _: (True, 'accepted_by_gate_and_ab'))
                 with tempfile.TemporaryDirectory(dir=run) as tmp:
@@ -1677,6 +1685,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 outcome['split_from_batch'] = True
             if review:
                 outcome['visual_retry'] = review.visual_retry
+                if cfg.p7 and not result.accepted:
+                    outcome['repeated_failure'] = p7.repeated_failure(
+                        review.rejected_candidates.values(), outcome)
                 outcome['reference_usage'] = dict(
                     selected=[r['sha256'] for r in review.selected], sent=review.sent,
                     committed={p: filehash(Path(state.workspace)/p) for p in result.changed_files}
@@ -1685,6 +1696,8 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             outcome['gate_retries'] = sum(1 for _ in wd.rglob('rejected-edit.json'))
             outcome['reference_retries'] = sum(1 for _ in wd.glob('reference-repair-*/generation.json'))
             outcome['tx_journal'] = str(tx.journal_path)
+            if cfg.p7 and qm and outcome['target_id'] in qm.entries:
+                outcome['evidence_key'] = p7.evidence_key(qm.entries[outcome['target_id']])
             if cfg.p3:
                 outcome['feedback'] = refinement.feedback(outcome, wd, parent, state.workspace_hash)
                 write(wd / 'author-feedback.json', outcome['feedback'])
@@ -1709,12 +1722,23 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
 
             return receipt('inspect-' + key, analyze)
 
-        def diagnostic(folder, focus=()):
+        def diagnostic(folder, focus=(), *, periodic=False):
             seed = None
             incremental = cfg.p4 == 'D'
             fixed = 'p4-fixed-' + state.workspace_hash
             if cfg.p6:
                 seed = art_capture()
+                if cfg.p7 and periodic and focus:
+                    from .evidence import _apply_post_render_gate
+                    checks = []
+                    bad = _apply_post_render_gate(seed, post_checks=checks)
+                    if (not bad and len(checks) == len(seed.cameras)
+                            and all(c['status'] == 'ok' for c in checks)
+                            and p7.covered_by_regression(seed, focus)):
+                        write(folder / 'observation.json', dict(fixed=list(seed.rgb_paths),
+                              checks=checks, focus=focus, skipped='covered_by_current_regression'))
+                        write(folder / 'capture-bundle.json', seed.model_dump())
+                        return seed
             elif incremental:
                 if fixed in state.checkpoints:
                     seed = checked_cap(fixed)
@@ -1790,16 +1814,16 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             if cfg.p4 == 'D':
                 last = max((i for i in range(n+1) if f'p3-reviewed-{i}' in state.checkpoints), default=0)
                 changes = {p for o in state.refinement_outcomes[last:] if o['accepted'] for p in o['changed_files']}
-                if not changes:
+                prior = _load(run, state.checkpoints['p4-quality-revision'])
+                if not changes and (not cfg.p7 or prior['revision'] == state.workspace_hash):
                     state.checkpoints[f'p3-reviewed-{n}'] = _store(run, dict(version=state.workspace_hash,
                                                                             skipped='unchanged'))
                     save()
                     return
-                prior = _load(run, state.checkpoints['p4-quality-revision'])
                 dirty = p4_quality.affected(ir, changes, prior['visibility'])
                 focus = [node.id for node in ir.nodes if node.id in dirty]
             folder = run / 'inspection' / key
-            cap = diagnostic(folder, focus) if cfg.active_views else inspect_views(
+            cap = diagnostic(folder, focus, periodic=True) if cfg.active_views else inspect_views(
                 backend, Path(state.workspace), folder, ir, cfg)
             refresh(cap, key, focus=focus)
             state.checkpoints[f'p3-reviewed-{n}'] = _store(run, dict(version=state.workspace_hash))
@@ -2322,10 +2346,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             'rep_geometry': rep_geom,
                         }
 
-                    try:
-                        max_mat_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
-                    except (TypeError, ValueError):
-                        max_mat_workers = 4
+                    max_mat_workers = worker_limit(backend, state.workspace)
                     mat_workers = min(len(mat_jobs), max_mat_workers)
                     if mat_workers > 1:
                         with ThreadPoolExecutor(max_workers=mat_workers) as pool:
@@ -3739,14 +3760,23 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             selection = qm
                             if cfg.p3 and not inspection_available():
                                 selection = qm.model_copy(update={'max_capture_attempts': 0})
-                            action = selection.next_action()
+                            probe = None
+                            if cfg.p7:
+                                protected = p7.protected_targets(
+                                    ir, inventory, risks, p5_placeholders, p5_families)
+                                selection, paused, probe = p7.schedule_repairs(
+                                    selection, state.refinement_outcomes, state.workspace_hash, protected)
+                                write(run / 'optimization' / key / 'schedule.json',
+                                      dict(revision=state.workspace_hash, paused=paused,
+                                           probe=probe.model_dump() if probe else None))
+                            action = probe or selection.next_action()
                             if action is None:
                                 break
-                            if cfg.p3 and state.refinement_outcomes:
+                            if cfg.p3 and not probe and state.refinement_outcomes:
                                 # Give another eligible target a turn after a rollback.
                                 last = state.refinement_outcomes[-1]
                                 if not last['accepted'] and last['target_id'] == action.target_id:
-                                    others = {k: v for k, v in qm.entries.items() if k != action.target_id}
+                                    others = {k: v for k, v in selection.entries.items() if k != action.target_id}
                                     alternative = selection.model_copy(update={'entries': others}).next_action()
                                     action = alternative or action
                             tid = action.target_id
@@ -3883,6 +3913,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             freeze(promoted)
                 finish('stage6_deliver')
 
+            # Independently collected delivery and holdout evidence must never use the working cache.
+            if cfg.fast:
+                backend.render_cache = None
             if state.current_stage == 'stage6_deliver':
                 ws = Path(state.workspace)
                 v_sig = py_inspect.signature(backend.validate_gates)
@@ -4123,7 +4156,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 paired_report = {
                     **(dict(fixed_camera_overall=fixed_score['overall'])
                        if 'fixed-verdict' in state.checkpoints and not cfg.external_final else {}),
-                    'profile': 'p6' if cfg.p6 else 'p5' if cfg.p5 else (f'p4-{cfg.p4}' if cfg.p4 else paired_limits.profile_name),
+                    'profile': 'p7' if cfg.p7 else 'p6' if cfg.p6 else 'p5' if cfg.p5 else (f'p4-{cfg.p4}' if cfg.p4 else paired_limits.profile_name),
                     **(dict(p5_scene_changes=p5_scene_changes, p5_optional_additions=sorted(p5_optional))
                        if cfg.p5 else {}),
                     **(dict(reference_retention=p4_review.retention(state.refinement_outcomes, Path(state.workspace)),

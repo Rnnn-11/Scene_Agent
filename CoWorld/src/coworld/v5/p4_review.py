@@ -125,6 +125,7 @@ class EditReview:
         self.sent = []
         self.selected = []
         self.split_sources = {}
+        self.rejected_candidates = {}
 
     def prepare(self, packet, backend, ws, wd, ir, before, stage, target, qm):
         ids = {n["id"] for n in packet["instances"]}
@@ -132,6 +133,9 @@ class EditReview:
             packet["constraints"] = [
                 r for r in packet["constraints"] if {r["subject"], r["target"]} & ids
             ]
+        if getattr(self.cfg, "p7", False) and ids and len(ids) < len(ir.nodes):
+            from .p7 import neighbors
+            packet["neighbors"] = neighbors(ir, packet["instances"])
         if self.ready:
             return before
         self.ready = True

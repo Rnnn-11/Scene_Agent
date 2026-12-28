@@ -351,8 +351,19 @@ def transact(
             return finish('reverted_diffusion', unauthorized=unauthorized)
         if not changed:
             return finish('reverted_ab', ['no edits'])
+        p7_enabled = p4 and getattr(p4.cfg, 'p7', False)
+        if p7_enabled:
+            from ..v5.p7 import candidate_key
+            fingerprint = candidate_key(current, changed)
+            prior = p4.rejected_candidates.get(fingerprint)
+            if prior:
+                write(wd / 'retry-stop.json', dict(reason='duplicate_candidate', files=changed))
+                return finish(**dict(prior, reasons=[*prior.get('reasons', []), 'duplicate_candidate']))
         gate = backend.validate_gates(candidate, wd / 'after-gates', ir=ir)
         if not gate.passed:
+            if p7_enabled and gate.errors and gate.errors == (packet.get('repair') or {}).get('gate_errors'):
+                write(wd / 'retry-stop.json', dict(reason='repeated_gate', errors=gate.errors))
+                return finish('reverted_gate', gate.errors, reasons=['repeated_gate'])
             if max_repairs and not packet.get('retain_only') and all((candidate / path).is_file() for path in changed):
                 # Only checked in-scope sources enter the repair request. Start again from parent.
                 feedback = {
@@ -360,6 +371,8 @@ def transact(
                     'failed_sources': {path: (candidate / path).read_text() for path in changed},
                     'instruction': 'Fix the failed candidate in scope. The workspace is the original parent.',
                 }
+                if p7_enabled:
+                    p4.rejected_candidates[fingerprint] = dict(status='reverted_gate', errors=gate.errors)
                 write(wd / 'rejected-edit.json', feedback)
                 return transact(
                     ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'repair',
@@ -456,6 +469,8 @@ def transact(
                         'The current candidate obscures these subjects. Restore their visibility '
                         'from the same views. Keep contacts, dimensions, appearance gains and '
                         'unrelated geometry intact. Do not move any cameras.'))
+                    if p7_enabled:
+                        p4.rejected_candidates[fingerprint] = dict(status='reverted_gate', errors=['lost visibility', *lost])
                     write(wd / 'visibility-retry.json', feedback)
                     return transact(
                         ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'visibility-repair',
@@ -473,6 +488,8 @@ def transact(
             if (p4 and p4.cfg.graded_ab and verdict and max_repairs and not seed_sources
                     and not p4.visual_retry and all((candidate / path).is_file() for path in changed)):
                 p4.visual_retry = True
+                if p7_enabled:
+                    p4.rejected_candidates[fingerprint] = dict(status='reverted_ab', verdict=verdict, reasons=reasons)
                 retry, seed = p4.recovery(wd, packet, candidate, changed, reasons, verdict, ir, parent_ws=ws)
                 return transact(ir=ir, plan=plan, backend=backend, ws=ws, wd=wd / 'visual-repair',
                                 packet=retry, allowed=allowed, author=author, judge=judge,

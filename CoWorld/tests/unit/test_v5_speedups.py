@@ -924,3 +924,37 @@ def test_ensure_preserves_immutable_workspace_across_build_compatible_runner(tmp
 
 
 
+
+@native
+def test_fast_native_render_cache_partial_hit_and_fresh_delivery(tmp_path):
+    from coworld.performance import tracking, summary
+
+    backend = BlenderNativeBackend(dict(size=[64, 48], samples=1))
+    ir, plan, _ = _mini_scene()
+    ws = tmp_path / 'scene'
+    backend.assemble(ir, plan, ws)
+    cams = [CameraSpec(name=f'yard_{i}', frame=1, position=[3 + i, 1.5, 3],
+                       target=[0, .5, 0], fov=50) for i in range(2)]
+
+    def capture(name, views):
+        return backend.capture_views_and_masks(ws, tmp_path / name, ir=ir, cameras=views)
+
+    with tracking(tmp_path, True) as trace:
+        backend.configure_performance(trace, True)
+        cold = capture('cold', cams[:1])
+        mixed = capture('mixed', cams[::-1])
+        warm = capture('warm', cams)
+        backend.render_cache = None
+        fresh = capture('delivery', cams)
+    counts = summary(tmp_path)['counters']
+    assert (counts['hits'], counts['misses'], counts['rendered_views']) == (3, 2, 4)
+    assert list(mixed.rgb_paths) == ['yard_1', 'yard_0']
+    assert mixed.coverage == warm.coverage == fresh.coverage
+    for bundle in (cold, mixed, warm):
+        for kind in ('rgb_paths', 'mask_paths'):
+            for name, path in getattr(bundle, kind).items():
+                assert Path(path).read_bytes() == Path(getattr(warm, kind)[name]).read_bytes()
+                # Native PNGs embed the date and duration of each new render.
+                with Image.open(path) as cached, Image.open(getattr(fresh, kind)[name]) as new:
+                    assert (cached.mode, cached.size, cached.tobytes()) == (new.mode, new.size, new.tobytes())
+                assert bundle.temporal[name] == fresh.temporal[name]

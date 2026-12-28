@@ -63,6 +63,9 @@ def parser():
     gen.add_argument("--extension", choices=("Q3_WM0", "W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7", "H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"), default=None, help="Tier-2 extension profile (strictly reported separately from Tier-1 main table).")
     gen.add_argument("--enable-diagnosis", action="store_true", help="Enable Wave 3 gated counterfactual diagnosis (Tier-2 extension).")
     gen.add_argument("--enable-joint-tx", action="store_true", help="Enable Wave 3 multi-object joint transactions (Tier-2 extension).")
+    gen.add_argument('--perf', action='store_true', help='Record stage, render and model timings')
+    gen.add_argument('--fast', action='store_true', help='Auto-size CPU workers and cache identical captures')
+    gen.add_argument('--p7', action='store_true', help='P6 plus compressed contexts, focused inspection and retry scheduling')
     gen.add_argument('--p6', action='store_true', help='Enable P6 designed builds and mandatory asset audits on Q3/E3.')
     gen.add_argument('--p5', action='store_true', help='Enable P5 directed asset builds and scene review on Q3/E3.')
     gen.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
@@ -242,6 +245,9 @@ def execute(a):
                 enable_counterfactual_diagnosis=a.enable_diagnosis or frozen.get("enable_counterfactual_diagnosis", False),
                 enable_joint_transactions=a.enable_joint_tx or frozen.get("enable_joint_transactions", False),
                 p3=a.p3 or frozen.get("p3", False),
+                perf=a.perf or frozen.get("perf", False),
+                fast=a.fast or frozen.get("fast", False),
+                p7=a.p7 or frozen.get("p7", False),
                 p6=a.p6 or frozen.get("p6", False),
                 p5=a.p5 or frozen.get("p5", False),
                 p4=a.p4 or frozen.get("p4"),

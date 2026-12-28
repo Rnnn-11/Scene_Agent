@@ -17,6 +17,7 @@ from PIL import Image
 from pydantic import Field
 
 from ..contracts import Strict
+from ..performance import timing
 from ..workspace import Failure, filehash, write
 from .single_gpu_media import shared_gpu_device_lock
 
@@ -61,6 +62,7 @@ class FluxDevT2IAdapter:
             return False, f'missing_flux1_dev_model_index:{wdir}'
         return True, 'ready'
 
+    @timing('media.flux')
     def generate(self, *, prompt: str, out_dir: Path, seed: int = 0) -> FluxDevReceipt:
         out = Path(out_dir).resolve()
         out.mkdir(parents=True, exist_ok=True)
@@ -132,6 +134,7 @@ class FluxDevT2IAdapter:
             write(out / 'wm0-receipt.json', rcpt.model_dump())
             return rcpt
 
+    @timing('media.flux_batch')
     def generate_batch(
         self,
         *,

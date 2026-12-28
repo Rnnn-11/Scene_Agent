@@ -18,7 +18,7 @@ def summarize(path, *, matched=True):
     cfg = V5Config.model_validate(read(path / "v5-config.json"))
     report, state = read(path / "experiment-report.json"), read(path / "v5-state.json")
     paired = report["paired_q"]
-    profile = "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
+    profile = "p7" if cfg.p7 else "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
     if not cfg.p3 or profile != paired["profile"] or cfg.arm != report["ablation_arm"]:
         raise Failure("invalid_comparison", "profile or arm mismatch")
     if (
@@ -142,7 +142,7 @@ def summarize(path, *, matched=True):
         if sent
         else None,
     }
-    frozen = cfg.model_dump(exclude={"p6", "p5", "p4", "shared_s3_baseline"})
+    frozen = cfg.model_dump(exclude={"perf", "fast", "p7", "p6", "p5", "p4", "shared_s3_baseline"})
     return (paired["s3_baseline_hash"], frozen, report["guidance"], protocol), metrics
 
 
@@ -154,11 +154,11 @@ def compare(paths):
             "different baseline, model, budget or experiment settings",
         )
     profiles = [row["profile"] for _, row in rows]
-    controls = [p for p in ("p3", "p4-D", "p5") if p in profiles]
+    controls = [p for p in ("p3", "p4-D", "p5", "p6") if p in profiles]
     if not controls or len(profiles) != len(set(profiles)) or len(profiles) < 2:
-        raise Failure("invalid_comparison", "need a P3, P4-D or P5 control and distinct profiles")
+        raise Failure("invalid_comparison", "need a P3, P4-D, P5 or P6 control and distinct profiles")
     base = rows[profiles.index(controls[0])][1]
-    if {"p5", "p6"}.intersection(profiles) and any(row.get("fixed_camera_overall") is None for _,row in rows):
+    if {"p5", "p6", "p7"}.intersection(profiles) and any(row.get("fixed_camera_overall") is None for _,row in rows):
         raise Failure("invalid_comparison", "P5 pairs require fixed-camera evidence on both runs")
     for _, row in rows:
         if base.get("fixed_camera_overall") is not None and row.get("fixed_camera_overall") is not None:

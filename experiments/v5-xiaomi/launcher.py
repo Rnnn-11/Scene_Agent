@@ -280,12 +280,15 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        'action', choices=['check', 'check-qwen', 'check-coarse', 'start', 'status', 'watch', 'resume']
+        'action', choices=['check', 'check-qwen', 'check-coarse', 'start', 'status', 'watch', 'resume', 'perf']
     )
     parser.add_argument('--run', default='v5-canal-g-01')
     parser.add_argument('--case')
     parser.add_argument('--arm', choices=[*'CDEFG', 'Q3', 'E2', 'E3'])
     parser.add_argument('--baseline-run', help='Reuse the verified neutral S3 whitebox of this run')
+    parser.add_argument('--perf', action='store_true', help='Record stage, render and model timings')
+    parser.add_argument('--fast', action='store_true', help='Auto-size CPU workers and cache identical captures')
+    parser.add_argument('--p7', action='store_true', help='P6 plus compressed contexts, focused inspection and retry scheduling')
     parser.add_argument('--p6', action='store_true', help='P6 designed builds, environment and asset audits')
     parser.add_argument('--p5', action='store_true', help='P5 directed generation and scene review')
     parser.add_argument('--p4', choices=list('ABCD'), nargs='?', const='D',
@@ -294,6 +297,12 @@ def main():
     parser.add_argument('--wm0', '--enable-wm0', action='store_true', help='Enable dynamic multi-shot FLUX.1-dev WM0 concept ideation before planning')
     args = parser.parse_args()
     run = runpath(args.run)
+    if args.action == 'perf':
+        from coworld.performance import summary
+        if not (run / 'performance/timeline.jsonl').is_file():
+            raise SystemExit('No timings recorded. Use --perf, --fast or --p7 on a new run.')
+        print(json.dumps(summary(run), indent=2))
+        return
     if args.action == 'check-coarse':
         from coworld.v5.coarse_replay import replay_coarse
 
@@ -340,7 +349,10 @@ def main():
         raise SystemExit('Cannot enable P3 or WM0 on resume')
     if resume and args.p6 and not frozen.get('p6'):
         raise SystemExit('Cannot enable P6 on resume')
-    if args.p6 and (arm not in ('Q3', 'E3') or args.p4 not in (None, 'D')):
+    for flag in ('perf', 'fast', 'p7'):
+        if resume and getattr(args, flag) and not frozen.get(flag):
+            raise SystemExit(f'Cannot enable {flag} on resume')
+    if (args.p6 or args.p7) and (arm not in ('Q3', 'E3') or args.p4 not in (None, 'D')):
         raise SystemExit('P6 requires Q3 or E3 and includes P4 D')
     if resume and args.p5 and not frozen.get('p5'):
         raise SystemExit('Cannot enable P5 on resume')
@@ -355,6 +367,9 @@ def main():
     if args.wm0 and (args.baseline_run or arm not in ('Q3', 'G', 'E3')):
         raise SystemExit('--wm0 requires fresh Q3, G or E3 planning')
     opts = guidance(arm, frozen)
+    for flag in ('perf', 'fast', 'p7'):
+        if getattr(args, flag) or frozen.get(flag):
+            opts.append('--' + flag)
     if args.p6 or frozen.get('p6'):
         opts.append('--p6')
     elif args.p5 or frozen.get('p5'):

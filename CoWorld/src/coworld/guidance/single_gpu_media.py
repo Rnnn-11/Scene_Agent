@@ -27,6 +27,7 @@ from PIL import Image
 from pydantic import Field
 
 from ..contracts import Strict
+from ..performance import timing
 from ..workspace import Failure, filehash, lock, write
 
 
@@ -292,6 +293,7 @@ class SingleGPUVideoAdapter:
             sent.append('first_frame')
         return argv, env, sent
 
+    @timing('media.video')
     def generate(
         self,
         *,

@@ -3,7 +3,6 @@
 import inspect as py_inspect
 import json
 import math
-import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
+from ..performance import worker_limit
 from ..backends import build_inspection_cameras
 from ..contracts import Strict
 from ..optimization import QualityEntry, QualityMap
@@ -160,10 +160,7 @@ def inspect_views(
             break
         w, h = max(width, 256), max(height, 192)
         focus_batches = [(start, focus[start : start + 32]) for start in range(0, len(focus), 32)]
-        try:
-            max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
-        except (TypeError, ValueError):
-            max_workers = 4
+        max_workers = worker_limit(backend, ws)
         workers = min(len(focus_batches), max_workers)
 
         supports_parallel = (

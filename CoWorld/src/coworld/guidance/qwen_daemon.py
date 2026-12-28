@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..performance import timing
 from ..workspace import Failure
 
 
@@ -86,6 +87,7 @@ class QwenDaemonClient:
             if self._proc.poll() is not None:
                 raise Failure("qwen_daemon_exited", f"Qwen daemon terminated (rc={self._proc.returncode})")
 
+    @timing('media.qwen_load')
     def start(self) -> dict:
         with self._lock:
             return self._start_unlocked()
@@ -164,6 +166,7 @@ class QwenDaemonClient:
         self.telemetry["load_s"] = round(self.telemetry["load_s"] + float(handshake.get("load_s", 0.0)), 3)
         return handshake
 
+    @timing('media.qwen_edit')
     def edit(
         self,
         *,

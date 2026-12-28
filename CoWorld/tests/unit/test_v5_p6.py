@@ -151,7 +151,8 @@ def test_p6_capture_falls_back_to_deterministic_closeup_on_precheck_failure(tmp_
 
 
 @pytest.mark.skipif(not shutil.which("blender"), reason="Blender required")
-def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkeypatch):
+@pytest.mark.parametrize("p7", [False, True])
+def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkeypatch, p7):
     """Regression test: batch 1 citing an overview already in regression() must not pass cameras=[] to Blender."""
     from pathlib import Path
     from coworld.optimization.hero_refine import BlindABVerdict
@@ -237,7 +238,7 @@ def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkey
             return schema(approved=True, craft_score=0.9, reason="ok")
         raise AssertionError(stage)
 
-    cfg = V5Config(arm="Q3", p6=True, qwen_mock=True, blender_capture_size=[128, 96],
+    cfg = V5Config(arm="Q3", p6=True, p7=p7, qwen_mock=True, blender_capture_size=[128, 96],
                    blender_capture_samples=1, max_failed_repairs=1, max_capture_attempts=1)
     drivers = V5Drivers(
         plan_fn=lambda *_: (plan, ir, style),
@@ -257,6 +258,20 @@ def test_p6_multi_batch_citing_existing_overview_does_not_crash(tmp_path, monkey
     done = run_v5(tmp_path / "run", "Four display trees", cfg, drivers)
     assert done["status"] == "scored", done.get("error")
     signoff = read(tmp_path / "run/stage6/p6-signoff.json")
+    if p7:
+        perf = read(tmp_path / "run/performance/bottlenecks.json")
+        assert perf["counters"]["rendered_views"] > 0
+        assert perf["counters"]["hits"] > 0
+        import json
+        timeline = tmp_path / "run/performance/timeline.jsonl"
+        rows = [json.loads(line) for line in timeline.read_text().splitlines()]
+        final = [r for r in rows if r["stage"] in {"stage6_deliver", "stage7_independent"}]
+        assert any(r["kind"] == "blender.capture" for r in final)
+        assert all(r["kind"] != "cache" for r in final)
+        size = timeline.stat().st_size
+        resumed = run_v5(tmp_path / "run", "Four display trees", cfg, drivers, resume=True)
+        assert resumed["status"] == "scored" and timeline.stat().st_size == size
+        assert read(tmp_path / "run/experiment-report.json")["paired_q"]["profile"] == "p7"
     assert signoff["passed"]
     assert reviews["final_review"] != reviews["delivery_review"]
     assert signoff["revision"] == reviews["delivery_review"] == done["workspace_hash"]

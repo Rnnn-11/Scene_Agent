@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from ..performance import resources, schedule, timing, worker_limit
+from .render_cache import RenderCache
 from ..scene_records import ScenePlan
 from ..workspace import Failure, canonical, digest, filehash, read, write
 from ..world.ir import WorldIR
@@ -212,6 +214,18 @@ class BlenderNativeBackend:
         self.blender_bin = shutil.which(self.cfg.get('blender_binary', 'blender'))
         self._validate_cache: dict[tuple[str, str, str], tuple[dict, dict]] = {}
         self._validate_lock = threading.Lock()
+        self.perf = self.render_cache = None
+        self.fast = False
+
+    def configure_performance(self, trace, fast):
+        self.perf, self.fast = trace, fast
+        self.render_cache = None
+        if fast:
+            self.parallelism = schedule(*resources(), threads=self.cfg.get('threads'))
+            trace.event('schedule', **self.parallelism)
+            self.render_cache = RenderCache(min(256 << 20, self.parallelism['available_bytes'] // 20))
+            self.render_identity = None
+            self._identity_lock = threading.Lock()
 
     def _require_blender(self):
         if not self.blender_bin:
@@ -242,6 +256,8 @@ class BlenderNativeBackend:
             threads = max(1, min(16, int(raw_threads)))
         except (TypeError, ValueError):
             threads = 4
+        if self.fast:
+            threads = self.parallelism['threads']
         home = '/tmp'
         if self.cfg.get('sandbox') == 'landlock':
             scratch = Path(tmp) / 'scratch'
@@ -389,6 +405,25 @@ class BlenderNativeBackend:
                     proc.wait()
 
     def _worker(self, action, ws, out, request=None):
+        def execute(payload):
+            fields = {}
+            if action == 'capture':
+                fields.update(views=len((payload or {}).get('cameras', [])), masks=not (payload or {}).get('skip_masks'))
+            with timing('blender.' + action, trace=self.perf, **fields):
+                return self._run_worker(action, ws, out, payload)
+
+        if action != 'capture' or self.render_cache is None or hasattr(self._diagnostic, 'execute'):
+            return execute(request)
+        out.mkdir(parents=True, exist_ok=True)
+        with self._identity_lock:
+            files = (Path(self._require_blender()), Path(BLENDER_RUNNER))
+            stamp = tuple((f, f.stat().st_ctime_ns) for f in files)
+            if self.render_identity is None or stamp != self._identity_stamp:
+                self.render_identity = (*map(filehash, files), 'CYCLES_CPU', self.parallelism['threads'])
+                self._identity_stamp = stamp
+        return self.render_cache.capture(ws, out, request, self.render_identity, execute, self.perf)
+
+    def _run_worker(self, action, ws, out, request=None):
         """Stage the required inputs only and run the worker under the configured sandbox."""
         blender = self._require_blender()
         out.mkdir(parents=True, exist_ok=True)
@@ -793,10 +828,7 @@ class BlenderNativeBackend:
         write(out / 'capture-request.json', req)
         workers = 1
         if parallel and len(cam_payload) >= 8 and not hasattr(self._diagnostic, 'execute'):
-            try:
-                max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
-            except (TypeError, ValueError):
-                max_workers = 4
+            max_workers = worker_limit(self, ws)
             workers = min(max_workers, max(1, len(cam_payload) // 4))
         if workers > 1:
             chunk_sz = (len(cam_payload) + workers - 1) // workers
