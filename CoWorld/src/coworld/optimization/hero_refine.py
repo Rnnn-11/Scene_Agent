@@ -150,13 +150,18 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
                     raise Failure('invalid_capture', 'resolution mismatch')
         if all(filehash(path) == filehash(right[key]) for key, path in left.items()):
             return None, ['identical_views']
-        if audit:
-            # Save one matched pair for the next author, separate from the blind judge packet.
+        diffs = {}
+        if audit or len(usable) > 8:
             from PIL import ImageChops, ImageStat
-            def difference(key):
+
+            def _difference(key):
                 with Image.open(left[key]) as one, Image.open(right[key]) as two:
                     return sum(ImageStat.Stat(ImageChops.difference(one, two)).mean)
-            key = max(left, key=difference)
+
+            diffs = {k: _difference(k) for k in left}
+        if audit:
+            # Save one matched pair for the next author, separate from the blind judge packet.
+            key = max(left, key=diffs.__getitem__)
             pair = {}
             for label, group in (('A', left), ('B', right)):
                 path = wd / f'feedback-{label}.png'
@@ -165,10 +170,34 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
                     frame.save(path)
                 pair[label] = dict(path=str(path), sha256=filehash(path))
             write(wd / 'feedback-pair.json', pair)
+        judge_usable = list(usable)
+        skipped_unchanged: list[str] = []
+        if len(usable) > 8:
+            # Prune pixel-unchanged static views so local edits do not waste multiple
+            # serial VLM judge batches on identical images, while keeping all changed
+            # views (and at least the 8 most-changed views, plus motion sequences when
+            # motion is prioritized).
+            by_idx = [k for k in left]
+            keep_idx = {i for i, k in enumerate(by_idx) if diffs[k] >= 1.0}
+            if importance and importance.get('motion', 0) > 0.25:
+                from ..v5.p4_judge import assessable_motion, camera_sequences
+                paired_all = [c for c in before.cameras if c.name in usable]
+                keep_idx.update(assessable_motion([c.frame for c in paired_all], camera_sequences(paired_all)))
+            if len(keep_idx) < 8:
+                ranked = sorted(range(len(by_idx)), key=lambda i: diffs[by_idx[i]], reverse=True)
+                for i in ranked:
+                    keep_idx.add(i)
+                    if len(keep_idx) >= 8:
+                        break
+            if len(keep_idx) < len(usable):
+                judge_usable = [usable[i] for i in sorted(keep_idx)]
+                skipped_unchanged = [n for n in usable if n not in set(judge_usable)]
+                left = anonymous_views({n: a.rgb_paths[n] for n in judge_usable}, Path(tmp), 'A_sel')
+                right = anonymous_views({n: b.rgb_paths[n] for n in judge_usable}, Path(tmp), 'B_sel')
         meta = {}
         if importance:
             from ..v5.p4_judge import camera_sequences
-            paired = [c for c in before.cameras if c.name in usable]
+            paired = [c for c in before.cameras if c.name in judge_usable]
             meta = dict(weights=importance, frames=[c.frame for c in paired],
                         sequences=camera_sequences(paired), flexible=bool(flexible))
         verdict = BlindABVerdict.model_validate(judge(left, right, meta))
@@ -189,8 +218,8 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
         if audit and (not reasons or (importance and (verdict.regression or verdict.winner in (candidate, 'tie')))):
             # Re-encode anonymous labels so the judge cannot infer the previous ordering.
             swapped = BlindABVerdict.model_validate(judge(
-                anonymous_views({n: b.rgb_paths[n] for n in usable}, Path(tmp), 'swapA'),
-                anonymous_views({n: a.rgb_paths[n] for n in usable}, Path(tmp), 'swapB'), meta,
+                anonymous_views({n: b.rgb_paths[n] for n in judge_usable}, Path(tmp), 'swapA'),
+                anonymous_views({n: a.rgb_paths[n] for n in judge_usable}, Path(tmp), 'swapB'), meta,
             ))
             write(wd / 'ab-swapped.json', swapped.model_dump())
             expected = 'B' if candidate == 'A' else 'A'
@@ -204,7 +233,8 @@ def _blind(before, after, judge, wd, *, audit=False, importance=None, camera_tra
                     or swapped.gain <= 0 or swapped.paired_losses()):
                 reasons.append('inconsistent_swap')
         write(wd / 'ab-decision.json', dict(
-            candidate=candidate, winner=verdict.winner, paired_views=usable,
+            candidate=candidate, winner=verdict.winner, paired_views=judge_usable,
+            **(dict(unchanged_views_skipped=skipped_unchanged) if skipped_unchanged else {}),
             **(dict(weights=importance, losses=verdict.paired_losses(),
                     margin_class='clear' if verdict.gain >= .05 else 'small' if verdict.gain >= .02 else 'uncertain')
                if importance else {}),

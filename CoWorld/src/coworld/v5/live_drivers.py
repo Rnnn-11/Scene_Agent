@@ -149,8 +149,8 @@ def check_input(stage, payload):
 
 
 _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
-_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera', 'p6_audit', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
-_AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
+_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
+_AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial', 'p6_audit', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
 
 
 def _effective_effort(stage: str, configured: str, *, judge: bool = False) -> str:

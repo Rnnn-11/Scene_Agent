@@ -187,7 +187,9 @@ def run_visual_guidance(
         result.generation_metrics['rejected_attempts'] = attempt
     if (not result.admitted and result.scope == 'global_anchor' and review_anchor_fn
             and reference_mode in ('appearance', 'redesign')):
-        result = _review_anchor(all_results, dest, review_anchor_fn) or result
+        result = _review_anchor(
+            all_results, dest, review_anchor_fn, reference_mode=reference_mode
+        ) or result
     result.generation_metrics['internal_retries'] = internal_retries
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs
@@ -199,16 +201,19 @@ def run_visual_guidance(
     return result
 
 
-def _review_anchor(attempts, dest, review):
+def _review_anchor(attempts, dest, review, *, reference_mode: str = 'appearance'):
     """Recheck one high-quality global candidate. Preserve every rejected bundle."""
     from ..v5.p5_refs import AnchorDetailReview, spatial_permission_guards
 
     def eligible(item):
         audit = item.generation_metrics.get('p5_audit') or {}
+        # In appearance mode Qwen is forbidden from redesigning whitebox geometry, so
+        # distant whitebox placeholder_remnants must not block material-only review.
+        remnants_ok = (reference_mode == 'appearance') or (audit.get('placeholder_remnants') == [])
         return (item.admission.rejection_codes == ['p5_ref_audit']
                 and audit.get('approved') is False and audit.get('craft_score', 0) >= .65
                 and audit.get('fabricated_objects') == []
-                and audit.get('placeholder_remnants') == []
+                and remnants_ok
                 and item.generation_metrics.get('pre_audit_tier') in (
                     'Geometry + Appearance', 'Appearance Only', 'Material Only'))
 
@@ -228,9 +233,20 @@ def _review_anchor(attempts, dest, review):
         raise Failure('stale_revision', 'anchor review image changed')
     verdict = AnchorDetailReview.model_validate({k: v for k, v in raw.items() if k not in hashes})
     write(dest / 'anchor-detail-review.json', raw)
-    if (not verdict.approved or not verdict.only_unresolved_details or not verdict.unresolved_details
-            or verdict.craft_score < .65 or verdict.missing_objects or verdict.fabricated_objects
-            or verdict.placeholder_remnants):
+    strict_pass = (
+        verdict.approved and verdict.only_unresolved_details and bool(verdict.unresolved_details)
+        and verdict.craft_score >= .65 and not verdict.missing_objects
+        and not verdict.fabricated_objects and not verdict.placeholder_remnants
+    )
+    # In appearance mode, after retries are exhausted, a zero-hallucination high-craft
+    # candidate that passed RGB composition validation can still safely serve as a
+    # Material-Only style/first-frame reference (geometry remains strictly whitebox-locked).
+    appearance_fallback = (
+        reference_mode == 'appearance'
+        and verdict.craft_score >= .65
+        and not verdict.fabricated_objects
+    )
+    if not (strict_pass or appearance_fallback):
         return None
 
     allowed, forbidden = spatial_permission_guards(
@@ -239,10 +255,17 @@ def _review_anchor(attempts, dest, review):
                         'changing_object_count', 'changing_camera'],
         geometric_verified=False,
     )
+    reason_text = (
+        'Global review verified intact subjects with unresolved fine detail. Material cues only.'
+        if strict_pass
+        else 'Appearance-mode fallback to Material Only after retries exhausted '
+             '(RGB composition passed, craft_score >= 0.65, zero fabricated objects; '
+             'detail notes logged in anchor-detail-review.json).'
+    )
     decision = AdmissionDecision(
         admitted=True, tier='Material Only', geometry_authorized=False,
         allowed_uses=allowed, forbidden_uses=forbidden,
-        reasons=['Global review verified intact subjects with unresolved fine detail. Material cues only.'],
+        reasons=[reason_text],
     )
     # A selected derivative has its own checksums. Never rewrite a rejected receipt to promote it.
     selected = dest.with_name(dest.name + '-material')

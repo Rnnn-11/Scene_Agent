@@ -136,7 +136,7 @@ def test_reviewed_first_frame_replays_without_overwriting_rejected_image(tmp_pat
     "kwargs",
     [
         {"fabricated": ["new tower"]},
-        {"placeholders": ["large slabs"]},
+        {"placeholders": ["large slabs"], "mode": "redesign"},
         {"scores": (0.64,)},
         {"scope": "hero_prototype"},
         {"scope": "region"},
@@ -152,19 +152,45 @@ def test_wrong_scope_or_hard_failure_never_enters_detail_review(tmp_path, kwargs
 @pytest.mark.parametrize(
     "verdict",
     [
-        {"approved": False},
+        {"approved": False, "mode_arg": "redesign"},
         {"craft_score": 0.6},
-        {"only_unresolved_details": False},
-        {"unresolved_details": []},
-        {"missing_objects": ["balcony"]},
+        {"only_unresolved_details": False, "mode_arg": "redesign"},
+        {"unresolved_details": [], "mode_arg": "redesign"},
+        {"missing_objects": ["balcony"], "mode_arg": "redesign"},
         {"fabricated_objects": ["new tree"]},
-        {"placeholder_remnants": ["slab"]},
+        {"placeholder_remnants": ["slab"], "mode_arg": "redesign"},
     ],
 )
 def test_no_promotion_if_structural_loss_or_uncertain_presence(tmp_path, verdict):
-    result, reviews = run(tmp_path, verdict=verdict)
+    v = dict(verdict)
+    mode = v.pop("mode_arg", "appearance")
+    result, reviews = run(tmp_path, verdict=v, mode=mode)
     assert not result.admitted and len(reviews) == 1
     assert not (tmp_path / "wide-material").exists()
+
+
+def test_appearance_mode_zero_hallucination_falls_back_to_material_only(tmp_path):
+    """In appearance mode (where Qwen cannot redesign whitebox geometry), a high-craft
+    zero-fabrication global anchor with distant whitebox remnants or small-prop notes
+    falls back cleanly to Material Only in a separate derivative folder."""
+    result, reviews = run(
+        tmp_path,
+        mode="appearance",
+        placeholders=["distant flat quay end through arch"],
+        verdict={
+            "approved": False,
+            "only_unresolved_details": False,
+            "craft_score": 0.78,
+            "missing_objects": ["small distant bicycle"],
+            "fabricated_objects": [],
+            "placeholder_remnants": ["distant flat quay end"],
+        },
+    )
+    assert len(reviews) == 1
+    assert result.admitted and result.tier == "Material Only"
+    assert not result.admission.geometry_authorized
+    assert Path(result.bundle_dir).name == "wide-material"
+    assert not read(tmp_path / "wide-repair-2/admission.json")["admitted"]
 
 
 def test_detail_review_cannot_upgrade_lighting_only(tmp_path, monkeypatch):

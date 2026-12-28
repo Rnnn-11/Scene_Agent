@@ -92,11 +92,72 @@ def test_auxiliary_effort_policy(monkeypatch):
         assert _effective_effort(st, 'high', judge=False) == 'medium'
         assert _effective_effort(st, 'medium', judge=False) == 'medium'
         assert _effective_effort(st, 'low', judge=False) == 'low'
-    for st in ('v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'):
+    for st in ('v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query', 'p6_audit'):
         assert _effective_effort(st, 'high', judge=False) == 'low'
         assert _effective_effort(st, 'medium', judge=False) == 'low'
         assert _effective_effort(st, 'low', judge=False) == 'low'
         assert _effective_effort(st, 'minimal', judge=False) == 'minimal'
+
+
+def test_blind_ab_prunes_unchanged_views_above_batch_size(tmp_path, monkeypatch):
+    """When >8 views are captured and only a few changed, _blind sends 1 focused batch
+    (all changed views + top-up to 8) instead of multiple batches of identical pairs."""
+    from coworld.backends.base import CameraSpec, CaptureBundle
+    from coworld.optimization.hero_refine import BlindABVerdict, _blind
+
+    monkeypatch.setattr('coworld.optimization.hero_refine.secrets.choice', lambda _: 'A')
+    cams = [
+        CameraSpec(name=f'v_{i:02d}', frame=1, position=[float(i), 2.0, 5.0], target=[0.0, 1.0, 0.0], fov=50.0)
+        for i in range(16)
+    ]
+    before_rgb, after_rgb = {}, {}
+    for i, c in enumerate(cams):
+        bp = tmp_path / f'b_{c.name}.png'
+        ap = tmp_path / f'a_{c.name}.png'
+        # Textured mid-bright image so verify_rendered_frame passes cleanly.
+        base = Image.new('RGB', (64, 48), (110, 120, 130))
+        for x in range(0, 64, 2):
+            for y in range(0, 48, 2):
+                base.putpixel((x, y), (90 + (x % 40), 100 + (y % 40), 115))
+        base.save(bp)
+        if i in (2, 7, 13):
+            mod = base.copy()
+            for x in range(16, 48):
+                for y in range(12, 36):
+                    mod.putpixel((x, y), (220, 80, 60))
+            mod.save(ap)
+        else:
+            base.save(ap)
+        before_rgb[c.name] = str(bp)
+        after_rgb[c.name] = str(ap)
+
+    before = CaptureBundle(
+        backend='blender', capture_mode='exterior', out_dir=str(tmp_path),
+        cameras=cams, rgb_paths=before_rgb, mask_paths={}, coverage={}, temporal={},
+    )
+    after = CaptureBundle(
+        backend='blender', capture_mode='exterior', out_dir=str(tmp_path),
+        cameras=cams, rgb_paths=after_rgb, mask_paths={}, coverage={}, temporal={},
+    )
+    seen_counts = []
+
+    def fake_judge(left, right, meta):
+        seen_counts.append(len(left))
+        winner = 'A' if len(seen_counts) == 1 else 'B'
+        return BlindABVerdict(
+            winner=winner, accepted=True, gain=0.14, geometry=0.9, material=0.92, spatial=0.9,
+            other_scores={'geometry': 0.76, 'material': 0.78, 'spatial': 0.76},
+        )
+
+    wd = tmp_path / 'ab'
+    wd.mkdir()
+    _, reasons = _blind(before, after, fake_judge, wd, audit=True)
+    assert not reasons
+    assert seen_counts == [8, 8]
+    dec = read(wd / 'ab-decision.json')
+    assert len(dec['paired_views']) == 8
+    assert {'v_02', 'v_07', 'v_13'} <= set(dec['paired_views'])
+    assert len(dec['unchanged_views_skipped']) == 8
 
     # Explicit env override applies but still never upgrades above configured effort.
     monkeypatch.setenv('COWORLD_AUX_EFFORT', 'medium')
