@@ -340,6 +340,7 @@ def test_occlusion_requires_target_and_no_other_warning(tmp_path):
         }
         for c in cams
     ]
+    results[0]["visible_ratio"] = 0.65
     results[1]["near_occluders"] = ["right"]
     results[2]["reasons"].append("open_mesh_parity:left")
     results[3]["status"] = "invalid"
@@ -347,6 +348,9 @@ def test_occlusion_requires_target_and_no_other_warning(tmp_path):
     assert checked(b, tmp_path, tmp_path, ir, [(c, "left") for c in cams]) == [
         (cams[0], "left")
     ]
+    # Heavily occluded close-ups (< 0.35 visibility) are still rejected.
+    results[0]["visible_ratio"] = 0.2
+    assert checked(b, tmp_path, tmp_path, ir, [(c, "left") for c in cams]) == []
 
 
 def test_count_gaps_drive_detail_and_shared_views():
