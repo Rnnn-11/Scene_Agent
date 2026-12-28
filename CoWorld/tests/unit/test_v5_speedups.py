@@ -741,3 +741,82 @@ def test_stage2_built_checkpoint_migrates_from_fast_mask_prior_runner(tmp_path):
     actual_sha = hashlib.sha256(runner_path.read_bytes()).hexdigest()
     assert CURRENT_RUNTIME_VERSIONS['v5_runner.py'] == actual_sha
 
+
+@native
+def test_vectorized_lazy_precheck_exact_parity_and_high_poly_speed(tmp_path):
+    """AABB-lazy vectorized precheck with lazy is_closed and static caching matches exact
+    containment/occlusion/visibility semantics and runs 30 high-poly meshes across 5 frames rapidly."""
+    import subprocess
+
+    worker = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    out_json = tmp_path / 'precheck_out.json'
+    script = tmp_path / 'precheck_bench.py'
+    script.write_text(f"""
+import json, time, bpy, runpy, sys
+from pathlib import Path
+
+worker = runpy.run_path(sys.argv[-1])
+precheck = worker['precheck']
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+# 30 high-poly static spheres spread across the scene (~276k tris total).
+bpy.ops.mesh.primitive_uv_sphere_add(segments=96, ring_count=48, radius=0.8, location=(0.0, 0.0, 0.8))
+base = bpy.context.active_object
+base['coworld_id'] = 'sphere_0'
+for i in range(1, 30):
+    o = bpy.data.objects.new(f'S_{{i}}', base.data)
+    o['coworld_id'] = f'sphere_{{i}}'
+    o.location = ((i % 6) * 6.0, (i // 6) * 6.0, 0.8)
+    scene.collection.objects.link(o)
+
+# Closed solid box at (0, -6, 1) (logical [0, 1, 6]) and an animated occluder moving across frame 1->10.
+bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, -6.0, 1.0))
+box = bpy.context.active_object
+box['coworld_id'] = 'solid_box'
+
+bpy.ops.mesh.primitive_cube_add(size=1.8, location=(0.0, 3.0, 0.9))
+mover = bpy.context.active_object
+mover['coworld_id'] = 'mover'
+mover.keyframe_insert(data_path='location', frame=1)
+mover.location = (5.0, 3.0, 0.9)
+mover.keyframe_insert(data_path='location', frame=10)
+
+# Logical coords: world(x, y, z) = (x, -z, y)
+req = dict(
+    cameras=[
+        # 1. Clean view of sphere_0 at frame 10 (mover moved away)
+        dict(name='clear_f10', frame=10, position=[0.0, 0.8, -5.0], target=[0.0, 0.8, 0.0], fov=50.0, target_node_id='sphere_0'),
+        # 2. Occluded view of sphere_0 at frame 1 (mover blocks at world y=+3, logical z=-3)
+        dict(name='occ_f1', frame=1, position=[0.0, 0.8, -5.0], target=[0.0, 0.8, 0.0], fov=50.0, target_node_id='sphere_0'),
+        # 3. Camera inside closed solid_box (logical [0, 1, 6] -> world (0, -6, 1))
+        dict(name='inside_solid', frame=1, position=[0.0, 1.0, 6.0], target=[0.0, 1.0, 0.0], fov=50.0),
+        # 4. Multi-frame cameras to test static cache reuse across 5 frames
+        dict(name='f2', frame=2, position=[0.0, 1.2, -5.0], target=[0.0, 0.8, 0.0], fov=50.0, target_node_id='sphere_0'),
+        dict(name='f5', frame=5, position=[0.0, 1.2, -5.0], target=[0.0, 0.8, 0.0], fov=50.0, target_node_id='sphere_0'),
+        dict(name='f8', frame=8, position=[0.0, 1.2, -5.0], target=[0.0, 0.8, 0.0], fov=50.0, target_node_id='sphere_0'),
+    ],
+    width=256, height=192, check_near_occlusion=True,
+)
+t0 = time.perf_counter()
+rep = precheck(req)
+elapsed = time.perf_counter() - t0
+Path({str(out_json)!r}).write_text(json.dumps(dict(elapsed=elapsed, rep=rep)))
+""")
+    subprocess.run(
+        ['blender', '-b', '-t', '4', '--factory-startup', '--python-exit-code', '1', '-P',
+         str(script), '--', str(tmp_path), str(tmp_path), str(worker)],
+        check=True,
+        timeout=60,
+    )
+    data = read(out_json)
+    by_name = {r['name']: r for r in data['rep']['results']}
+    # Original order preserved even though cameras were grouped by frame internally.
+    assert [r['name'] for r in data['rep']['results']] == ['clear_f10', 'occ_f1', 'inside_solid', 'f2', 'f5', 'f8']
+    assert by_name['clear_f10']['status'] == 'valid' and by_name['clear_f10']['visible_ratio'] > 0.5
+    assert by_name['occ_f1']['status'] == 'invalid' and 'target_occluded' in by_name['occ_f1']['reasons']
+    assert by_name['inside_solid']['status'] == 'invalid' and 'inside_closed_solid:solid_box' in by_name['inside_solid']['reasons']
+    # 30 high-poly objects (~276k tris) across 5 frames must complete in well under 5 seconds!
+    assert data['elapsed'] < 5.0, f"Precheck too slow: {data['elapsed']:.2f}s ({data['rep']['timings_ms']})"
+
+

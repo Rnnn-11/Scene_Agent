@@ -1108,45 +1108,113 @@ def _is_material_transparent(mat):
     return False
 
 
+def _tris_is_closed(tris_np) -> bool:
+    """Vectorized closed-manifold edge-count parity check (exact match to dict loop)."""
+    if tris_np is None or len(tris_np) == 0:
+        return False
+    e0 = tris_np[:, [0, 1]]
+    e1 = tris_np[:, [1, 2]]
+    e2 = tris_np[:, [2, 0]]
+    edges = np.concatenate((e0, e1, e2), axis=0)
+    lo = np.minimum(edges[:, 0], edges[:, 1]).astype(np.int64)
+    hi = np.maximum(edges[:, 0], edges[:, 1]).astype(np.int64)
+    stride = int(tris_np.max()) + 1
+    keys = lo * stride + hi
+    _, cnts = np.unique(keys, return_counts=True)
+    return bool(cnts.size) and bool(np.all((cnts >= 2) & ((cnts & 1) == 0)))
+
+
+def _ensure_precheck_closed(rec) -> bool:
+    val = rec.get('is_closed')
+    if val is None:
+        val = _tris_is_closed(rec.get('tris_np'))
+        rec['is_closed'] = val
+        rec.pop('tris_np', None)
+    return bool(val)
+
+
 def _mesh_eval_for_precheck(obj, graph):
     evaluated = obj.evaluated_get(graph)
     mesh = evaluated.to_mesh()
     try:
         mesh.calc_loop_triangles()
-        points = [evaluated.matrix_world @ v.co for v in mesh.vertices]
-        triangles = [tuple(t.vertices) for t in mesh.loop_triangles if t.area > 1e-12]
-        if not triangles:
+        n_verts = len(mesh.vertices)
+        n_lt = len(mesh.loop_triangles)
+        if n_verts == 0 or n_lt == 0:
             return None
-        tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
-        bounds = [(min(p[i] for p in points), max(p[i] for p in points)) for i in range(3)]
-        edge_counts = {}
-        for a, b, c in triangles:
-            for u, v in ((a, b), (b, c), (c, a)):
-                e = (u, v) if u < v else (v, u)
-                edge_counts[e] = edge_counts.get(e, 0) + 1
-        is_closed = bool(edge_counts) and all(cnt >= 2 and cnt % 2 == 0 for cnt in edge_counts.values())
+        areas = np.empty(n_lt, dtype=np.float64)
+        mesh.loop_triangles.foreach_get('area', areas)
+        valid_mask = areas > 1e-12
+        if not np.any(valid_mask):
+            return None
+        co = np.empty(n_verts * 3, dtype=np.float64)
+        mesh.vertices.foreach_get('co', co)
+        co = co.reshape((n_verts, 3))
+        mat_w = np.asarray(evaluated.matrix_world, dtype=np.float64)
+        pts_np = co @ mat_w[:3, :3].T + mat_w[:3, 3]
+        tri_idx = np.empty(n_lt * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get('vertices', tri_idx)
+        tris_np = tri_idx.reshape((n_lt, 3))[valid_mask]
+        tree = BVHTree.FromPolygons(pts_np.tolist(), tris_np.tolist(), all_triangles=True)
+        mn = pts_np.min(axis=0)
+        mx = pts_np.max(axis=0)
+        bounds = [
+            (float(mn[0]), float(mx[0])),
+            (float(mn[1]), float(mx[1])),
+            (float(mn[2]), float(mx[2])),
+        ]
         transparent = bool(obj.get('coworld_transparent')) or any(
             _is_material_transparent(slot.material) for slot in obj.material_slots
         )
         # Deterministic evenly spaced surface sample points (triangle centroids) for hollow/concave targets.
-        step = max(1, len(triangles) // 24)
-        sample_pts = []
-        for idx in range(0, len(triangles), step):
-            a, b, c = triangles[idx]
-            sample_pts.append((points[a] + points[b] + points[c]) / 3.0)
-            if len(sample_pts) >= 24:
-                break
+        n_valid = len(tris_np)
+        step = max(1, n_valid // 24)
+        sample_tris = tris_np[::step][:24]
+        centroids = (pts_np[sample_tris[:, 0]] + pts_np[sample_tris[:, 1]] + pts_np[sample_tris[:, 2]]) / 3.0
+        sample_pts = [Vector((float(c[0]), float(c[1]), float(c[2]))) for c in centroids]
         return dict(
             name=obj.name,
             nid=str(obj.get('coworld_id', '')),
             tree=tree,
             bounds=bounds,
-            is_closed=is_closed,
+            is_closed=None,
+            tris_np=tris_np,
             transparent=transparent,
             sample_pts=sample_pts,
+            empty=False,
         )
     finally:
         evaluated.to_mesh_clear()
+
+
+def _mesh_stub_for_precheck(obj, graph):
+    """Cheap conservative world-AABB stub; builds full BVH lazily only when a ray or probe intersects."""
+    evaluated = obj.evaluated_get(graph)
+    bb = getattr(evaluated, 'bound_box', None)
+    if not bb:
+        return _mesh_eval_for_precheck(obj, graph)
+    mw = evaluated.matrix_world
+    corners = [mw @ Vector(c) for c in bb]
+    bounds = [
+        (min(p[0] for p in corners), max(p[0] for p in corners)),
+        (min(p[1] for p in corners), max(p[1] for p in corners)),
+        (min(p[2] for p in corners), max(p[2] for p in corners)),
+    ]
+    transparent = bool(obj.get('coworld_transparent')) or any(
+        _is_material_transparent(slot.material) for slot in obj.material_slots
+    )
+    return dict(
+        obj=obj,
+        name=obj.name,
+        nid=str(obj.get('coworld_id', '')),
+        tree=None,
+        bounds=bounds,
+        is_closed=None,
+        tris_np=None,
+        transparent=transparent,
+        sample_pts=None,
+        empty=False,
+    )
 
 
 def _ray_parity(tree, origin, direction):
@@ -1233,7 +1301,7 @@ def _ray_hits_aabb(ox, oy, oz, ix, iy, iz, max_d, bounds, eps=1e-4):
 
 
 def precheck(req):
-    """Pure-script deterministic camera precheck reusing per-frame depsgraph & BVHTrees."""
+    """Pure-script deterministic camera precheck with AABB-lazy BVH, lazy closedness, and static caching."""
     t_total = time.perf_counter()
     scene = bpy.context.scene
     cameras_req = req.get('cameras', [])
@@ -1242,270 +1310,322 @@ def precheck(req):
     aspect = max(1e-3, width / float(max(1, height)))
 
     meshes_by_id = groups()
+    dynamic_objs = {
+        obj.name: _is_dynamic_object(obj)
+        for objs in meshes_by_id.values()
+        for obj in objs
+    }
     tracks = {obj['track']: obj for obj in scene.objects if obj.type == 'CAMERA' and 'track' in obj}
-    frame_cache = {}
+    static_cache = {}
     eval_ms = 0.0
     bvh_ms = 0.0
     per_cam_ms = []
-    results = []
+    results = [None] * len(cameras_req)
 
-    for cam in cameras_req:
+    # Group cameras by (frame, subframe) so depsgraph stays valid during lazy BVH builds
+    # and static meshes are evaluated at most once across all frames.
+    by_fkey = {}
+    for orig_idx, cam in enumerate(cameras_req):
         frame = int(cam.get('frame', 1))
         subframe = float(cam.get('subframe', 0.0) or 0.0)
         fkey = (frame, round(subframe, 4))
-        if fkey not in frame_cache:
-            t0 = time.perf_counter()
-            if subframe > 0.0:
-                scene.frame_set(frame, subframe=subframe)
-            else:
-                scene.frame_set(frame)
-            graph = bpy.context.evaluated_depsgraph_get()
-            eval_ms += (time.perf_counter() - t0) * 1000.0
-            t1 = time.perf_counter()
-            entries = []
-            by_nid = {}
-            for nid, objs in sorted(meshes_by_id.items()):
-                for obj in objs:
-                    rec = _mesh_eval_for_precheck(obj, graph)
-                    if rec is not None:
-                        entries.append(rec)
-                        by_nid.setdefault(nid, []).append(rec)
-            bvh_ms += (time.perf_counter() - t1) * 1000.0
-            frame_cache[fkey] = (entries, by_nid)
-        entries, by_nid = frame_cache[fkey]
+        by_fkey.setdefault(fkey, []).append((orig_idx, cam))
 
-        tc0 = time.perf_counter()
-        formal = bool(cam.get('formal')) or cam.get('track') is not None
-        clip_start = float(cam.get('clip_start', req.get('clip_start', 0.10)))
-        if cam.get('track') is not None and cam['track'] in tracks:
-            cobj = tracks[cam['track']]
-            if subframe > 0.0:
-                scene.frame_set(frame, subframe=subframe)
-            else:
-                scene.frame_set(frame)
-            pos_w = cobj.matrix_world.translation.copy()
-            forward = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
-            up_v = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 1.0, 0.0))).normalized()
-            right_v = forward.cross(up_v).normalized()
-            fov_rad = float(cobj.data.angle)
-            clip_start = float(getattr(cobj.data, 'clip_start', clip_start))
+    def ensure_bvh(rec, graph):
+        nonlocal bvh_ms
+        if rec.get('empty'):
+            return None
+        tree = rec.get('tree')
+        if tree is not None:
+            return tree
+        tb0 = time.perf_counter()
+        built = _mesh_eval_for_precheck(rec['obj'], graph)
+        bvh_ms += (time.perf_counter() - tb0) * 1000.0
+        if built is None:
+            rec['empty'] = True
+            return None
+        rec.update(built)
+        return rec['tree']
+
+    for (frame, subframe), group_cams in by_fkey.items():
+        t0 = time.perf_counter()
+        if subframe > 0.0:
+            scene.frame_set(frame, subframe=subframe)
         else:
-            pos_w = world(cam['position'])
-            tgt_w = world(cam['target'])
-            diff = tgt_w - pos_w
-            if diff.length < 1e-6:
-                diff = Vector((0.0, 1.0, 0.0))
-            forward = diff.normalized()
-            quat = diff.to_track_quat('-Z', 'Y')
-            right_v = (quat @ Vector((1.0, 0.0, 0.0))).normalized()
-            up_v = (quat @ Vector((0.0, 1.0, 0.0))).normalized()
-            fov_rad = math.radians(float(cam.get('fov', 50.0)))
+            scene.frame_set(frame)
+        graph = bpy.context.evaluated_depsgraph_get()
+        eval_ms += (time.perf_counter() - t0) * 1000.0
 
-        reasons = []
-        uncertain_reasons = []
+        t1 = time.perf_counter()
+        entries = []
+        by_nid = {}
+        for nid, objs in sorted(meshes_by_id.items()):
+            for obj in objs:
+                if not dynamic_objs[obj.name]:
+                    rec = static_cache.get(obj.name)
+                    if rec is None:
+                        rec = _mesh_stub_for_precheck(obj, graph)
+                        if rec is not None:
+                            static_cache[obj.name] = rec
+                else:
+                    rec = _mesh_stub_for_precheck(obj, graph)
+                if rec is not None and not rec.get('empty'):
+                    entries.append(rec)
+                    by_nid.setdefault(nid, []).append(rec)
+        bvh_ms += (time.perf_counter() - t1) * 1000.0
 
-        # 1. Multi-direction ray parity containment check (closed solids vs open/conflicting meshes).
-        ox, oy, oz = pos_w.x, pos_w.y, pos_w.z
-        nearest_dist = math.inf
-        nearest_sq = math.inf
-        for rec in entries:
-            if _point_aabb_dist_sq(pos_w, rec['bounds']) < nearest_sq:
-                hit = rec['tree'].find_nearest(pos_w)
-                if hit[0] is not None and float(hit[3]) < nearest_dist:
-                    nearest_dist = float(hit[3])
-                    nearest_sq = nearest_dist * nearest_dist
-            if not _in_bbox(pos_w, rec['bounds']):
-                continue
-            parities = [_ray_parity(rec['tree'], pos_w, d) for d in PARITY_DIRS]
-            valid_p = [p for p in parities if p is not None]
-            odd_count = sum(1 for p in valid_p if p)
-            if rec['is_closed']:
-                if valid_p and odd_count == len(valid_p):
-                    reasons.append('inside_closed_solid:' + rec['nid'])
-                elif 0 < odd_count < len(valid_p):
-                    uncertain_reasons.append('parity_conflict:' + rec['nid'])
-            elif odd_count > 0:
-                uncertain_reasons.append('open_mesh_parity:' + rec['nid'])
+        for orig_idx, cam in group_cams:
+            tc0 = time.perf_counter()
+            formal = bool(cam.get('formal')) or cam.get('track') is not None
+            clip_start = float(cam.get('clip_start', req.get('clip_start', 0.10)))
+            if cam.get('track') is not None and cam['track'] in tracks:
+                cobj = tracks[cam['track']]
+                pos_w = cobj.matrix_world.translation.copy()
+                forward = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
+                up_v = (cobj.matrix_world.to_quaternion() @ Vector((0.0, 1.0, 0.0))).normalized()
+                right_v = forward.cross(up_v).normalized()
+                fov_rad = float(cobj.data.angle)
+                clip_start = float(getattr(cobj.data, 'clip_start', clip_start))
+            else:
+                pos_w = world(cam['position'])
+                tgt_w = world(cam['target'])
+                diff = tgt_w - pos_w
+                if diff.length < 1e-6:
+                    diff = Vector((0.0, 1.0, 0.0))
+                forward = diff.normalized()
+                quat = diff.to_track_quat('-Z', 'Y')
+                right_v = (quat @ Vector((1.0, 0.0, 0.0))).normalized()
+                up_v = (quat @ Vector((0.0, 1.0, 0.0))).normalized()
+                fov_rad = math.radians(float(cam.get('fov', 50.0)))
 
-        # 2. Adaptive near-plane & 4 frustum-corner penetration check (uses actual clip_start, not rigid 0.35m).
-        half_w = math.tan(fov_rad * 0.5) * clip_start
-        half_h = half_w / aspect
-        corner_rays = [
-            (forward * clip_start + right_v * sx * half_w + up_v * sy * half_h)
-            for sx in (-1.0, 1.0)
-            for sy in (-1.0, 1.0)
-        ]
-        near_penetration = False
-        if math.isfinite(nearest_dist) and nearest_dist < clip_start * 0.9:
-            near_penetration = True
-            reasons.append('near_clip_penetration')
-        else:
-            for vec in corner_rays:
-                d_len = vec.length
-                d_dir = vec.normalized()
-                ix, iy, iz = _inv_ray(d_dir)
-                d_lim = d_len * 1.05
-                for rec in entries:
-                    if rec['transparent'] or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, d_lim, rec['bounds']):
-                        continue
-                    hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, d_dir, d_lim)
-                    if hloc is not None and hdist < d_len:
-                        near_penetration = True
-                        reasons.append('near_plane_corner_clipped:' + rec['nid'])
-                        break
-                if near_penetration:
+            reasons = []
+            uncertain_reasons = []
+
+            # 1. Multi-direction ray parity containment check & nearest surface distance.
+            # Sort by AABB lower-bound distance so distant objects are pruned without BVH builds.
+            ox, oy, oz = pos_w.x, pos_w.y, pos_w.z
+            nearest_dist = math.inf
+            nearest_sq = math.inf
+            ordered_entries = sorted(
+                ((_point_aabb_dist_sq(pos_w, rec['bounds']), idx, rec) for idx, rec in enumerate(entries)),
+                key=lambda item: (item[0], item[1]),
+            )
+            for d2_lb, _, rec in ordered_entries:
+                if rec.get('empty'):
+                    continue
+                if d2_lb > 1e-7 and d2_lb >= nearest_sq:
                     break
+                tree = ensure_bvh(rec, graph)
+                if tree is None:
+                    continue
+                if _point_aabb_dist_sq(pos_w, rec['bounds']) < nearest_sq:
+                    hit = tree.find_nearest(pos_w)
+                    if hit[0] is not None and float(hit[3]) < nearest_dist:
+                        nearest_dist = float(hit[3])
+                        nearest_sq = nearest_dist * nearest_dist
+                if not _in_bbox(pos_w, rec['bounds']):
+                    continue
+                parities = [_ray_parity(tree, pos_w, d) for d in PARITY_DIRS]
+                valid_p = [p for p in parities if p is not None]
+                odd_count = sum(1 for p in valid_p if p)
+                if _ensure_precheck_closed(rec):
+                    if valid_p and odd_count == len(valid_p):
+                        reasons.append('inside_closed_solid:' + rec['nid'])
+                    elif 0 < odd_count < len(valid_p):
+                        uncertain_reasons.append('parity_conflict:' + rec['nid'])
+                elif odd_count > 0:
+                    uncertain_reasons.append('open_mesh_parity:' + rec['nid'])
 
-        # 3. Multi-point visible surface check for target_node_id (supports hollow/concave targets & transparent occluders).
-        target_nid = cam.get('target_node_id')
-        in_frustum_ratio = None
-        visible_ratio = None
-        transparent_ratio = None
-        projected_px = None
-        if target_nid and target_nid in by_nid:
-            target_recs = by_nid[target_nid]
-            sample_pts = [pt for rec in target_recs for pt in rec['sample_pts']]
-            if sample_pts:
-                in_frustum = 0
-                visible = 0
-                trans_hits = 0
-                xs, ys = [], []
+            # 2. Adaptive near-plane & 4 frustum-corner penetration check (uses actual clip_start, not rigid 0.35m).
+            half_w = math.tan(fov_rad * 0.5) * clip_start
+            half_h = half_w / aspect
+            corner_rays = [
+                (forward * clip_start + right_v * sx * half_w + up_v * sy * half_h)
+                for sx in (-1.0, 1.0)
+                for sy in (-1.0, 1.0)
+            ]
+            near_penetration = False
+            if math.isfinite(nearest_dist) and nearest_dist < clip_start * 0.9:
+                near_penetration = True
+                reasons.append('near_clip_penetration')
+            else:
+                for vec in corner_rays:
+                    d_len = vec.length
+                    d_dir = vec.normalized()
+                    ix, iy, iz = _inv_ray(d_dir)
+                    d_lim = d_len * 1.05
+                    for rec in entries:
+                        if rec['transparent'] or rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, d_lim, rec['bounds']):
+                            continue
+                        tree = ensure_bvh(rec, graph)
+                        if tree is None:
+                            continue
+                        hloc, _, _, hdist = tree.ray_cast(pos_w, d_dir, d_lim)
+                        if hloc is not None and hdist < d_len:
+                            near_penetration = True
+                            reasons.append('near_plane_corner_clipped:' + rec['nid'])
+                            break
+                    if near_penetration:
+                        break
+
+            # 3. Multi-point visible surface check for target_node_id (supports hollow/concave targets & transparent occluders).
+            target_nid = cam.get('target_node_id')
+            in_frustum_ratio = None
+            visible_ratio = None
+            transparent_ratio = None
+            projected_px = None
+            if target_nid and target_nid in by_nid:
+                target_recs = [rec for rec in by_nid[target_nid] if ensure_bvh(rec, graph) is not None]
+                sample_pts = [pt for rec in target_recs for pt in (rec['sample_pts'] or ())]
+                if sample_pts:
+                    in_frustum = 0
+                    visible = 0
+                    trans_hits = 0
+                    xs, ys = [], []
+                    tan_half_x = math.tan(fov_rad * 0.5)
+                    tan_half_y = tan_half_x / aspect
+                    for pt in sample_pts:
+                        rel = pt - pos_w
+                        z = rel.dot(forward)
+                        if z <= clip_start:
+                            continue
+                        x_ndc = rel.dot(right_v) / (z * tan_half_x)
+                        y_ndc = rel.dot(up_v) / (z * tan_half_y)
+                        if abs(x_ndc) <= 1.0 and abs(y_ndc) <= 1.0:
+                            in_frustum += 1
+                            xs.append((x_ndc * 0.5 + 0.5) * width)
+                            ys.append((y_ndc * 0.5 + 0.5) * height)
+                            dist_pt = rel.length
+                            rdir = rel / dist_pt
+                            ix, iy, iz = _inv_ray(rdir)
+                            best_d = dist_pt + 0.02
+                            best_rec = None
+                            for rec in entries:
+                                if rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                                    continue
+                                tree = ensure_bvh(rec, graph)
+                                if tree is None:
+                                    continue
+                                hloc, _, _, hdist = tree.ray_cast(pos_w, rdir, best_d)
+                                if hloc is not None and hdist < best_d:
+                                    best_d = hdist
+                                    best_rec = rec
+                            if best_rec is None or best_rec['nid'] == target_nid:
+                                visible += 1
+                            elif best_rec['transparent']:
+                                trans_hits += 1
+                    total_pts = float(len(sample_pts))
+                    # Also cast a 3x3 screen-space frustum ray grid so close-ups of large flat faces
+                    # (whose triangle centroids lie outside the narrow frustum) are detected accurately.
+                    for sy_ndc in (-0.35, 0.0, 0.35):
+                        for sx_ndc in (-0.35, 0.0, 0.35):
+                            rdir = (
+                                forward
+                                + right_v * (sx_ndc * tan_half_x)
+                                + up_v * (sy_ndc * tan_half_y)
+                            ).normalized()
+                            ix, iy, iz = _inv_ray(rdir)
+                            best_d = math.inf
+                            best_rec = None
+                            for rec in entries:
+                                if rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                                    continue
+                                tree = ensure_bvh(rec, graph)
+                                if tree is None:
+                                    continue
+                                hloc, _, _, hdist = (
+                                    tree.ray_cast(pos_w, rdir, best_d)
+                                    if math.isfinite(best_d)
+                                    else tree.ray_cast(pos_w, rdir)
+                                )
+                                if hloc is not None and hdist > clip_start and hdist < best_d:
+                                    best_d = hdist
+                                    best_rec = rec
+                            if best_rec is not None and best_rec['nid'] == target_nid:
+                                in_frustum += 1
+                                visible += 1
+                                total_pts += 1.0
+                                xs.append((sx_ndc * 0.5 + 0.5) * width)
+                                ys.append((sy_ndc * 0.5 + 0.5) * height)
+                            elif best_rec is not None and best_rec['transparent']:
+                                # Check if target sits behind this transparent occluder along the same screen ray.
+                                for trec in target_recs:
+                                    thit, _, _, tdist = trec['tree'].ray_cast(pos_w, rdir)
+                                    if thit is not None and tdist > best_d:
+                                        in_frustum += 1
+                                        trans_hits += 1
+                                        total_pts += 1.0
+                                        break
+                    in_frustum_ratio = round(in_frustum / total_pts, 4)
+                    visible_ratio = round(visible / total_pts, 4)
+                    transparent_ratio = round(trans_hits / total_pts, 4)
+                    if xs and ys:
+                        projected_px = [round(max(xs) - min(xs), 2), round(max(ys) - min(ys), 2)]
+                    else:
+                        projected_px = [0.0, 0.0]
+                    if in_frustum == 0:
+                        reasons.append('target_out_of_frustum')
+                    elif visible == 0 and trans_hits > 0:
+                        uncertain_reasons.append('transparent_occluder')
+                    elif visible == 0:
+                        reasons.append('target_occluded')
+
+            # 4. Near-field foreground occlusion probe for authored/formal cameras (detects posts/parapets blocking the lens).
+            near_occlusion_ratio = None
+            near_occluders = []
+            foreground_occlusion_warning = False
+            if (formal and target_nid is None) or req.get('check_near_occlusion'):
                 tan_half_x = math.tan(fov_rad * 0.5)
                 tan_half_y = tan_half_x / aspect
-                for pt in sample_pts:
-                    rel = pt - pos_w
-                    z = rel.dot(forward)
-                    if z <= clip_start:
-                        continue
-                    x_ndc = rel.dot(right_v) / (z * tan_half_x)
-                    y_ndc = rel.dot(up_v) / (z * tan_half_y)
-                    if abs(x_ndc) <= 1.0 and abs(y_ndc) <= 1.0:
-                        in_frustum += 1
-                        xs.append((x_ndc * 0.5 + 0.5) * width)
-                        ys.append((y_ndc * 0.5 + 0.5) * height)
-                        dist_pt = rel.length
-                        rdir = rel / dist_pt
-                        ix, iy, iz = _inv_ray(rdir)
-                        best_d = dist_pt + 0.02
-                        best_rec = None
-                        for rec in entries:
-                            if not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
-                                continue
-                            hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, best_d)
-                            if hloc is not None and hdist < best_d:
-                                best_d = hdist
-                                best_rec = rec
-                        if best_rec is None or best_rec['nid'] == target_nid:
-                            visible += 1
-                        elif best_rec['transparent']:
-                            trans_hits += 1
-                total_pts = float(len(sample_pts))
-                # Also cast a 3x3 screen-space frustum ray grid so close-ups of large flat faces
-                # (whose triangle centroids lie outside the narrow frustum) are detected accurately.
-                for sy_ndc in (-0.35, 0.0, 0.35):
-                    for sx_ndc in (-0.35, 0.0, 0.35):
+                near_thresh = float(req.get('near_occlusion_dist_m', 0.65 if req.get('interior') else 1.8))
+                cam_floor_y = logical(pos_w).y - 1.2
+                occ_counts = {}
+                near_hits = 0
+                grid = (-0.70, -0.35, 0.0, 0.35, 0.70)
+                for sy_ndc in grid:
+                    for sx_ndc in grid:
                         rdir = (
                             forward
                             + right_v * (sx_ndc * tan_half_x)
                             + up_v * (sy_ndc * tan_half_y)
                         ).normalized()
                         ix, iy, iz = _inv_ray(rdir)
-                        best_d = math.inf
+                        best_d = near_thresh
                         best_rec = None
+                        best_hit = None
                         for rec in entries:
-                            if not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                            if rec['transparent'] or rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
                                 continue
-                            hloc, _, _, hdist = (
-                                rec['tree'].ray_cast(pos_w, rdir, best_d)
-                                if math.isfinite(best_d)
-                                else rec['tree'].ray_cast(pos_w, rdir)
-                            )
+                            tree = ensure_bvh(rec, graph)
+                            if tree is None:
+                                continue
+                            hloc, _, _, hdist = tree.ray_cast(pos_w, rdir, best_d)
                             if hloc is not None and hdist > clip_start and hdist < best_d:
                                 best_d = hdist
                                 best_rec = rec
-                        if best_rec is not None and best_rec['nid'] == target_nid:
-                            in_frustum += 1
-                            visible += 1
-                            total_pts += 1.0
-                            xs.append((sx_ndc * 0.5 + 0.5) * width)
-                            ys.append((sy_ndc * 0.5 + 0.5) * height)
-                        elif best_rec is not None and best_rec['transparent']:
-                            # Check if target sits behind this transparent occluder along the same screen ray.
-                            for trec in target_recs:
-                                thit, _, _, tdist = trec['tree'].ray_cast(pos_w, rdir)
-                                if thit is not None and tdist > best_d:
-                                    in_frustum += 1
-                                    trans_hits += 1
-                                    total_pts += 1.0
-                                    break
-                in_frustum_ratio = round(in_frustum / total_pts, 4)
-                visible_ratio = round(visible / total_pts, 4)
-                transparent_ratio = round(trans_hits / total_pts, 4)
-                if xs and ys:
-                    projected_px = [round(max(xs) - min(xs), 2), round(max(ys) - min(ys), 2)]
-                else:
-                    projected_px = [0.0, 0.0]
-                if in_frustum == 0:
-                    reasons.append('target_out_of_frustum')
-                elif visible == 0 and trans_hits > 0:
-                    uncertain_reasons.append('transparent_occluder')
-                elif visible == 0:
-                    reasons.append('target_occluded')
+                                best_hit = hloc
+                        if best_rec is not None and best_hit is not None and logical(best_hit).y > cam_floor_y:
+                            near_hits += 1
+                            occ_counts[best_rec['nid']] = occ_counts.get(best_rec['nid'], 0) + 1
+                near_occlusion_ratio = round(near_hits / float(len(grid) * len(grid)), 4)
+                near_occluders = [
+                    k for k, _ in sorted(occ_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+                ]
+                if near_occlusion_ratio >= 0.32 and near_occluders:
+                    foreground_occlusion_warning = True
+                    uncertain_reasons.append(
+                        f'foreground_near_occlusion:{near_occluders[0]}({near_occlusion_ratio:.2f})'
+                    )
 
-        # 4. Near-field foreground occlusion probe for authored/formal cameras (detects posts/parapets blocking the lens).
-        near_occlusion_ratio = None
-        near_occluders = []
-        foreground_occlusion_warning = False
-        if (formal and target_nid is None) or req.get('check_near_occlusion'):
-            tan_half_x = math.tan(fov_rad * 0.5)
-            tan_half_y = tan_half_x / aspect
-            near_thresh = float(req.get('near_occlusion_dist_m', 0.65 if req.get('interior') else 1.8))
-            cam_floor_y = logical(pos_w).y - 1.2
-            occ_counts = {}
-            near_hits = 0
-            grid = (-0.70, -0.35, 0.0, 0.35, 0.70)
-            for sy_ndc in grid:
-                for sx_ndc in grid:
-                    rdir = (
-                        forward
-                        + right_v * (sx_ndc * tan_half_x)
-                        + up_v * (sy_ndc * tan_half_y)
-                    ).normalized()
-                    ix, iy, iz = _inv_ray(rdir)
-                    best_d = near_thresh
-                    best_rec = None
-                    best_hit = None
-                    for rec in entries:
-                        if rec['transparent'] or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
-                            continue
-                        hloc, _, _, hdist = rec['tree'].ray_cast(pos_w, rdir, best_d)
-                        if hloc is not None and hdist > clip_start and hdist < best_d:
-                            best_d = hdist
-                            best_rec = rec
-                            best_hit = hloc
-                    if best_rec is not None and best_hit is not None and logical(best_hit).y > cam_floor_y:
-                        near_hits += 1
-                        occ_counts[best_rec['nid']] = occ_counts.get(best_rec['nid'], 0) + 1
-            near_occlusion_ratio = round(near_hits / float(len(grid) * len(grid)), 4)
-            near_occluders = [
-                k for k, _ in sorted(occ_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
-            ]
-            if near_occlusion_ratio >= 0.32 and near_occluders:
-                foreground_occlusion_warning = True
-                uncertain_reasons.append(
-                    f'foreground_near_occlusion:{near_occluders[0]}({near_occlusion_ratio:.2f})'
-                )
+            if reasons:
+                status = 'invalid'
+            elif uncertain_reasons:
+                status = 'uncertain'
+            else:
+                status = 'valid'
 
-        if reasons:
-            status = 'invalid'
-        elif uncertain_reasons:
-            status = 'uncertain'
-        else:
-            status = 'valid'
-
-        per_cam_ms.append((time.perf_counter() - tc0) * 1000.0)
-        results.append(
-            dict(
+            per_cam_ms.append((time.perf_counter() - tc0) * 1000.0)
+            results[orig_idx] = dict(
                 name=cam['name'],
                 frame=frame,
                 formal=formal,
@@ -1524,7 +1644,6 @@ def precheck(req):
                 near_occluders=near_occluders,
                 foreground_occlusion_warning=foreground_occlusion_warning,
             )
-        )
 
     return dict(
         results=results,
