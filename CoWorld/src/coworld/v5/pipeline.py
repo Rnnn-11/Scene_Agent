@@ -1113,11 +1113,23 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             except Exception:
                 cfg_schema_compatible = False
             current = digest(canonical([prompt, cfg.model_dump(), runtime]))
+            # Pure semantic-preserving precheck speedup (_PRE_FAST_PRECHECK_V5_RUNNER_SHA -> current)
+            # leaves build, validate, capture and precheck semantics identical, so pre-delivery
+            # Stage 3 checkpoints (blocked on multi-frame trajectory precheck timeout) may advance.
+            _PRE_DELIVERY_PURE_SPEEDUP_MANIFESTS = (
+                {'v5_runner.py': _PRE_FAST_PRECHECK_V5_RUNNER_SHA},
+            )
+            stage_migratable = (
+                (
+                    state.current_stage in ('stage1_plan', 'stage2_coarse')
+                    and 'stage2_coarse' not in state.completed_stages
+                )
+                or state.current_stage == 'stage3_anchor'
+            )
             if (
                 state.fingerprint != current
                 and resume
-                and state.current_stage in ('stage1_plan', 'stage2_coarse')
-                and 'stage2_coarse' not in state.completed_stages
+                and stage_migratable
                 and not state.deliverable
                 and stored == prompt
                 and cfg_schema_compatible
@@ -1125,21 +1137,28 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             ):
                 # Unbuilt Stage 2 checkpoints matching complete known prior runtime manifests
                 # (and/or legacy V5Config schemas with only new default fields added) can advance.
-                # Already-built Stage 2 checkpoints (blocked before Stage 3, e.g. at S6 material
-                # preview or Stage 2 coarse capture) may advance ONLY from prior runner manifests
+                # Already-built Stage 2 checkpoints may advance ONLY from prior runner manifests
                 # where build, validate, and precheck semantics are unchanged.
+                # Stage 3 checkpoints may advance ONLY from _PRE_DELIVERY_PURE_SPEEDUP_MANIFESTS.
                 _BUILT_STAGE2_ALLOWED_MANIFESTS = (
                     {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA},
                     {'v5_runner.py': _FAST_MASK_PRIOR_V5_RUNNER_SHA},
                     {'v5_runner.py': _PRE_FAST_PRECHECK_V5_RUNNER_SHA},
                 )
+                in_stage3 = state.current_stage == 'stage3_anchor'
                 matched_prior = False
                 for cfg_candidate in (stored_cfg_raw, cfg.model_dump()):
-                    if not state.workspace and state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime])):
+                    if (
+                        not in_stage3
+                        and not state.workspace
+                        and state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime]))
+                    ):
                         matched_prior = True
                         break
                     for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
-                        if state.workspace and prior_manifest not in _BUILT_STAGE2_ALLOWED_MANIFESTS:
+                        if in_stage3 and prior_manifest not in _PRE_DELIVERY_PURE_SPEEDUP_MANIFESTS:
+                            continue
+                        if not in_stage3 and state.workspace and prior_manifest not in _BUILT_STAGE2_ALLOWED_MANIFESTS:
                             continue
                         old_files = files.copy()
                         old_files.update(prior_manifest)

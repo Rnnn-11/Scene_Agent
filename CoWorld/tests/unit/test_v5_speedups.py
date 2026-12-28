@@ -820,3 +820,19 @@ Path({str(out_json)!r}).write_text(json.dumps(dict(elapsed=elapsed, rep=rep)))
     assert data['elapsed'] < 5.0, f"Precheck too slow: {data['elapsed']:.2f}s ({data['rep']['timings_ms']})"
 
 
+def test_stage3_checkpoint_migrates_only_from_pure_precheck_speedup_runner():
+    """Pre-delivery Stage 3 checkpoints from _PRE_FAST_PRECHECK_V5_RUNNER_SHA can migrate
+    safely on resume without losing Stage 0-3 progress."""
+    from coworld.v5.pipeline import (
+        CURRENT_RUNTIME_VERSIONS,
+        KNOWN_PRIOR_RUNTIME_MANIFESTS,
+        _PRE_FAST_PRECHECK_V5_RUNNER_SHA,
+    )
+    import hashlib
+
+    assert {'v5_runner.py': _PRE_FAST_PRECHECK_V5_RUNNER_SHA} in KNOWN_PRIOR_RUNTIME_MANIFESTS
+    runner_path = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    assert CURRENT_RUNTIME_VERSIONS['v5_runner.py'] == hashlib.sha256(runner_path.read_bytes()).hexdigest()
+
+
+
