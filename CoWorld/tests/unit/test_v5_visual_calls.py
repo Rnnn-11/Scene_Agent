@@ -128,6 +128,40 @@ def test_recover_429_rate_limit_in_fresh_slot(tmp_path, monkeypatch):
     assert (calls[0] / 'invocation.json').is_file() and not (calls[0] / 'receipt.json').exists()
 
 
+def test_resume_past_exhausted_retry3_429_into_retry4(tmp_path, monkeypatch):
+    a, b = images(tmp_path, 1, 12), images(tmp_path, 1, 22)
+    calls = []
+
+    def fail_429(log):
+        write(log / 'pending.json', {'key': 'x'})
+        write(log / 'invocation.json', {'key': 'x', 'status': 'failed', 'exit': 1})
+        (log / 'events.jsonl').write_text(
+            json.dumps({'type': 'turn.failed', 'reason': 'exceeded retry limit, last status: 429 Too Many Requests'})
+        )
+
+    def invoke(self, stage, root, log, payload, **kwargs):
+        calls.append(log)
+        if len(calls) <= 4:
+            fail_429(log)
+            raise Failure('blocked_live', '429')
+        return {'winner': 'A', 'accepted': False, 'gain': 0.0}
+
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke)
+    verdict = drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert not verdict.accepted and verdict.winner == 'A'
+    assert len(calls) == 5
+    assert [p.name for p in calls[1:]] == ['stream-retry', 'retry-2', 'retry-3', 'retry-4']
+    # On a subsequent resume, all 4 prior failed 429 slots are skipped straight to retry-4.
+    resumed = []
+    def invoke_resume(self, stage, root, log, payload, **kwargs):
+        resumed.append(log)
+        return {'winner': 'A', 'accepted': False, 'gain': 0.0}
+    monkeypatch.setattr(CodexAgent, 'invoke', invoke_resume)
+    verdict2 = drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert not verdict2.accepted and verdict2.winner == 'A'
+    assert resumed == [calls[0] / 'retry-4']
+
+
 def test_final_sheets_preserve_every_view(tmp_path, monkeypatch):
     views = images(tmp_path, 35, 11)
 

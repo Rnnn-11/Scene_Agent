@@ -301,7 +301,11 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     print('Replaying', log)
                 else:
                     payload = check_input(stage, payload)
-                    slots = (log, log / 'stream-retry', log / 'retry-2', log / 'retry-3')
+                    slots = (
+                        log,
+                        log / 'stream-retry',
+                        *(log / f'retry-{n}' for n in range(2, 10)),
+                    )
                     for idx, dest in enumerate(slots):
                         if idx < len(slots) - 1 and disconnected(dest):
                             if idx == 0 or transient_rate_limit_or_5xx(dest):
