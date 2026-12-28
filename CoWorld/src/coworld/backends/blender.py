@@ -348,7 +348,13 @@ class BlenderNativeBackend:
                 message = json.dumps([action, request], allow_nan=False).encode() + b'\n'
                 proc.stdin.write(message)
                 proc.stdin.flush()
-                deadline = time.monotonic() + self.cfg.get('timeout_s', 300)
+                default_timeout = 600 if action == 'capture' else 300
+                timeout = (
+                    self.cfg.get('capture_timeout_s', self.cfg.get('timeout_s', default_timeout))
+                    if action == 'capture'
+                    else self.cfg.get('timeout_s', default_timeout)
+                )
+                deadline = time.monotonic() + timeout
                 batch = outputs / str(count)
                 while not (batch / 'done').is_file():
                     if proc.poll() is not None:
@@ -395,7 +401,12 @@ class BlenderNativeBackend:
             write(inputs / 'request.json', request or {})
             cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action)
             log = out / (action + '.log')
-            timeout = self.cfg.get('timeout_s', 300)
+            default_timeout = 600 if action == 'capture' else 300
+            timeout = (
+                self.cfg.get('capture_timeout_s', self.cfg.get('timeout_s', default_timeout))
+                if action == 'capture'
+                else self.cfg.get('timeout_s', default_timeout)
+            )
             with log.open('w') as fh:
                 print(f'[V5] {action} launch, timeout={timeout}s', file=fh, flush=True)
                 try:
@@ -766,12 +777,12 @@ class BlenderNativeBackend:
         )
         write(out / 'capture-request.json', req)
         workers = 1
-        if parallel and len(cam_payload) >= 16 and not hasattr(self._diagnostic, 'execute'):
+        if parallel and len(cam_payload) >= 8 and not hasattr(self._diagnostic, 'execute'):
             try:
                 max_workers = max(1, min(8, int(os.environ.get('COWORLD_BLENDER_WORKERS', '4'))))
             except (TypeError, ValueError):
                 max_workers = 4
-            workers = min(max_workers, (len(cam_payload) + 7) // 8)
+            workers = min(max_workers, max(1, len(cam_payload) // 4))
         if workers > 1:
             chunk_sz = (len(cam_payload) + workers - 1) // workers
             batches = [

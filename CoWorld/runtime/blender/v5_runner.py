@@ -858,13 +858,38 @@ def _point_camera(cam_obj, pos, target, fov_deg):
 
 def _make_id_material(name, rgb01):
     mat = bpy.data.materials.new(name)
-    mat.use_nodes = True
+    if not getattr(mat, 'use_nodes', True):
+        mat.use_nodes = True
+    if hasattr(mat, 'cycles') and hasattr(mat.cycles, 'emission_sampling'):
+        mat.cycles.emission_sampling = 'NONE'
     nt = mat.node_tree
     nt.nodes.clear()
     em = nt.nodes.new('ShaderNodeEmission')
     em.inputs['Color'].default_value = (rgb01[0], rgb01[1], rgb01[2], 1.0)
     em.inputs['Strength'].default_value = 1.0
     out = nt.nodes.new('ShaderNodeOutputMaterial')
+    nt.links.new(em.outputs['Emission'], out.inputs['Surface'])
+    return mat
+
+
+def _make_object_id_material(name):
+    """Single shared flat-emission ID shader reading per-object `obj.color`.
+
+    Avoids duplicating instanced meshes, iterating polygons in Python, compiling
+    hundreds of per-object shaders, and building a Cycles emissive light tree.
+    """
+    mat = bpy.data.materials.new(name)
+    if not getattr(mat, 'use_nodes', True):
+        mat.use_nodes = True
+    if hasattr(mat, 'cycles') and hasattr(mat.cycles, 'emission_sampling'):
+        mat.cycles.emission_sampling = 'NONE'
+    nt = mat.node_tree
+    nt.nodes.clear()
+    info = nt.nodes.new('ShaderNodeObjectInfo')
+    em = nt.nodes.new('ShaderNodeEmission')
+    em.inputs['Strength'].default_value = 1.0
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    nt.links.new(info.outputs['Color'], em.inputs['Color'])
     nt.links.new(em.outputs['Emission'], out.inputs['Surface'])
     return mat
 
@@ -921,6 +946,8 @@ def capture(req):
                 scene.cycles.denoiser = 'OPENIMAGEDENOISE'
             except Exception:
                 pass
+    if hasattr(scene.render, 'use_persistent_data'):
+        scene.render.use_persistent_data = True
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
@@ -972,11 +999,14 @@ def capture(req):
             temporal=temporal,
         )
 
-    # Instance mask pass: flat emission ID colors with zero bounces & Raw color management.
+    # Instance mask pass: single ObjectInfo flat-emission override with zero bounces,
+    # no world/volume/light-tree work, and Raw color management (preserves mesh instancing).
     scene.render.use_compositing = False
     for obj in bpy.context.scene.objects:
-        if obj.get('coworld_backdrop'):
+        if obj.get('coworld_backdrop') or obj.type == 'LIGHT':
             obj.hide_render = True
+        else:
+            obj.color = (0.0, 0.0, 0.0, 1.0)
     id_palette, owners = {}, {}
     for nid, objects in sorted(groups().items()):
         for obj in objects:
@@ -984,25 +1014,23 @@ def capture(req):
             rgb = _id_to_rgb255(idx)
             id_palette[obj.name] = list(rgb)
             owners[obj.name] = nid
-            mat = _make_id_material('Mask', [c / 255.0 for c in rgb])
-            if obj.data.users > 1:
-                obj.data = obj.data.copy()
-            obj.data.materials.clear()
-            obj.data.materials.append(mat)
-            for face in obj.data.polygons:
-                face.material_index = 0
+            obj.color = (rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, 1.0)
 
-    if scene.world and scene.world.use_nodes:
-        bg = scene.world.node_tree.nodes.get('Background')
-        if bg:
-            bg.inputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
-            bg.inputs[1].default_value = 0.0
+    mask_mat = _make_object_id_material('V5MaskID')
+    for vl in scene.view_layers:
+        vl.material_override = mask_mat
+    scene.world = None
+    if hasattr(scene.cycles, 'use_light_tree'):
+        scene.cycles.use_light_tree = False
     if hasattr(scene.cycles, 'use_denoising'):
         scene.cycles.use_denoising = False
     scene.cycles.samples = 1
     scene.cycles.max_bounces = 0
     scene.cycles.diffuse_bounces = 0
     scene.cycles.glossy_bounces = 0
+    scene.cycles.transmission_bounces = 0
+    scene.cycles.transparent_max_bounces = 0
+    scene.cycles.volume_bounces = 0
     if hasattr(scene.cycles, 'use_adaptive_sampling'):
         scene.cycles.use_adaptive_sampling = False
     scene.view_settings.view_transform = 'Raw'

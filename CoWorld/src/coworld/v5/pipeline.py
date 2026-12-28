@@ -103,7 +103,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_requirements.md': '5d7b41b624981b1fa1028cea72e16a20a227cf97e6102ee599b4fc36f7c54896',
     'v5_wm0_plan.md': 'f735e64d9ce20d021292d4f6fb41c88bb2e588410fd26d281573be18ad5b99fd',
     'v5_build.md': '226a9f9825a14ff27dd583f42be610008c0c25b9da9048699dad0ac66bce138f',
-    'v5_runner.py': 'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2',
+    'v5_runner.py': 'a7eb1776acc5117b133b0eba739b705115aa372c837f6527b33de81718752cbb',
     'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
@@ -113,6 +113,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_active_query.md': 'ef9dd5ee66671884c5c1c92933f269a446b6e4dc8c17aaede8947c45371443be',
 }
 
+_FAST_MASK_PRIOR_V5_RUNNER_SHA = 'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2'
 _PRE_FAST_VALIDATE_V5_RUNNER_SHA = '3bccefd25b98101a9a35784218adb2e94b2dd9c872b5d2b353da872462dc55e0'
 _OPEN_SHELL_CAM_PRIOR_V5_RUNNER_SHA = 'b687607713d0b3be571b69b1048865c9d86deb3eb7c7fb872134d63e3b303cfd'
 _CYCLES_BOUNCE_PRIOR_V5_RUNNER_SHA = '4ee553dbae90538fdbc3c42aa7e3ae2db11e8c60da94f579ba7deb10d2abd9a3'
@@ -139,6 +140,8 @@ _PRE_P3_PROMPTS = {
 }
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last release before ObjectInfo material_override mask pass & Cycles persistent_data in v5_runner.py.
+    {'v5_runner.py': _FAST_MASK_PRIOR_V5_RUNNER_SHA},
     {'v5_runner.py': '342dca3cff782778b27deb95ee4e433fb1f8c59cdf073474e07f306d3160a923'},
     # Last release before vectorized geometry() & static-node cross-frame caching in v5_runner.py.
     {'v5_runner.py': _PRE_FAST_VALIDATE_V5_RUNNER_SHA},
@@ -1120,15 +1123,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 # Unbuilt Stage 2 checkpoints matching complete known prior runtime manifests
                 # (and/or legacy V5Config schemas with only new default fields added) can advance.
                 # Already-built Stage 2 checkpoints (blocked before Stage 3, e.g. at S6 material
-                # preview) may advance ONLY from _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA where build,
-                # validate, capture and precheck are unchanged.
+                # preview or Stage 2 coarse capture) may advance ONLY from prior runner manifests
+                # where build, validate, and precheck semantics are unchanged.
+                _BUILT_STAGE2_ALLOWED_MANIFESTS = (
+                    {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA},
+                    {'v5_runner.py': _FAST_MASK_PRIOR_V5_RUNNER_SHA},
+                )
                 matched_prior = False
                 for cfg_candidate in (stored_cfg_raw, cfg.model_dump()):
                     if not state.workspace and state.fingerprint == digest(canonical([prompt, cfg_candidate, runtime])):
                         matched_prior = True
                         break
                     for prior_manifest in KNOWN_PRIOR_RUNTIME_MANIFESTS:
-                        if state.workspace and prior_manifest != {'v5_runner.py': _PREVIEW_FIX_PRIOR_V5_RUNNER_SHA}:
+                        if state.workspace and prior_manifest not in _BUILT_STAGE2_ALLOWED_MANIFESTS:
                             continue
                         old_files = files.copy()
                         old_files.update(prior_manifest)

@@ -556,3 +556,127 @@ for nid in ('wall','signal'):
 """)
     subprocess.run(['blender','-b','-t','2','--factory-startup','--python-exit-code','1','-P',
                     str(script),'--',str(tmp_path),str(tmp_path),str(worker)],check=True,timeout=60)
+
+
+@native
+def test_fast_mask_override_preserves_instancing_and_clears_world_volume(tmp_path, monkeypatch):
+    """ObjectInfo material_override mask pass produces exact per-object IDs even on shared
+    meshes with animated transforms and a volumetric world shader, and parallelizes at >=8 cameras."""
+    import numpy as np
+    import subprocess
+
+    worker = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    out_dir = tmp_path / 'out'
+    script = tmp_path / 'mask_check.py'
+    script.write_text(f"""
+import json, bpy, runpy, sys
+from pathlib import Path
+worker = runpy.run_path(sys.argv[-1])
+capture = worker['capture']
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+# World with Volume Scatter to prove mask pass clears world/volume completely.
+w = bpy.data.worlds.new('FogWorld')
+w.use_nodes = True
+nt = w.node_tree
+vs = nt.nodes.new('ShaderNodeVolumeScatter')
+vs.inputs['Density'].default_value = 0.08
+out_n = next(n for n in nt.nodes if n.type == 'OUTPUT_WORLD')
+nt.links.new(vs.outputs['Volume'], out_n.inputs['Volume'])
+scene.world = w
+
+bpy.ops.mesh.primitive_cube_add(size=1.2, location=(-1.4, 0.0, 0.6))
+a = bpy.context.active_object
+a.name = 'InstA'
+a['coworld_id'] = 'node_a'
+
+# Shared mesh datablock with animation to verify instancing + persistent_data frame updates.
+b = bpy.data.objects.new('InstB', a.data)
+b['coworld_id'] = 'node_b'
+b.location = (1.4, 0.0, 0.6)
+b.keyframe_insert(data_path='location', frame=1)
+b.location = (1.4, 0.0, 2.0)
+b.keyframe_insert(data_path='location', frame=10)
+scene.collection.objects.link(b)
+
+# Backdrop must appear in RGB but be excluded from mask.
+bpy.ops.mesh.primitive_plane_add(size=20.0, location=(0.0, 4.0, 0.0))
+bg = bpy.context.active_object
+bg.name = 'Backdrop'
+bg['coworld_backdrop'] = True
+bg.rotation_euler = (1.5708, 0.0, 0.0)
+
+req = dict(
+    cameras=[
+        dict(name='c1', frame=1, position=[0.0, 1.0, 6.0], target=[0.0, 1.0, 0.0], fov=50.0),
+        dict(name='c10', frame=10, position=[0.0, 1.0, 6.0], target=[0.0, 1.0, 0.0], fov=50.0),
+    ],
+    width=128, height=96, samples=1, skip_masks=False, denoise=False, interior=False,
+)
+rep = capture(req)
+assert a.data is b.data, 'mask pass must not duplicate shared meshes'
+Path({str(out_dir / 'rep.json')!r}).write_text(json.dumps(rep))
+""")
+    subprocess.run(
+        ['blender', '-b', '-t', '2', '--factory-startup', '--python-exit-code', '1', '-P',
+         str(script), '--', str(tmp_path), str(out_dir), str(worker)],
+        check=True,
+        timeout=60,
+    )
+    rep = read(out_dir / 'rep.json')
+    pal = rep['id_palette']
+    assert set(pal.keys()) == {'InstA', 'InstB'}
+    col_a = tuple(pal['InstA'])
+    col_b = tuple(pal['InstB'])
+    assert col_a != col_b
+    m1 = np.array(Image.open(rep['mask_paths']['c1']))
+    m10 = np.array(Image.open(rep['mask_paths']['c10']))
+    for m in (m1, m10):
+        uniq = {tuple(c) for c in np.unique(m.reshape(-1, 3), axis=0).tolist()}
+        assert uniq == {(0, 0, 0), col_a, col_b}, f'unexpected mask colors: {uniq}'
+    # InstB moved upward from frame 1 to frame 10.
+    y1 = np.where((m1[:, :, 0] == col_b[0]) & (m1[:, :, 1] == col_b[1]) & (m1[:, :, 2] == col_b[2]))[0].mean()
+    y10 = np.where((m10[:, :, 0] == col_b[0]) & (m10[:, :, 1] == col_b[1]) & (m10[:, :, 2] == col_b[2]))[0].mean()
+    assert y10 < y1 - 10.0
+
+    # Also verify >=8 cameras activates parallel workers (previously required >=16).
+    monkeypatch.setenv('COWORLD_BLENDER_WORKERS', '2')
+    backend = BlenderNativeBackend(dict(size=[64, 48], samples=1))
+    ir, plan, _ = _mini_scene()
+    ws = tmp_path / 'scene_par8'
+    backend.assemble(ir, plan, ws)
+    calls = []
+    orig = backend._worker
+
+    def _track(action, w, o, request=None):
+        calls.append(action)
+        return orig(action, w, o, request)
+
+    monkeypatch.setattr(backend, '_worker', _track)
+    cams8 = [
+        CameraSpec(name=f'v_{i}', frame=1, position=[3.0 + 0.1 * i, 1.5, 3.0], target=[0.0, 0.5, 0.0], fov=50.0)
+        for i in range(8)
+    ]
+    cap8 = backend.capture_views_and_masks(ws, tmp_path / 'cap8', ir=ir, cameras=cams8)
+    assert calls.count('capture') == 2
+    assert len(cap8.rgb_paths) == 8 and len(cap8.mask_paths) == 8
+
+
+def test_stage2_built_checkpoint_migrates_from_fast_mask_prior_runner(tmp_path):
+    """Built Stage 2 checkpoints (e.g. blocked during stage2/coarse-capture) from the prior
+    v5_runner.py SHA must migrate cleanly on resume without rebuilding Stage 0-2."""
+    from coworld.v5.pipeline import (
+        CURRENT_RUNTIME_VERSIONS,
+        KNOWN_PRIOR_RUNTIME_MANIFESTS,
+        _FAST_MASK_PRIOR_V5_RUNNER_SHA,
+    )
+
+    assert {'v5_runner.py': _FAST_MASK_PRIOR_V5_RUNNER_SHA} in KNOWN_PRIOR_RUNTIME_MANIFESTS
+    assert CURRENT_RUNTIME_VERSIONS['v5_runner.py'] != _FAST_MASK_PRIOR_V5_RUNNER_SHA
+
+    # Verify the runtime SHA hash matches actual on-disk v5_runner.py.
+    runner_path = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    import hashlib
+    actual_sha = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+    assert CURRENT_RUNTIME_VERSIONS['v5_runner.py'] == actual_sha
+
