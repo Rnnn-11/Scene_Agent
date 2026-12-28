@@ -166,6 +166,7 @@ def run_visual_guidance(
         'p5_ref_audit': 'Preserve every original visible object, avoid inventing unrequested heroes, and replace blocky placeholders with natural detailed geometry.',
     }
     attempts = [summary(result)]
+    all_results = [result]
     for attempt in range(1, max_repairs + 1):
         if result.admitted:
             break
@@ -180,7 +181,62 @@ def run_visual_guidance(
             total_execs += 1
         attempt_dirs.append(str(retry_dir))
         attempts.append(summary(result))
+        all_results.append(result)
         result.generation_metrics['rejected_attempts'] = attempt
+    if not result.admitted and reference_mode == 'appearance':
+        # After all repair retries are exhausted in appearance mode, if an attempt passed
+        # deterministic RGB/style validation (`validate_reference`) and P5 audit gave it
+        # high craft (>= 0.65) with zero fabricated objects, downgrade honestly to
+        # Material Only (geometry strictly locked to WorldIR) instead of discarding it
+        # and starving E3 first-frame conditioning.
+        eligible = [
+            item
+            for item in all_results
+            if list(getattr(item.admission, 'rejection_codes', [])) == ['p5_ref_audit']
+            and isinstance(item.generation_metrics.get('p5_audit'), dict)
+            and float(item.generation_metrics['p5_audit'].get('craft_score', 0.0)) >= 0.65
+            and not item.generation_metrics['p5_audit'].get('fabricated_objects')
+        ]
+        if eligible:
+            from ..v5.p5_refs import spatial_permission_guards
+
+            best = max(
+                eligible,
+                key=lambda item: (
+                    float(item.generation_metrics['p5_audit'].get('craft_score', 0.0)),
+                    float(item.validation.composition_consistency.score or 0.0),
+                ),
+            )
+            allowed_g, forbidden_g = spatial_permission_guards(
+                allowed_uses=['material_texture_style', 'color_palette', 'lighting_mood'],
+                forbidden_uses=list(best.admission.forbidden_uses),
+                geometric_verified=False,
+            )
+            downgraded_adm = best.admission.model_copy(
+                update={
+                    'admitted': True,
+                    'tier': 'Material Only',
+                    'geometry_authorized': False,
+                    'fallback_mode': 'none',
+                    'allowed_uses': allowed_g,
+                    'forbidden_uses': forbidden_g,
+                    'reasons': list(best.admission.reasons)
+                    + [
+                        'Downgraded to Material Only after retries exhausted '
+                        '(RGB composition passed, craft_score >= 0.65, zero fabricated objects).'
+                    ],
+                }
+            )
+            best = best.model_copy(
+                update={
+                    'admitted': True,
+                    'tier': 'Material Only',
+                    'fallback_mode': 'none',
+                    'admission': downgraded_adm,
+                }
+            )
+            write(Path(best.bundle_dir) / 'guidance-result.json', best.model_dump())
+            result = best
     result.generation_metrics['internal_retries'] = internal_retries
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs

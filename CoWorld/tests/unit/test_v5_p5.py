@@ -314,6 +314,65 @@ def test_p5_refs_mode_audit_guards_and_first_frame(tmp_path):
     assert res.generation_metrics["admission_attempts"][0]["p5_audit"]["approved"] is False
     assert res.generation_metrics["admission_attempts"][1]["p5_audit"]["approved"] is True
 
+    # In appearance mode, if all retries fail only p5_ref_audit on minor fidelity while
+    # RGB validation passed, craft_score >= 0.65, and fabricated_objects is empty,
+    # downgrade honestly to Material Only instead of discarding the anchor.
+    def strict_appearance_audit(source_path, edited_path, ref_mode, attempt_dir):
+        return p5_refs.RefAudit(
+            approved=False,
+            craft_score=0.78,
+            missing_objects=["distant small bicycle"],
+            fabricated_objects=[],
+            retry_hint="restore distant bicycle",
+            reason="minor small-prop loss in wide shot",
+        ).model_dump()
+
+    res_mat = run_visual_guidance(
+        daemon,
+        dest_dir=tmp_path / "guide-app",
+        scope="global_anchor",
+        target_id="scene_global",
+        source_image=str(src),
+        source_mask=None,
+        style_bible=_style(),
+        style_fallback="studio",
+        visible_context="canal town",
+        refinement_focus="golden hour canal",
+        max_repairs=1,
+        reference_mode="appearance",
+        p5_audit_fn=strict_appearance_audit,
+    )
+    assert res_mat.admitted and res_mat.tier == "Material Only"
+    assert not res_mat.admission.geometry_authorized
+    assert len(res_mat.generation_metrics["admission_attempts"]) == 2
+    assert read(Path(res_mat.bundle_dir) / "guidance-result.json")["tier"] == "Material Only"
+
+    # Fabricated objects must still be hard-rejected even with high craft_score.
+    def hallucinated_audit(source_path, edited_path, ref_mode, attempt_dir):
+        return p5_refs.RefAudit(
+            approved=False,
+            craft_score=0.82,
+            fabricated_objects=["extra clock tower"],
+            reason="hallucinated tower",
+        ).model_dump()
+
+    res_rej = run_visual_guidance(
+        daemon,
+        dest_dir=tmp_path / "guide-halluc",
+        scope="global_anchor",
+        target_id="scene_global",
+        source_image=str(src),
+        source_mask=None,
+        style_bible=_style(),
+        style_fallback="studio",
+        visible_context="canal town",
+        refinement_focus="golden hour canal",
+        max_repairs=1,
+        reference_mode="appearance",
+        p5_audit_fn=hallucinated_audit,
+    )
+    assert not res_rej.admitted and res_rej.tier == "Rejected"
+
     # preferred_first_frame prefers same-target admitted image receipt over global anchor.
     global_img = tmp_path / "global.png"
     hero_img = tmp_path / "hero_target.png"
