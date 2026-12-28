@@ -341,6 +341,11 @@ def test_p5_refs_mode_audit_guards_and_first_frame(tmp_path):
         max_repairs=1,
         reference_mode="appearance",
         p5_audit_fn=strict_appearance_audit,
+        review_anchor_fn=lambda source, target, audit: {
+            "source_sha256": filehash(source), "target_sha256": filehash(target),
+            "only_unresolved_details": True, "unresolved_details": ["spokes"],
+            "approved": True, "craft_score": .78, "reason": "Silhouettes intact.",
+        },
     )
     assert res_mat.admitted and res_mat.tier == "Material Only"
     assert not res_mat.admission.geometry_authorized

@@ -591,10 +591,10 @@ def test_r3_p1_5_live_drivers_wire_real_diagnose_and_joint_edit_hooks(tmp_path):
 
 @pytest.mark.skipif(not all(shutil.which(x) for x in ('blender', 'ffmpeg', 'ffprobe')),
                     reason='needs Blender and ffmpeg')
-@pytest.mark.parametrize('p6', [False, True])
-def test_p5_e3_repaired_local_first_frame(tmp_path, p6):
+@pytest.mark.parametrize('p6,review_global', [(False, False), (True, False), (True, True)])
+def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
     """The selected WM2 retry, including its own camera, must reach the video adapter."""
-    from coworld.workspace import canonical, digest
+    from coworld.workspace import canonical, digest, filehash
 
     audits = []
 
@@ -614,6 +614,12 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6):
             return schema(assessment='suitable')
         if stage == 'p5_ref_audit':
             audits.append(data['scope'])
+            if review_global and data['scope'] == 'global_anchor':
+                if 'review_instruction' in data:
+                    return schema(approved=True, craft_score=.8, only_unresolved_details=True,
+                                  unresolved_details=['trim'], reason='Same body, trim barely resolved.')
+                return schema(approved=False, craft_score=.78, missing_objects=['thin trim'],
+                              reason='Small trim indistinct.')
             ok = data['scope'] != 'hero_prototype' or audits.count('hero_prototype') > 1
             return schema(approved=ok, craft_score=0.9 if ok else 0.1, reason='craft check')
         if stage == 'p4_inspection_plan':
@@ -651,6 +657,15 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6):
         assert read(tmp_path/'experiment-report.json')['paired_q']['profile']=='p6'
     receipts = {r['request_id']: r for f in (tmp_path/'v531/reference-receipts').glob('*.json')
                 for r in [read(f)]}
+    if review_global:
+        anchor = state['anchor_result']
+        assert anchor['tier'] == 'Material Only' and not anchor['admission']['geometry_authorized']
+        first = Path(anchor['bundle_dir'])/'target.png'
+        assert receipts['rq-wm1-global']['artifact_hashes'][str(first)] == filehash(first)
+        with Image.open(first) as frame:
+            checksum = digest(canonical([list(frame.size), digest(frame.convert('RGB').tobytes())]))
+        assert receipts['rq-wm1-global-video']['input_hashes']['first_frame'] == checksum
+        assert receipts['rq-wm1-global-video']['used_first_frame']
     image = receipts['rq-wm2-sched-hero_beacon']
     video = receipts['rq-wm2-sched-video-hero_beacon']
     target = next(Path(p) for p in image['artifact_hashes'] if p.endswith('/target.png'))

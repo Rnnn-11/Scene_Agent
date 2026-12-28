@@ -136,3 +136,34 @@ def preferred_first_frame(
                 and result.target_id == result.prompt.target_id == target_id):
             return Path(result.bundle_dir) / 'target.png'
     return fallback
+
+
+class AnchorDetailReview(RefAudit):
+    """A separate decision on whether the sole difference is sub-resolution detail."""
+
+    only_unresolved_details: bool
+    unresolved_details: list[str] = Field(max_length=12)
+
+
+def review_anchor_details(source, target, audit, *, call, brief):
+    """One bounded comparison of the actual source and edit. Never infer severity from names."""
+    images = [str(source), str(target)]
+    payload = {
+        'scope': 'global_anchor',
+        'mode': 'appearance',
+        'attachments': ['real_render', 'edited_reference'],
+        'brief': {k: brief[k] for k in ('prompt', 'must_have') if k in brief},
+        'disputed_details': audit.get('missing_objects', []),
+        'original_concern': audit['reason'],
+        'review_instruction': (
+            'Re-examine each reported loss in both images at the original framing. '
+            'Set only_unresolved_details and approved true together only when every affected '
+            'object remains in place with the same identifiable silhouette and count, and only '
+            'fine surface or internal detail is too small to resolve. List these fine details '
+            'in unresolved_details. Reject missing, merged, replaced, fabricated or displaced '
+            'objects, unverifiable presence, changed framing or layout, and remaining placeholders. '
+            'Do not use the brief to assume something is present.'
+        ),
+    }
+    review = AnchorDetailReview.model_validate(call('p5_ref_audit', payload, AnchorDetailReview, images, once=True))
+    return review.model_dump() | {'source_sha256': filehash(source), 'target_sha256': filehash(target)}

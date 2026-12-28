@@ -2477,6 +2477,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     )
 
                                 p5_kwargs['p5_audit_fn'] = _p5_audit_cb
+                                if scope == 'global_anchor' and exp_policy.group == 'E3':
+                                    def review_anchor(source, target, audit):
+                                        return p5_refs.review_anchor_details(
+                                            source, target, audit, call=drivers.observation_fn, brief=brief)
+                                    p5_kwargs['review_anchor_fn'] = review_anchor
                         g = run_visual_guidance(
                             daemon,
                             dest_dir=req_dest,
@@ -2846,7 +2851,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         and r.purpose == 'WM1'
                                         and r.requested_modality == expected_modality
                                         and r.allowed
-                                        and r.outcome in ('adopted', 'partially_adopted')
+                                        and r.outcome in ('adopted', 'partially_adopted', 'reused')
                                     ),
                                     None,
                                 )
@@ -2924,6 +2929,15 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                         if (anchor is not None and anchor.admitted)
                                         else None
                                     )
+                                    if (not anchor_png and isinstance(video_adapter, SingleGPUVideoAdapter)
+                                            and video_adapter.cfg.backend == 'solar_single_gpu'
+                                            and not video_adapter.cfg.mock):
+                                        raise Failure(
+                                            'missing_guidance',
+                                            'E3 requires an admitted first-frame anchor. '
+                                            f'Image decision: {wm1_rcpt.outcome}, {wm1_rcpt.reason[:350]}. '
+                                            'See reference/global-anchor and anchor-detail-review.json if present.',
+                                        )
                                     wm1_vid_req = ReferenceRequest(
                                         request_id='rq-wm1-global-video',
                                         task='scene_global',

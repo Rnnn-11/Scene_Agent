@@ -1,4 +1,5 @@
 """Scene-agnostic 4-slot prompt builder and Render-to-Edit multimodal guidance orchestrator."""
+import shutil
 from pathlib import Path
 from typing import Literal
 
@@ -135,6 +136,7 @@ def run_visual_guidance(
     max_repairs=0,
     reference_mode: Literal['concept', 'redesign', 'appearance'] = 'appearance',
     p5_audit_fn=None,
+    review_anchor_fn=None,
     **kwargs,
 ):
     """Keep every rejected reference separate and reuse its receipt after interruption."""
@@ -183,66 +185,80 @@ def run_visual_guidance(
         attempts.append(summary(result))
         all_results.append(result)
         result.generation_metrics['rejected_attempts'] = attempt
-    if not result.admitted and reference_mode == 'appearance':
-        # After all repair retries are exhausted in appearance mode, if an attempt passed
-        # deterministic RGB/style validation (`validate_reference`) and P5 audit gave it
-        # high craft (>= 0.65) with zero fabricated objects, downgrade honestly to
-        # Material Only (geometry strictly locked to WorldIR) instead of discarding it
-        # and starving E3 first-frame conditioning.
-        eligible = [
-            item
-            for item in all_results
-            if list(getattr(item.admission, 'rejection_codes', [])) == ['p5_ref_audit']
-            and isinstance(item.generation_metrics.get('p5_audit'), dict)
-            and float(item.generation_metrics['p5_audit'].get('craft_score', 0.0)) >= 0.65
-            and not item.generation_metrics['p5_audit'].get('fabricated_objects')
-        ]
-        if eligible:
-            from ..v5.p5_refs import spatial_permission_guards
-
-            best = max(
-                eligible,
-                key=lambda item: (
-                    float(item.generation_metrics['p5_audit'].get('craft_score', 0.0)),
-                    float(item.validation.composition_consistency.score or 0.0),
-                ),
-            )
-            allowed_g, forbidden_g = spatial_permission_guards(
-                allowed_uses=['material_texture_style', 'color_palette', 'lighting_mood'],
-                forbidden_uses=list(best.admission.forbidden_uses),
-                geometric_verified=False,
-            )
-            downgraded_adm = best.admission.model_copy(
-                update={
-                    'admitted': True,
-                    'tier': 'Material Only',
-                    'geometry_authorized': False,
-                    'fallback_mode': 'none',
-                    'allowed_uses': allowed_g,
-                    'forbidden_uses': forbidden_g,
-                    'reasons': list(best.admission.reasons)
-                    + [
-                        'Downgraded to Material Only after retries exhausted '
-                        '(RGB composition passed, craft_score >= 0.65, zero fabricated objects).'
-                    ],
-                }
-            )
-            best = best.model_copy(
-                update={
-                    'admitted': True,
-                    'tier': 'Material Only',
-                    'fallback_mode': 'none',
-                    'admission': downgraded_adm,
-                }
-            )
-            write(Path(best.bundle_dir) / 'guidance-result.json', best.model_dump())
-            result = best
+    if (not result.admitted and result.scope == 'global_anchor' and review_anchor_fn
+            and reference_mode in ('appearance', 'redesign')):
+        result = _review_anchor(all_results, dest, review_anchor_fn) or result
     result.generation_metrics['internal_retries'] = internal_retries
     result.generation_metrics['backend_executions'] = total_execs
     result.generation_metrics['attempt_dirs'] = attempt_dirs
     result.generation_metrics['admission_attempts'] = attempts
     result.generation_metrics['reference_mode'] = reference_mode
+    if result.generation_metrics.get('material_fallback'):
+        result.generation_metrics['rejected_attempts'] = internal_retries
+        write(Path(result.bundle_dir) / 'guidance-result.json', result.model_dump())
     return result
+
+
+def _review_anchor(attempts, dest, review):
+    """Recheck one high-quality global candidate. Preserve every rejected bundle."""
+    from ..v5.p5_refs import AnchorDetailReview, spatial_permission_guards
+
+    def eligible(item):
+        audit = item.generation_metrics.get('p5_audit') or {}
+        return (item.admission.rejection_codes == ['p5_ref_audit']
+                and audit.get('approved') is False and audit.get('craft_score', 0) >= .65
+                and audit.get('fabricated_objects') == []
+                and audit.get('placeholder_remnants') == []
+                and item.generation_metrics.get('pre_audit_tier') in (
+                    'Geometry + Appearance', 'Appearance Only', 'Material Only'))
+
+    best = max((item for item in attempts if eligible(item)), default=None,
+               key=lambda item: (item.generation_metrics['p5_audit']['craft_score'],
+                                 item.validation.composition_consistency.score))
+    if best is None:
+        return None
+    original = Path(best.bundle_dir)
+    source, target = original / 'source.png', original / 'target.png'
+    audit = best.generation_metrics['p5_audit']
+    hashes = {'source_sha256': filehash(source), 'target_sha256': filehash(target)}
+    if any(audit.get(k, v) != v for k, v in hashes.items()):
+        raise Failure('stale_revision', 'anchor audit image changed')
+    raw = review(source, target, audit)
+    if any(raw.get(k) != v for k, v in hashes.items()):
+        raise Failure('stale_revision', 'anchor review image changed')
+    verdict = AnchorDetailReview.model_validate({k: v for k, v in raw.items() if k not in hashes})
+    write(dest / 'anchor-detail-review.json', raw)
+    if (not verdict.approved or not verdict.only_unresolved_details or not verdict.unresolved_details
+            or verdict.craft_score < .65 or verdict.missing_objects or verdict.fabricated_objects
+            or verdict.placeholder_remnants):
+        return None
+
+    allowed, forbidden = spatial_permission_guards(
+        allowed_uses=['material', 'texture_cues', 'color_palette'],
+        forbidden_uses=[*best.admission.forbidden_uses, 'geometry', 'silhouette', 'layout',
+                        'changing_object_count', 'changing_camera'],
+        geometric_verified=False,
+    )
+    decision = AdmissionDecision(
+        admitted=True, tier='Material Only', geometry_authorized=False,
+        allowed_uses=allowed, forbidden_uses=forbidden,
+        reasons=['Global review verified intact subjects with unresolved fine detail. Material cues only.'],
+    )
+    # A selected derivative has its own checksums. Never rewrite a rejected receipt to promote it.
+    selected = dest.with_name(dest.name + '-material')
+    selected.mkdir(parents=True, exist_ok=True)
+    for name in ('source.png', 'target.png', 'instance_mask.png', 'depth.png', 'generation.json',
+                 'prompt.json', 'validation.json', 'p5-ref-audit.json'):
+        if (original / name).is_file():
+            shutil.copyfile(original / name, selected / name)
+    if (dest / 'image-camera-plan.json').is_file():
+        shutil.copyfile(dest / 'image-camera-plan.json', selected / 'image-camera-plan.json')
+    write(selected / 'admission.json', decision.model_dump())
+    metrics = dict(best.generation_metrics, material_fallback={
+        'original_bundle': str(original), 'review': raw,
+    })
+    return best.model_copy(update=dict(bundle_dir=str(selected), admitted=True, tier=decision.tier,
+                                       admission=decision, fallback_mode='none', generation_metrics=metrics))
 
 
 def _generate_reference(
@@ -322,7 +338,7 @@ def _generate_reference(
 
         audit_res = p5_audit_fn(source_image, target_out, reference_mode, dest)
         if isinstance(audit_res, dict):
-            metrics = dict(metrics, p5_audit=audit_res)
+            metrics = dict(metrics, p5_audit=audit_res, pre_audit_tier=admission.tier)
             if not audit_res.get('approved', True):
                 rej_codes = list(admission.rejection_codes)
                 if 'p5_ref_audit' not in rej_codes:
@@ -380,7 +396,10 @@ def _generate_reference(
         admission=admission,
         generation_metrics=metrics,
     )
-    write(dest / 'guidance-result.json', res.model_dump())
+    # A rejected receipt can already bind this exact file on resume.
+    if not (scope == 'global_anchor' and metrics.get('cache_hit') and not res.admitted
+            and (dest / 'guidance-result.json').is_file()):
+        write(dest / 'guidance-result.json', res.model_dump())
     return res
 
 
