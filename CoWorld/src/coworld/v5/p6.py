@@ -133,17 +133,21 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
     covered = {nid for _, nid in valid}
     missing = [s for s in shots if s.subject not in covered]
     if missing:
+        is_retry = isinstance(page, str) and '_r' in page
+        dist_scales = (3.2, 4.2) if is_retry else (2.4, 3.2)
         fallback_raw = []
         for i, s in enumerate(missing):
-            cands = list(build_inspection_cameras(ir, hero_target=s.subject)[1])
-            cands.extend(
+            # Prefer pulled-back whole-object framing (2.4x–3.2x span) over tight crops so
+            # slender/small assets (lanterns, bollards) show full silhouette + ground contact.
+            cands = list(
                 generate_focus_candidates(
                     ir, s.subject,
                     azimuths_deg=(0.0, 90.0, 180.0, 270.0),
-                    elevation_scales=(0.35, 0.85),
-                    distance_scales=(1.6,),
+                    elevation_scales=(0.45, 0.95),
+                    distance_scales=dist_scales,
                 )
             )
+            cands.extend(build_inspection_cameras(ir, hero_target=s.subject)[1])
             for j, c in enumerate(cands):
                 fallback_raw.append(
                     (c.model_copy(update={'name': f'p6_fallback_{page}_{i}_{j}', 'frame': s.frame}), s.subject)
@@ -183,10 +187,11 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                         for f in tr.get('frames') or [1+i*24 for i in range(len(tr['points']))]])
     concepts=wm0_shot_entries(wm0)
     treatments=[]
+    max_attempts = 3
     for start in range(0,len(pending),8):
         group=pending[start:start+8]
         reshoots={}
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             nodes={n for p in group for n in members[p]}
             pixels={n:{k:v for k,v in cap.coverage[n]['per_view'].items()
                        if v>=64 and k in cap.rgb_paths} for n in nodes}
@@ -200,7 +205,8 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                         names.append(max(pixels[n],key=pixels[n].get))
             names=list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
             measured={n:{k:v for k,v in pixels[n].items() if k in names} for n in sorted(nodes)}
-            payload=dict(phase=phase,revision=revision,reshoots=reshoots,attempt=attempt,brief=brief,views=names,last_frame=last_frame,
+            payload=dict(phase=phase,revision=revision,reshoots=reshoots,attempt=attempt,
+                attempts_remaining=max_attempts-1-attempt,brief=brief,views=names,last_frame=last_frame,
                 scene=p4_views.compact(ir,nodes),measured=measured,
                 families={p:families[p] for p in group},designs={p:designs.get(p) for p in group},
                 prior={p:previous[p] for p in group if p in previous})
@@ -222,9 +228,11 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                     treatments.append(p5_art.Treatment(prototype=p,instance=row.instance,view=row.view,
                         grade=families[p]['grade'],placeholder=row.status=='placeholder',
                         defect=row.evidence,design=row.design))
-            if not requests or attempt:
+            if not requests or attempt >= max_attempts - 1:
                 break
-            used=_capture([r.shot for r in requests],cap,backend,ws,folder/f'extra-{start}',ir,start)
+            extra_dir = folder / (f'extra-{start}' if attempt == 0 else f'extra-{start}-r{attempt}')
+            page_tag = start if attempt == 0 else f'{start}_r{attempt}'
+            used=_capture([r.shot for r in requests],cap,backend,ws,extra_dir,ir,page_tag)
             if not used:
                 break
             # A failed capture retains need_view, even if a sibling is visible elsewhere.

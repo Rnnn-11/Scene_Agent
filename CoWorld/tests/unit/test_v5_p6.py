@@ -412,3 +412,88 @@ def test_reshoot_is_bound_to_instance_and_new_view(tmp_path, monkeypatch, target
     with pytest.raises(Failure, match=match):
         p6.review(ir, cap, Inventory(requirements=[]), {}, audit, tmp_path, "pre_anchor",
                   None, {}, None, None, None)
+
+
+def test_p6_second_reshoot_and_pulled_back_fallback(tmp_path, monkeypatch):
+    """When attempt 1's first close-up is clipped, P6 allows a refined second reshoot
+    and fallback candidates use pulled-back framing instead of tight 1.6x crops."""
+    import math
+    from coworld.v5 import p4_views
+
+    ir = _ir(1)
+    cap = _cap(tmp_path, ir)
+    capture_tags = []
+
+    def capture(shots, cap_arg, backend, ws, folder, ir_arg, page):
+        capture_tags.append((folder.name, page))
+        vname = f"reshoot_{len(capture_tags)}"
+        cap_arg.rgb_paths[vname] = cap_arg.rgb_paths["test"]
+        cap_arg.coverage["obj_0"]["per_view"][vname] = 900
+        return {"obj_0": vname}
+
+    seen_attempts = []
+
+    def audit(stage, data, schema, images, **kw):
+        seen_attempts.append((data["attempt"], data["attempts_remaining"]))
+        if data["attempt"] == 0:
+            return schema(findings=[dict(
+                prototype="art_0", instance="obj_0", status="need_view", evidence="occluded",
+                shot=dict(subject="obj_0", position=[1, 2, 3], target=[0, 1, 0], fov=45, purpose="geometry", reason="first"),
+            )])
+        if data["attempt"] == 1:
+            assert data["reshoots"]["art_0"]["view"] == "reshoot_1"
+            return schema(findings=[dict(
+                prototype="art_0", instance="obj_0", status="need_view", evidence="head clipped at top",
+                view="reshoot_1",
+                shot=dict(subject="obj_0", position=[2, 2.5, 4.5], target=[0, 1, 0], fov=52, purpose="geometry", reason="pull back"),
+            )])
+        assert data["reshoots"]["art_0"]["view"] == "reshoot_2"
+        return schema(findings=[dict(
+            prototype="art_0", instance="obj_0", status="verified", evidence="full profile clear",
+            view="reshoot_2",
+        )])
+
+    monkeypatch.setattr(p6, "_capture", capture)
+    report = p6.review(ir, cap, Inventory(requirements=[]), {}, audit, tmp_path, "pre_anchor",
+                       None, {}, None, None, None)
+    assert report["direction"]["treatments"] == []
+    assert seen_attempts == [(0, 2), (1, 1), (2, 0)]
+    assert capture_tags == [("extra-0", 0), ("extra-0-r1", "0_r1")]
+    assert read(tmp_path / "audit.json")["art_0"]["view"] == "reshoot_2"
+
+    # Verify _capture fallback starts at pulled-back distance (>= 2.2x span) on attempt 0
+    # and pulls back even further (>= 3.0x span) on retry ('0_r1').
+    monkeypatch.undo()
+    seen_dists = {}
+    for page_tag in (0, "0_r1"):
+        captured_raw = []
+
+        def fake_checked(backend, ws, folder, ir_arg, raw):
+            if folder.name == "precheck":
+                return []
+            captured_raw.extend(raw)
+            return [raw[0]]
+
+        monkeypatch.setattr(p4_views, "checked", fake_checked)
+        monkeypatch.setattr(p6, "_apply_post_render_gate", lambda extra, **kw: set())
+        monkeypatch.setattr(p4_views, "append_views", lambda c, e, u: None)
+
+        class DummyBackend:
+            def capture_views_and_masks(self, ws, out, *, ir, cameras, interior):
+                names = [c.name for c in cameras]
+                return SimpleNamespace(
+                    cameras=cameras,
+                    rgb_paths={n: cap.rgb_paths["test"] for n in names},
+                    mask_paths={n: cap.rgb_paths["test"] for n in names},
+                    temporal={},
+                    coverage={"obj_0": {"per_view": {n: 1200 for n in names}}},
+                )
+
+        shot = p4_views.Shot(subject="obj_0", position=[0, 0.5, 0], target=[0, 1, 0], fov=45, purpose="geometry", reason="check")
+        p6._capture([shot], cap, DummyBackend(), tmp_path, tmp_path / f"ex_{page_tag}", ir, page_tag)
+        cam0 = captured_raw[0][0]
+        span = max(ir.nodes[0].effective_size())
+        seen_dists[page_tag] = math.dist(cam0.position, cam0.target) / span
+    assert seen_dists[0] >= 2.2
+    assert seen_dists["0_r1"] >= 3.0
+
