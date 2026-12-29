@@ -35,6 +35,7 @@ def main():
         'model_providers.mify.requires_openai_auth=false',
         'model_providers.mify.supports_websockets=false',
         'check_for_update_on_startup=false',
+        'web_search="disabled"',
         'shell_environment_policy.exclude=["XM_API_KEY","MIFY_API_KEY","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
     )
     arguments = [item for option in options for item in ("-c", option)]

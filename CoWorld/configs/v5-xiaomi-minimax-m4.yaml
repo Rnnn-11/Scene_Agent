@@ -1,0 +1,4 @@
+schema_version: 1
+codex: {model: minimax/MiniMax-M4, effort: high, timeout_s: 1200}
+independent_judge: {model: minimax/MiniMax-M4, effort: medium, timeout_s: 1200}
+blender_sandbox: landlock

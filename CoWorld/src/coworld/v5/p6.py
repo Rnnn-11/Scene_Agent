@@ -61,12 +61,15 @@ def _exact(items, ids):
 
 
 def design(ir, brief, wm0, call, *, bounded=False):
+    import contextvars, os
+    from concurrent.futures import ThreadPoolExecutor
+
     if not call:
         raise Failure('missing_driver', 'P6 design requires an observation driver')
     concepts = wm0_shot_entries(wm0)
-    result = {}
-    for start in range(0,len(ir.prototypes),12):
-        group = ir.prototypes[start:start+12]
+    groups = [ir.prototypes[start:start+12] for start in range(0, len(ir.prototypes), 12)]
+
+    def run_group(group):
         ids = {p.id for p in group}
         payload = dict(brief=brief, interior=ir.interior, prototypes=[p.model_dump() for p in group],
             style=ir.style_bible.model_dump() if ir.style_bible else None,
@@ -81,10 +84,26 @@ def design(ir, brief, wm0, call, *, bounded=False):
                 raise Failure('invalid_response', 'supply controls for every parametric prototype')
             return page
         page = call('p6_design',payload,DesignPage,[s['path'] for s in concepts],check=check)
+        out = {}
         for item in check(DesignPage.model_validate(page)).designs:
             if bounded and item.detail == 'economy':
                 item = item.model_copy(update={'detail': 'standard'})
-            result[item.prototype]=item.model_dump()
+            out[item.prototype] = item.model_dump()
+        return out
+
+    try:
+        llm_conc = max(1, min(8, int(os.environ.get('COWORLD_LLM_CONCURRENCY', '1'))))
+    except (TypeError, ValueError):
+        llm_conc = 1
+    if llm_conc > 1 and len(groups) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(groups), llm_conc)) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, run_group, g) for g in groups]
+            parts = [f.result() for f in futs]
+    else:
+        parts = [run_group(g) for g in groups]
+    result = {}
+    for part in parts:
+        result.update(part)
     return result
 
 

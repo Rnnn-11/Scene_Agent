@@ -199,6 +199,40 @@ def test_resume_past_exhausted_retry9_429_into_retry10_and_cap_per_run(tmp_path,
     assert [p.name for p in resumed] == ['retry-12']
 
 
+def test_fenced_json_and_opt_in_llm_concurrency(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    # 1. Markdown-fenced JSON is cleanly parsed without wasted validation retries.
+    a, b = images(tmp_path, 1, 15), images(tmp_path, 1, 25)
+    monkeypatch.setattr(
+        CodexAgent,
+        'invoke',
+        lambda *args, **kwargs: '```json\n{"winner": "B", "accepted": true, "gain": 0.2}\n```',
+    )
+    verdict = drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert verdict.accepted and verdict.winner == 'B'
+
+    # 2. COWORLD_LLM_CONCURRENCY=3 runs independent inspect batches in parallel.
+    monkeypatch.setenv('COWORLD_LLM_CONCURRENCY', '3')
+    views = images(tmp_path, 201, 5)
+    counts = dict.fromkeys(views, 600)
+    coverage = {'item': {'per_view': counts, 'components': {}}}
+    cfg = V5Config(model_config_frozen={'author': {'model': 'mock', 'effort': 'high', 'timeout_s': 1}})
+    ir = SimpleNamespace(nodes=[SimpleNamespace(id='item', region='zone')], prototype_map=dict, model_dump=dict)
+    write(tmp_path / 'case.json', {'must_have': ['fixture']})
+
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def parallel_invoke(self, stage, root, log, payload, **kwargs):
+        barrier.wait()  # Proves all 3 batches enter invoke() concurrently
+        return {'scores': {'item': {'geometry': 0.8, 'material': 0.8, 'spatial': 0.8, 'issues': []}}}
+
+    monkeypatch.setattr(CodexAgent, 'invoke', parallel_invoke)
+    res = make_live_drivers(tmp_path, cfg).inspect_fn(ir, {'rgb_paths': views, 'coverage': coverage}, tmp_path, None)
+    assert res['item']['geometry'] == 0.8
+
+
 def test_final_sheets_preserve_every_view(tmp_path, monkeypatch):
     views = images(tmp_path, 35, 11)
 

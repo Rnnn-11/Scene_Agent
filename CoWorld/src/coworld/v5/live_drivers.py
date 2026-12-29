@@ -1,9 +1,12 @@
 """Serial Codex drivers. Only validated text is applied to the disposable Blender sources."""
 
+import contextvars
 import json
 import os
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -81,14 +84,25 @@ def _changed_members(before, after, node_to_proto, pair):
     return changed
 
 
+_VISUAL_LOG_LOCK = threading.Lock()
+
+
+def _llm_concurrency() -> int:
+    try:
+        return max(1, min(8, int(os.environ.get('COWORLD_LLM_CONCURRENCY', '1'))))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _record_visual_consumption(run: Path, *, stage: str, attachments: list[dict]) -> None:
     """Append verifiable visual-attachment consumption receipt for Codex calls."""
     if not attachments:
         return
     out = Path(run) / 'v531/visual-consumption.jsonl'
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps({'stage': stage, 'count': len(attachments), 'attachments': attachments}) + '\n')
+    line = json.dumps({'stage': stage, 'count': len(attachments), 'attachments': attachments}) + '\n'
+    with _VISUAL_LOG_LOCK, out.open('a', encoding='utf-8') as fh:
+        fh.write(line)
 
 
 class Proposal(Strict):
@@ -173,6 +187,8 @@ def _effective_effort(stage: str, configured: str, *, judge: bool = False, criti
 
 def make_live_drivers(run, cfg, *, cached_only=False):
     run = Path(run).resolve()
+    llm_conc = _llm_concurrency()
+    llm_sem = threading.Semaphore(llm_conc) if llm_conc > 1 else None
 
     def call(
         stage, context, schema, images=(), *, judge=False, check=None, candidates=None, once=False
@@ -194,7 +210,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload = dict(input=context, response_schema=schema.model_json_schema())
         images = [Path(p) for p in images]
 
-        with tempfile.TemporaryDirectory() as tmp, wait_for(lock(run.parent / '.v5-model.lock'), 'model_wait'):
+        guard = llm_sem if llm_sem is not None else lock(run.parent / '.v5-model.lock')
+        with tempfile.TemporaryDirectory() as tmp, wait_for(guard, 'model_wait'):
             root = Path(tmp)
             attachments = []
             for i, path in enumerate(images):
@@ -351,9 +368,20 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                                         time.sleep(delay)
                 response = None
                 try:
-                    response = schema.model_validate(
-                        json.loads(raw) if isinstance(raw, str) else raw
-                    )
+                    if isinstance(raw, str):
+                        try:
+                            parsed = json.loads(raw)
+                        except ValueError:
+                            stripped = raw.strip()
+                            if stripped.startswith('```') and stripped.endswith('```'):
+                                inner = stripped.split('\n', 1)[1] if '\n' in stripped else ''
+                                inner = inner[:-3].strip()
+                                parsed = json.loads(inner)
+                            else:
+                                raise
+                    else:
+                        parsed = raw
+                    response = schema.model_validate(parsed)
                     return check(response) if check else response
                 except (ValueError, Failure) as exc:
                     if cached_only:
@@ -721,12 +749,13 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 raise Failure('invalid_inspection', 'unknown target')
             return {key: val.model_dump() for key, val in out.scores.items()}
 
-        batches = []
         # At most eight 3x3 sheets per request. Preserve every original view.
         batch_size = 12 if active else 72
         count = (len(names) + batch_size - 1) // batch_size
         width = (len(names) + count - 1) // count
-        for start in range(0, len(names), width):
+        starts = list(range(0, len(names), width))
+
+        def run_batch(start):
             group = names[start : start + width]
             payload = {
                 'scene': scene,
@@ -743,19 +772,23 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     payload['coverage'] = {k:v for k,v in payload['coverage'].items() if k in subjects}
                 payload['cameras'] = [c for c in cap['cameras'] if c['name'] in group]
                 payload['temporal'] = {k: cap['temporal'].get(k) for k in group}
-                batches.append(call('p4_inspect', payload, p4_quality.Inspection,
-                                    [views[name] for name in group],
-                                    check=lambda out: p4_quality.measured(ir, cap, group, validate(out))))
-                continue
-            batches.append(
-                call(
-                    'v5_inspect',
-                    payload,
-                    Inspection,
-                    [views[name] for name in group],
-                    check=validate,
-                )
+                return call('p4_inspect', payload, p4_quality.Inspection,
+                            [views[name] for name in group],
+                            check=lambda out: p4_quality.measured(ir, cap, group, validate(out)))
+            return call(
+                'v5_inspect',
+                payload,
+                Inspection,
+                [views[name] for name in group],
+                check=validate,
             )
+
+        if llm_conc > 1 and len(starts) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(starts), llm_conc)) as pool:
+                futs = [pool.submit(contextvars.copy_context().run, run_batch, s) for s in starts]
+                batches = [f.result() for f in futs]
+        else:
+            batches = [run_batch(s) for s in starts]
         if active:
             return {k: p4_quality.combine([b[k] for b in batches if k in b])
                     for k in sorted({k for b in batches for k in b})}
@@ -880,8 +913,9 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         if 'weights' in meta:
             from .p4_judge import Comparison, aggregate, assessable_motion
             keys = list(a)
-            rows = []
-            for start in range(0, len(keys), 8):
+            starts = list(range(0, len(keys), 8))
+
+            def run_group(start):
                 group = keys[start:start + 8]
                 frames = meta.get('frames', [])[start:start+8]
                 sequences = meta.get('sequences', [])[start:start+8]
@@ -894,13 +928,20 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                         if i not in motion:
                             pair.A.motion = pair.B.motion = None
                     return row
-                rows.append(call('p4_compare', dict(A=group, B=group, weights=meta['weights'],
-                                                   frames=frames, sequences=sequences,
-                                                   **({'targeted_checks': meta['checks'],
-                                                       'task': 'Compare both sides against these issues. Prefer a clear fix with no substantive regression.'}
-                                                      if meta.get('checks') else {})),
-                                 Comparison, [views[k] for views in (a, b) for k in group],
-                                 check=validate, judge=True))
+                return call('p4_compare', dict(A=group, B=group, weights=meta['weights'],
+                                               frames=frames, sequences=sequences,
+                                               **({'targeted_checks': meta['checks'],
+                                                   'task': 'Compare both sides against these issues. Prefer a clear fix with no substantive regression.'}
+                                                  if meta.get('checks') else {})),
+                            Comparison, [views[k] for views in (a, b) for k in group],
+                            check=validate, judge=True)
+
+            if llm_conc > 1 and len(starts) > 1:
+                with ThreadPoolExecutor(max_workers=min(len(starts), llm_conc)) as pool:
+                    futs = [pool.submit(contextvars.copy_context().run, run_group, s) for s in starts]
+                    rows = [f.result() for f in futs]
+            else:
+                rows = [run_group(s) for s in starts]
             return aggregate(rows, keys, meta['weights'], flexible=bool(meta.get('flexible')))
 
         def compare_group(keys):

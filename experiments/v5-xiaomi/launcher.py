@@ -14,7 +14,7 @@ from pathlib import Path
 from local_blender import stage_blender
 
 ROOT = Path(__file__).resolve().parents[2] / 'CoWorld'
-CONFIG = ROOT / 'configs/v5-xiaomi.yaml'
+CONFIG = Path(os.environ['COWORLD_CONFIG']).resolve() if os.environ.get('COWORLD_CONFIG') else ROOT / 'configs/v5-xiaomi.yaml'
 TOOLS = ROOT.parent / 'experiments/official-canal'
 LEGACY = ROOT.parent.parent / 'Agent_tryout'
 CLI = [sys.executable, '-u', '-m', 'coworld.cli', '--config', str(CONFIG)]
@@ -140,11 +140,16 @@ def environment():
     if blender.is_relative_to('/mnt'):
         blender = stage_blender(blender, Path(f'/tmp/coworld-v5-blender-{os.getuid()}'))
     print('Blender executable', blender, flush=True)
+    try:
+        llm_conc = max(1, min(8, int(env.get('COWORLD_LLM_CONCURRENCY', '1'))))
+    except (TypeError, ValueError):
+        llm_conc = 1
+    codex_dir = TOOLS / ('bin' if llm_conc > 1 else 'serial')
     env.update(
         MIFY_CODEX_BIN=str(real),
         MIFY_RESPONSES_BASE_URL='http://model.mify.ai.srv/v1',
         PATH=os.pathsep.join(
-            [str(TOOLS / 'serial'), str(real.parent), str(blender.parent), env['PATH']]
+            [str(codex_dir), str(real.parent), str(blender.parent), env['PATH']]
         ),
     )
     if Path(shutil.which('blender', path=env['PATH']) or '').resolve() != blender.resolve():
