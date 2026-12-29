@@ -196,3 +196,53 @@ def test_qwen_idle_release_then_restart(tmp_path):
         assert client._gpu_lock_cm is None and client._proc is None
         client.edit(image=source, prompt="Brass", out=tmp_path / "new.png")
         assert client.telemetry["restarts"] == 1
+
+
+def test_qwen_idle_release_still_arms_after_failed_edit(tmp_path, monkeypatch):
+    from coworld.guidance.qwen_daemon import QwenDaemonClient
+
+    source = tmp_path / "src.png"
+    Image.new("RGB", (64, 64), (90, 120, 180)).save(source)
+    with QwenDaemonClient(
+        lazy=True, mock=True, idle_release_s=0.05, gpu_lock_path=tmp_path / "gpu.lock"
+    ) as client:
+        orig_read = client._read_json_line
+
+        def fake_read(timeout_s):
+            res = orig_read(timeout_s)
+            if res.get("id"):
+                return {"id": res["id"], "status": "error", "error": "boom"}
+            return res
+
+        monkeypatch.setattr(client, "_read_json_line", fake_read)
+        with pytest.raises(Failure, match="boom"):
+            client.edit(image=source, prompt="Wood grain", out=tmp_path / "dst.png")
+        for _ in range(100):
+            if client._gpu_lock_cm is None:
+                break
+            time.sleep(0.05)
+        assert client._gpu_lock_cm is None and client._proc is None
+
+
+def test_idle_gpu_job_kills_unresponsive_supervisor_on_teardown(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+    from coworld.guidance import idle_gpu
+
+    job = tmp_path / "job.sh"
+    job.write_text("#!/bin/sh\nexit 0\n")
+    job.chmod(0o755)
+    monkeypatch.setenv("COWORLD_IDLE_GPU_JOB", str(job))
+
+    killed = []
+    fake_proc = Mock()
+    fake_proc.pid = 424242
+    fake_proc.stdin = Mock()
+    fake_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="sup", timeout=12), 0]
+    monkeypatch.setattr(idle_gpu.subprocess, "Popen", lambda *a, **kw: fake_proc)
+    monkeypatch.setattr(idle_gpu.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    with idle_gpu_job(tmp_path, tmp_path / "gpu.lock"):
+        pass
+    assert killed == [(424242, idle_gpu.signal.SIGKILL)]
+    assert fake_proc.wait.call_count == 2

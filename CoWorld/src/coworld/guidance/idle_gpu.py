@@ -35,6 +35,12 @@ def _yield_group(proc):
             time.sleep(0.1)
         os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()
+    # Wait briefly for any non-exec child in the process group to finish tearing down.
+    with suppress(ProcessLookupError):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
 
 
 def _supervise(lock, executable, delay):
@@ -155,8 +161,14 @@ def idle_gpu_job(run, lock, *, delay=90):
         try:
             yield
         finally:
-            supervisor.stdin.close()
-            supervisor.wait(timeout=12)
+            with suppress(OSError):
+                supervisor.stdin.close()
+            try:
+                supervisor.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(supervisor.pid, signal.SIGKILL)
+                supervisor.wait()
 
 
 if __name__ == "__main__":

@@ -172,6 +172,15 @@ class QwenDaemonClient:
         self.telemetry["load_s"] = round(self.telemetry["load_s"] + float(handshake.get("load_s", 0.0)), 3)
         return handshake
 
+    def _arm_idle_timer_unlocked(self) -> None:
+        if not self._idle_seconds or self._proc is None or self._proc.poll() is not None:
+            return
+        if self._idle_timer:
+            self._idle_timer.cancel()
+        self._idle_timer = threading.Timer(self._idle_seconds, self._expire_idle)
+        self._idle_timer.daemon = True
+        self._idle_timer.start()
+
     def _expire_idle(self):
         with self._lock:
             if self._idle_timer is threading.current_thread():
@@ -196,63 +205,63 @@ class QwenDaemonClient:
         if not src.is_file():
             raise Failure("missing_input", f"Source image does not exist: {src}")
         with self._lock:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
             last_exc = None
-            for attempt in range(2):
-                if self._proc is None or self._proc.poll() is not None:
-                    self._start_unlocked()
-                self._seq += 1
-                req_id = f"req-{self._seq:04d}"
-                payload = {
-                    "id": req_id,
-                    "image": str(src),
-                    "extra_images": [str(Path(p).resolve()) for p in extra_images],
-                    "prompt": prompt,
-                    "negative_prompt": negative_prompt,
-                    "out": str(dst),
-                    "steps": int(self.default_steps if steps is None else steps),
-                    "seed": int(seed),
-                    "true_cfg_scale": float(true_cfg_scale),
-                }
-                try:
-                    assert self._proc is not None and self._proc.stdin is not None
-                    self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                    self._proc.stdin.flush()
-                    resp = self._read_json_line(self.request_timeout_s)
-                except (BrokenPipeError, Failure) as exc:
-                    last_exc = exc
-                    self._close_unlocked()
-                    if attempt == 0:
-                        continue
-                    raise
-                if resp.get("id") != req_id:
-                    self._close_unlocked()
-                    raise Failure("qwen_daemon_protocol", f"Mismatched response id: {resp.get('id')} != {req_id}")
-                if resp.get("status") != "ok":
-                    raise Failure("qwen_image_process_failed", str(resp.get("error", "unknown error")))
-                if self._idle_seconds:
-                    if self._idle_timer:
-                        self._idle_timer.cancel()
-                    self._idle_timer = threading.Timer(self._idle_seconds, self._expire_idle)
-                    self._idle_timer.daemon = True
-                    self._idle_timer.start()
-                self.telemetry["requests"] += 1
-                self.telemetry["total_inference_s"] = round(
-                    self.telemetry["total_inference_s"] + float(resp.get("inference_s", 0.0)), 3
-                )
-                self.telemetry["peak_allocated_mib"] = max(
-                    self.telemetry["peak_allocated_mib"],
-                    float(resp.get("peak_allocated_mib", 0.0)),
-                )
-                return {
-                    **resp,
-                    "backend": self.telemetry["backend"],
-                    "device": self.ready_info.get("device"),
-                    "class_name": self.ready_info.get("class_name"),
-                    "charged_usd": "not_obtained",
-                    "llm_tokens": 0,
-                    "geometry_eligible": False,
-                }
-            raise last_exc or Failure("qwen_daemon_exited", "Qwen daemon request failed")
+            try:
+                for attempt in range(2):
+                    if self._proc is None or self._proc.poll() is not None:
+                        self._start_unlocked()
+                    self._seq += 1
+                    req_id = f"req-{self._seq:04d}"
+                    payload = {
+                        "id": req_id,
+                        "image": str(src),
+                        "extra_images": [str(Path(p).resolve()) for p in extra_images],
+                        "prompt": prompt,
+                        "negative_prompt": negative_prompt,
+                        "out": str(dst),
+                        "steps": int(self.default_steps if steps is None else steps),
+                        "seed": int(seed),
+                        "true_cfg_scale": float(true_cfg_scale),
+                    }
+                    try:
+                        assert self._proc is not None and self._proc.stdin is not None
+                        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        self._proc.stdin.flush()
+                        resp = self._read_json_line(self.request_timeout_s)
+                    except (BrokenPipeError, Failure) as exc:
+                        last_exc = exc
+                        self._close_unlocked()
+                        if attempt == 0:
+                            continue
+                        raise
+                    if resp.get("id") != req_id:
+                        self._close_unlocked()
+                        raise Failure("qwen_daemon_protocol", f"Mismatched response id: {resp.get('id')} != {req_id}")
+                    if resp.get("status") != "ok":
+                        raise Failure("qwen_image_process_failed", str(resp.get("error", "unknown error")))
+                    self.telemetry["requests"] += 1
+                    self.telemetry["total_inference_s"] = round(
+                        self.telemetry["total_inference_s"] + float(resp.get("inference_s", 0.0)), 3
+                    )
+                    self.telemetry["peak_allocated_mib"] = max(
+                        self.telemetry["peak_allocated_mib"],
+                        float(resp.get("peak_allocated_mib", 0.0)),
+                    )
+                    return {
+                        **resp,
+                        "backend": self.telemetry["backend"],
+                        "device": self.ready_info.get("device"),
+                        "class_name": self.ready_info.get("class_name"),
+                        "charged_usd": "not_obtained",
+                        "llm_tokens": 0,
+                        "geometry_eligible": False,
+                    }
+                raise last_exc or Failure("qwen_daemon_exited", "Qwen daemon request failed")
+            finally:
+                self._arm_idle_timer_unlocked()
 
     def close(self) -> None:
         with self._lock:
