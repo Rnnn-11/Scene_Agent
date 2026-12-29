@@ -1133,7 +1133,20 @@ def _ensure_precheck_closed(rec) -> bool:
     return bool(val)
 
 
-def _mesh_eval_for_precheck(obj, graph):
+def _is_material_transparent_cached(mat, cache):
+    if mat is None:
+        return False
+    if cache is None:
+        return _is_material_transparent(mat)
+    key = mat.as_pointer()
+    val = cache.get(key)
+    if val is None:
+        val = _is_material_transparent(mat)
+        cache[key] = val
+    return val
+
+
+def _mesh_eval_for_precheck(obj, graph, mat_cache=None):
     evaluated = obj.evaluated_get(graph)
     mesh = evaluated.to_mesh()
     try:
@@ -1164,7 +1177,7 @@ def _mesh_eval_for_precheck(obj, graph):
             (float(mn[2]), float(mx[2])),
         ]
         transparent = bool(obj.get('coworld_transparent')) or any(
-            _is_material_transparent(slot.material) for slot in obj.material_slots
+            _is_material_transparent_cached(slot.material, mat_cache) for slot in obj.material_slots
         )
         # Deterministic evenly spaced surface sample points (triangle centroids) for hollow/concave targets.
         n_valid = len(tris_np)
@@ -1187,12 +1200,12 @@ def _mesh_eval_for_precheck(obj, graph):
         evaluated.to_mesh_clear()
 
 
-def _mesh_stub_for_precheck(obj, graph):
+def _mesh_stub_for_precheck(obj, graph, mat_cache=None):
     """Cheap conservative world-AABB stub; builds full BVH lazily only when a ray or probe intersects."""
     evaluated = obj.evaluated_get(graph)
     bb = getattr(evaluated, 'bound_box', None)
     if not bb:
-        return _mesh_eval_for_precheck(obj, graph)
+        return _mesh_eval_for_precheck(obj, graph, mat_cache=mat_cache)
     mw = evaluated.matrix_world
     corners = [mw @ Vector(c) for c in bb]
     bounds = [
@@ -1201,7 +1214,7 @@ def _mesh_stub_for_precheck(obj, graph):
         (min(p[2] for p in corners), max(p[2] for p in corners)),
     ]
     transparent = bool(obj.get('coworld_transparent')) or any(
-        _is_material_transparent(slot.material) for slot in obj.material_slots
+        _is_material_transparent_cached(slot.material, mat_cache) for slot in obj.material_slots
     )
     return dict(
         obj=obj,
@@ -1300,8 +1313,79 @@ def _ray_hits_aabb(ox, oy, oz, ix, iy, iz, max_d, bounds, eps=1e-4):
     return tmax >= 0.0 and tmin <= tmax and tmin <= max_d
 
 
+def _frustum_indices(pos_arr, forward, right_v, up_v, tan_half_x, tan_half_y, c_arr, h_arr, eps=1e-3):
+    """Conservative 5-plane camera frustum AABB cull; zero false negatives for any ray inside |ndc|<=1, z>0."""
+    if len(c_arr) == 0:
+        return np.empty(0, dtype=np.intp)
+    fwd = np.array([forward.x, forward.y, forward.z], dtype=np.float64)
+    rgt = np.array([right_v.x, right_v.y, right_v.z], dtype=np.float64)
+    upn = np.array([up_v.x, up_v.y, up_v.z], dtype=np.float64)
+    planes = np.array(
+        [
+            fwd,
+            rgt + fwd * tan_half_x,
+            -rgt + fwd * tan_half_x,
+            upn + fwd * tan_half_y,
+            -upn + fwd * tan_half_y,
+        ],
+        dtype=np.float64,
+    )
+    dc = c_arr - pos_arr
+    proj = dc @ planes.T + h_arr @ np.abs(planes.T)
+    return np.flatnonzero(np.all(proj >= -eps, axis=1))
+
+
+def _iter_batch_aabb_hits(pos_arr, lo_sub, hi_sub, sub_idx, rdirs_np, max_d_np, *, eps=1e-4, chunk=64):
+    """Vectorized float64 ray-AABB slab test yielding (entry_indices, tmin_values) sorted by tmin ascending."""
+    n_rays = len(rdirs_np)
+    if n_rays == 0:
+        return
+    if len(sub_idx) == 0:
+        for _ in range(n_rays):
+            yield (), ()
+        return
+    dx0 = lo_sub[:, 0] - eps - pos_arr[0]
+    dx1 = hi_sub[:, 0] + eps - pos_arr[0]
+    dy0 = lo_sub[:, 1] - eps - pos_arr[1]
+    dy1 = hi_sub[:, 1] + eps - pos_arr[1]
+    dz0 = lo_sub[:, 2] - eps - pos_arr[2]
+    dz1 = hi_sub[:, 2] + eps - pos_arr[2]
+    nz = np.abs(rdirs_np) > 1e-12
+    safe = np.where(nz, rdirs_np, 1.0)
+    inv = np.where(nz, 1.0 / safe, np.where(rdirs_np >= 0.0, 1e18, -1e18))
+    for s in range(0, n_rays, chunk):
+        e = min(n_rays, s + chunk)
+        ix = inv[s:e, 0:1]
+        iy = inv[s:e, 1:2]
+        iz = inv[s:e, 2:3]
+        tx1 = dx0 * ix
+        tx2 = dx1 * ix
+        tmin = np.minimum(tx1, tx2)
+        tmax = np.maximum(tx1, tx2)
+        ty1 = dy0 * iy
+        ty2 = dy1 * iy
+        tmin = np.maximum(tmin, np.minimum(ty1, ty2))
+        tmax = np.minimum(tmax, np.maximum(ty1, ty2))
+        tz1 = dz0 * iz
+        tz2 = dz1 * iz
+        tmin = np.maximum(tmin, np.minimum(tz1, tz2))
+        tmax = np.minimum(tmax, np.maximum(tz1, tz2))
+        hit = (tmax >= 0.0) & (tmin <= tmax) & (tmin <= max_d_np[s:e, None])
+        for row_i in range(e - s):
+            cols = np.flatnonzero(hit[row_i])
+            if cols.size == 0:
+                yield (), ()
+            elif cols.size == 1:
+                c0 = int(cols[0])
+                yield (int(sub_idx[c0]),), (float(tmin[row_i, c0]),)
+            else:
+                t_vals = tmin[row_i, cols]
+                ord_i = np.argsort(t_vals, kind='mergesort')
+                yield sub_idx[cols[ord_i]].tolist(), t_vals[ord_i].tolist()
+
+
 def precheck(req):
-    """Pure-script deterministic camera precheck with AABB-lazy BVH, lazy closedness, and static caching."""
+    """Pure-script deterministic camera precheck with AABB-lazy BVH, frustum-culled NumPy ray tests, and static caching."""
     t_total = time.perf_counter()
     scene = bpy.context.scene
     cameras_req = req.get('cameras', [])
@@ -1317,6 +1401,7 @@ def precheck(req):
     }
     tracks = {obj['track']: obj for obj in scene.objects if obj.type == 'CAMERA' and 'track' in obj}
     static_cache = {}
+    mat_trans_cache = {}
     eval_ms = 0.0
     bvh_ms = 0.0
     per_cam_ms = []
@@ -1339,7 +1424,7 @@ def precheck(req):
         if tree is not None:
             return tree
         tb0 = time.perf_counter()
-        built = _mesh_eval_for_precheck(rec['obj'], graph)
+        built = _mesh_eval_for_precheck(rec['obj'], graph, mat_cache=mat_trans_cache)
         bvh_ms += (time.perf_counter() - tb0) * 1000.0
         if built is None:
             rec['empty'] = True
@@ -1364,14 +1449,32 @@ def precheck(req):
                 if not dynamic_objs[obj.name]:
                     rec = static_cache.get(obj.name)
                     if rec is None:
-                        rec = _mesh_stub_for_precheck(obj, graph)
+                        rec = _mesh_stub_for_precheck(obj, graph, mat_cache=mat_trans_cache)
                         if rec is not None:
                             static_cache[obj.name] = rec
                 else:
-                    rec = _mesh_stub_for_precheck(obj, graph)
+                    rec = _mesh_stub_for_precheck(obj, graph, mat_cache=mat_trans_cache)
                 if rec is not None and not rec.get('empty'):
                     entries.append(rec)
                     by_nid.setdefault(nid, []).append(rec)
+        if entries:
+            lo_arr = np.array(
+                [[r['bounds'][0][0], r['bounds'][1][0], r['bounds'][2][0]] for r in entries],
+                dtype=np.float64,
+            )
+            hi_arr = np.array(
+                [[r['bounds'][0][1], r['bounds'][1][1], r['bounds'][2][1]] for r in entries],
+                dtype=np.float64,
+            )
+            c_arr = 0.5 * (lo_arr + hi_arr)
+            h_arr = 0.5 * (hi_arr - lo_arr)
+            opaque_mask = np.array([not r['transparent'] for r in entries], dtype=bool)
+        else:
+            lo_arr = np.empty((0, 3), dtype=np.float64)
+            hi_arr = np.empty((0, 3), dtype=np.float64)
+            c_arr = np.empty((0, 3), dtype=np.float64)
+            h_arr = np.empty((0, 3), dtype=np.float64)
+            opaque_mask = np.empty(0, dtype=bool)
         bvh_ms += (time.perf_counter() - t1) * 1000.0
 
         for orig_idx, cam in group_cams:
@@ -1402,19 +1505,26 @@ def precheck(req):
             uncertain_reasons = []
 
             # 1. Multi-direction ray parity containment check & nearest surface distance.
-            # Sort by AABB lower-bound distance so distant objects are pruned without BVH builds.
+            # Vectorized AABB lower-bound distance so distant objects are pruned without BVH builds.
             ox, oy, oz = pos_w.x, pos_w.y, pos_w.z
+            pos_arr = np.array([ox, oy, oz], dtype=np.float64)
             nearest_dist = math.inf
             nearest_sq = math.inf
-            ordered_entries = sorted(
-                ((_point_aabb_dist_sq(pos_w, rec['bounds']), idx, rec) for idx, rec in enumerate(entries)),
-                key=lambda item: (item[0], item[1]),
-            )
-            for d2_lb, _, rec in ordered_entries:
-                if rec.get('empty'):
-                    continue
+            if entries:
+                d_lo = np.maximum(0.0, lo_arr - pos_arr)
+                d_hi = np.maximum(0.0, pos_arr - hi_arr)
+                d2_arr = np.sum((d_lo + d_hi) ** 2, axis=1)
+                order = np.argsort(d2_arr, kind='mergesort')
+            else:
+                d2_arr = np.empty(0, dtype=np.float64)
+                order = ()
+            for ei in order:
+                d2_lb = float(d2_arr[ei])
                 if d2_lb > 1e-7 and d2_lb >= nearest_sq:
                     break
+                rec = entries[int(ei)]
+                if rec.get('empty'):
+                    continue
                 tree = ensure_bvh(rec, graph)
                 if tree is None:
                     continue
@@ -1437,8 +1547,10 @@ def precheck(req):
                     uncertain_reasons.append('open_mesh_parity:' + rec['nid'])
 
             # 2. Adaptive near-plane & 4 frustum-corner penetration check (uses actual clip_start, not rigid 0.35m).
-            half_w = math.tan(fov_rad * 0.5) * clip_start
-            half_h = half_w / aspect
+            tan_half_x = math.tan(fov_rad * 0.5)
+            tan_half_y = tan_half_x / aspect
+            half_w = tan_half_x * clip_start
+            half_h = tan_half_y * clip_start
             corner_rays = [
                 (forward * clip_start + right_v * sx * half_w + up_v * sy * half_h)
                 for sx in (-1.0, 1.0)
@@ -1448,25 +1560,43 @@ def precheck(req):
             if math.isfinite(nearest_dist) and nearest_dist < clip_start * 0.9:
                 near_penetration = True
                 reasons.append('near_clip_penetration')
-            else:
-                for vec in corner_rays:
-                    d_len = vec.length
-                    d_dir = vec.normalized()
-                    ix, iy, iz = _inv_ray(d_dir)
-                    d_lim = d_len * 1.05
-                    for rec in entries:
-                        if rec['transparent'] or rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, d_lim, rec['bounds']):
-                            continue
-                        tree = ensure_bvh(rec, graph)
-                        if tree is None:
-                            continue
-                        hloc, _, _, hdist = tree.ray_cast(pos_w, d_dir, d_lim)
-                        if hloc is not None and hdist < d_len:
-                            near_penetration = True
-                            reasons.append('near_plane_corner_clipped:' + rec['nid'])
+            elif entries:
+                max_corner_lim = max(vec.length for vec in corner_rays) * 1.05
+                near_clip_idx = np.flatnonzero(opaque_mask & (d2_arr <= (max_corner_lim + 1e-3) ** 2))
+                if near_clip_idx.size:
+                    near_clip_entries = [entries[int(i)] for i in near_clip_idx]
+                    for vec in corner_rays:
+                        d_len = vec.length
+                        d_dir = vec.normalized()
+                        ix, iy, iz = _inv_ray(d_dir)
+                        d_lim = d_len * 1.05
+                        for rec in near_clip_entries:
+                            if rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, d_lim, rec['bounds']):
+                                continue
+                            tree = ensure_bvh(rec, graph)
+                            if tree is None:
+                                continue
+                            hloc, _, _, hdist = tree.ray_cast(pos_w, d_dir, d_lim)
+                            if hloc is not None and hdist < d_len:
+                                near_penetration = True
+                                reasons.append('near_plane_corner_clipped:' + rec['nid'])
+                                break
+                        if near_penetration:
                             break
-                    if near_penetration:
-                        break
+
+            # Precompute frustum subset lazily only if step 3 or step 4 runs.
+            vis_idx = None
+            lo_vis = None
+            hi_vis = None
+
+            def ensure_frustum():
+                nonlocal vis_idx, lo_vis, hi_vis
+                if vis_idx is None:
+                    vis_idx = _frustum_indices(
+                        pos_arr, forward, right_v, up_v, tan_half_x, tan_half_y, c_arr, h_arr
+                    )
+                    lo_vis = lo_arr[vis_idx]
+                    hi_vis = hi_arr[vis_idx]
 
             # 3. Multi-point visible surface check for target_node_id (supports hollow/concave targets & transparent occluders).
             target_nid = cam.get('target_node_id')
@@ -1478,12 +1608,14 @@ def precheck(req):
                 target_recs = [rec for rec in by_nid[target_nid] if ensure_bvh(rec, graph) is not None]
                 sample_pts = [pt for rec in target_recs for pt in (rec['sample_pts'] or ())]
                 if sample_pts:
+                    ensure_frustum()
                     in_frustum = 0
                     visible = 0
                     trans_hits = 0
                     xs, ys = [], []
-                    tan_half_x = math.tan(fov_rad * 0.5)
-                    tan_half_y = tan_half_x / aspect
+                    ray_vecs = []
+                    ray_dirs = []
+                    ray_max_d = []
                     for pt in sample_pts:
                         rel = pt - pos_w
                         z = rel.dot(forward)
@@ -1497,11 +1629,23 @@ def precheck(req):
                             ys.append((y_ndc * 0.5 + 0.5) * height)
                             dist_pt = rel.length
                             rdir = rel / dist_pt
-                            ix, iy, iz = _inv_ray(rdir)
-                            best_d = dist_pt + 0.02
+                            ray_vecs.append(rdir)
+                            ray_dirs.append((rdir.x, rdir.y, rdir.z))
+                            ray_max_d.append(dist_pt + 0.02)
+                    if ray_dirs:
+                        rdirs_np = np.array(ray_dirs, dtype=np.float64)
+                        max_d_np = np.array(ray_max_d, dtype=np.float64)
+                        for r_idx, (cands, tmins) in enumerate(
+                            _iter_batch_aabb_hits(pos_arr, lo_vis, hi_vis, vis_idx, rdirs_np, max_d_np)
+                        ):
+                            rdir = ray_vecs[r_idx]
+                            best_d = ray_max_d[r_idx]
                             best_rec = None
-                            for rec in entries:
-                                if rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                            for k_idx, t_entry in zip(cands, tmins):
+                                if t_entry > best_d:
+                                    break
+                                rec = entries[k_idx]
+                                if rec.get('empty'):
                                     continue
                                 tree = ensure_bvh(rec, graph)
                                 if tree is None:
@@ -1517,6 +1661,9 @@ def precheck(req):
                     total_pts = float(len(sample_pts))
                     # Also cast a 3x3 screen-space frustum ray grid so close-ups of large flat faces
                     # (whose triangle centroids lie outside the narrow frustum) are detected accurately.
+                    g3_ndc = []
+                    g3_vecs = []
+                    g3_dirs = []
                     for sy_ndc in (-0.35, 0.0, 0.35):
                         for sx_ndc in (-0.35, 0.0, 0.35):
                             rdir = (
@@ -1524,38 +1671,50 @@ def precheck(req):
                                 + right_v * (sx_ndc * tan_half_x)
                                 + up_v * (sy_ndc * tan_half_y)
                             ).normalized()
-                            ix, iy, iz = _inv_ray(rdir)
-                            best_d = math.inf
-                            best_rec = None
-                            for rec in entries:
-                                if rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
-                                    continue
-                                tree = ensure_bvh(rec, graph)
-                                if tree is None:
-                                    continue
-                                hloc, _, _, hdist = (
-                                    tree.ray_cast(pos_w, rdir, best_d)
-                                    if math.isfinite(best_d)
-                                    else tree.ray_cast(pos_w, rdir)
-                                )
-                                if hloc is not None and hdist > clip_start and hdist < best_d:
-                                    best_d = hdist
-                                    best_rec = rec
-                            if best_rec is not None and best_rec['nid'] == target_nid:
-                                in_frustum += 1
-                                visible += 1
-                                total_pts += 1.0
-                                xs.append((sx_ndc * 0.5 + 0.5) * width)
-                                ys.append((sy_ndc * 0.5 + 0.5) * height)
-                            elif best_rec is not None and best_rec['transparent']:
-                                # Check if target sits behind this transparent occluder along the same screen ray.
-                                for trec in target_recs:
-                                    thit, _, _, tdist = trec['tree'].ray_cast(pos_w, rdir)
-                                    if thit is not None and tdist > best_d:
-                                        in_frustum += 1
-                                        trans_hits += 1
-                                        total_pts += 1.0
-                                        break
+                            g3_ndc.append((sx_ndc, sy_ndc))
+                            g3_vecs.append(rdir)
+                            g3_dirs.append((rdir.x, rdir.y, rdir.z))
+                    g3_rdirs_np = np.array(g3_dirs, dtype=np.float64)
+                    g3_max_np = np.full(len(g3_dirs), np.inf, dtype=np.float64)
+                    for r_idx, (cands, tmins) in enumerate(
+                        _iter_batch_aabb_hits(pos_arr, lo_vis, hi_vis, vis_idx, g3_rdirs_np, g3_max_np)
+                    ):
+                        sx_ndc, sy_ndc = g3_ndc[r_idx]
+                        rdir = g3_vecs[r_idx]
+                        best_d = math.inf
+                        best_rec = None
+                        for k_idx, t_entry in zip(cands, tmins):
+                            if t_entry > best_d:
+                                break
+                            rec = entries[k_idx]
+                            if rec.get('empty'):
+                                continue
+                            tree = ensure_bvh(rec, graph)
+                            if tree is None:
+                                continue
+                            hloc, _, _, hdist = (
+                                tree.ray_cast(pos_w, rdir, best_d)
+                                if math.isfinite(best_d)
+                                else tree.ray_cast(pos_w, rdir)
+                            )
+                            if hloc is not None and hdist > clip_start and hdist < best_d:
+                                best_d = hdist
+                                best_rec = rec
+                        if best_rec is not None and best_rec['nid'] == target_nid:
+                            in_frustum += 1
+                            visible += 1
+                            total_pts += 1.0
+                            xs.append((sx_ndc * 0.5 + 0.5) * width)
+                            ys.append((sy_ndc * 0.5 + 0.5) * height)
+                        elif best_rec is not None and best_rec['transparent']:
+                            # Check if target sits behind this transparent occluder along the same screen ray.
+                            for trec in target_recs:
+                                thit, _, _, tdist = trec['tree'].ray_cast(pos_w, rdir)
+                                if thit is not None and tdist > best_d:
+                                    in_frustum += 1
+                                    trans_hits += 1
+                                    total_pts += 1.0
+                                    break
                     in_frustum_ratio = round(in_frustum / total_pts, 4)
                     visible_ratio = round(visible / total_pts, 4)
                     transparent_ratio = round(trans_hits / total_pts, 4)
@@ -1575,26 +1734,44 @@ def precheck(req):
             near_occluders = []
             foreground_occlusion_warning = False
             if (formal and target_nid is None) or req.get('check_near_occlusion'):
-                tan_half_x = math.tan(fov_rad * 0.5)
-                tan_half_y = tan_half_x / aspect
                 near_thresh = float(req.get('near_occlusion_dist_m', 0.65 if req.get('interior') else 1.8))
                 cam_floor_y = logical(pos_w).y - 1.2
                 occ_counts = {}
                 near_hits = 0
                 grid = (-0.70, -0.35, 0.0, 0.35, 0.70)
-                for sy_ndc in grid:
-                    for sx_ndc in grid:
-                        rdir = (
-                            forward
-                            + right_v * (sx_ndc * tan_half_x)
-                            + up_v * (sy_ndc * tan_half_y)
-                        ).normalized()
-                        ix, iy, iz = _inv_ray(rdir)
+                if entries:
+                    ensure_frustum()
+                    near_sel = vis_idx[opaque_mask[vis_idx] & (d2_arr[vis_idx] <= (near_thresh + 1e-3) ** 2)]
+                else:
+                    near_sel = np.empty(0, dtype=np.intp)
+                if near_sel.size:
+                    lo_near = lo_arr[near_sel]
+                    hi_near = hi_arr[near_sel]
+                    g5_vecs = []
+                    g5_dirs = []
+                    for sy_ndc in grid:
+                        for sx_ndc in grid:
+                            rdir = (
+                                forward
+                                + right_v * (sx_ndc * tan_half_x)
+                                + up_v * (sy_ndc * tan_half_y)
+                            ).normalized()
+                            g5_vecs.append(rdir)
+                            g5_dirs.append((rdir.x, rdir.y, rdir.z))
+                    g5_rdirs_np = np.array(g5_dirs, dtype=np.float64)
+                    g5_max_np = np.full(len(g5_dirs), near_thresh, dtype=np.float64)
+                    for r_idx, (cands, tmins) in enumerate(
+                        _iter_batch_aabb_hits(pos_arr, lo_near, hi_near, near_sel, g5_rdirs_np, g5_max_np)
+                    ):
+                        rdir = g5_vecs[r_idx]
                         best_d = near_thresh
                         best_rec = None
                         best_hit = None
-                        for rec in entries:
-                            if rec['transparent'] or rec.get('empty') or not _ray_hits_aabb(ox, oy, oz, ix, iy, iz, best_d, rec['bounds']):
+                        for k_idx, t_entry in zip(cands, tmins):
+                            if t_entry > best_d:
+                                break
+                            rec = entries[k_idx]
+                            if rec.get('empty'):
                                 continue
                             tree = ensure_bvh(rec, graph)
                             if tree is None:

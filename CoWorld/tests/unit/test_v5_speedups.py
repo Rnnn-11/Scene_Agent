@@ -922,6 +922,88 @@ def test_ensure_preserves_immutable_workspace_across_build_compatible_runner(tmp
     assert rebuilds == ['build']
 
 
+@native
+def test_precheck_scales_to_thousands_of_objects_and_multi_submesh_targets(tmp_path):
+    """Real Blender 5.2 stress test: 2,500 mesh objects sharing Principled materials +
+    a 120-submesh target (2,880 sample rays) + 16 cameras across 4 frames must complete
+    in well under 5 seconds with exact visibility/occlusion results."""
+    import subprocess
+
+    worker = Path(__file__).resolve().parents[2] / 'runtime/blender/v5_runner.py'
+    out_json = tmp_path / 'out_4k.json'
+    script = tmp_path / 'stress_4k.py'
+    script.write_text(f"""
+import json, runpy, sys, time, bpy
+from pathlib import Path
+
+worker = runpy.run_path(sys.argv[-1])
+precheck = worker['precheck']
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+mat = bpy.data.materials.new('SharedOpaque')
+mat.use_nodes = True
+
+# 2,380 background cubes sharing the same shader graph
+bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0.0, 0.0, 0.2))
+base = bpy.context.active_object
+base.data.materials.append(mat)
+base['coworld_id'] = 'bg_0'
+for i in range(1, 2380):
+    o = bpy.data.objects.new(f'BG_{{i}}', base.data)
+    o['coworld_id'] = f'bg_{{i % 80}}'
+    o.location = (((i % 50) - 25) * 1.6, ((i // 50) + 5) * 1.4, 0.2)
+    scene.collection.objects.link(o)
+
+# 120-submesh hero target at world (0, 2, 1.5) (logical [0, 1.5, -2]) -> 120 * 24 = 2,880 sample rays!
+for j in range(120):
+    o = bpy.data.objects.new(f'HeroPart_{{j}}', base.data)
+    o['coworld_id'] = 'hero_tree'
+    o.location = (((j % 12) - 5.5) * 0.15, 2.0 + (j // 60) * 0.2, 0.8 + ((j // 12) % 5) * 0.2)
+    o.scale = (0.3, 0.3, 0.3)
+    scene.collection.objects.link(o)
+
+# Large opaque wall occluding from the +Y (logical -Z) side at world y = 3.5
+bpy.ops.mesh.primitive_cube_add(size=6.0, location=(0.0, 4.5, 2.0))
+wall = bpy.context.active_object
+wall.scale = (1.5, 0.05, 1.0)
+wall.data.materials.append(mat)
+wall['coworld_id'] = 'wall_blk'
+
+cams = []
+frames = [1, 49, 97, 145]
+for i in range(12):
+    cams.append(dict(
+        name=f'clear_{{i}}', frame=frames[i % 4],
+        position=[-2.0 + i * 0.35, 1.5, 3.0], target=[0.0, 1.5, -2.0],
+        fov=50.0, target_node_id='hero_tree',
+    ))
+for i in range(4):
+    cams.append(dict(
+        name=f'blocked_{{i}}', frame=frames[i % 4],
+        position=[0.0, 1.5, -6.5], target=[0.0, 1.5, -2.0],
+        fov=50.0, target_node_id='hero_tree',
+    ))
+
+t0 = time.perf_counter()
+rep = precheck(dict(cameras=cams, width=256, height=192, check_near_occlusion=True))
+elapsed = time.perf_counter() - t0
+Path({str(out_json)!r}).write_text(json.dumps(dict(elapsed=elapsed, rep=rep)))
+""")
+    subprocess.run(
+        ['blender', '-b', '-t', '4', '--factory-startup', '--python-exit-code', '1', '-P',
+         str(script), '--', str(tmp_path), str(tmp_path), str(worker)],
+        check=True,
+        timeout=60,
+    )
+    data = read(out_json)
+    by_name = {r['name']: r for r in data['rep']['results']}
+    assert all(by_name[f'clear_{i}']['status'] == 'valid' and by_name[f'clear_{i}']['visible_ratio'] > 0.5 for i in range(12))
+    assert all(by_name[f'blocked_{i}']['status'] == 'invalid' and 'target_occluded' in by_name[f'blocked_{i}']['reasons'] for i in range(4))
+    assert data['elapsed'] < 5.0, f"4k-object precheck too slow: {data['elapsed']:.2f}s ({data['rep']['timings_ms']})"
+
+
+
 
 
 

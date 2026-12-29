@@ -45,6 +45,7 @@ PARAMETRIC_KIT_PY = (RUNTIME / 'v5_kit.py').read_text()
 # accepted in _ensure() avoids mutating immutable versions/<hash> workspaces in place
 # when a run resumes after a pure-speedup runner update.
 BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS = (
+    'f877b2c9f46cddb17bf49ef55708f774270e711365dfce1dfa74c6cadfb85f47',
     'a7eb1776acc5117b133b0eba739b705115aa372c837f6527b33de81718752cbb',
     'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2',
     'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256',
