@@ -309,13 +309,16 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                     slots = (
                         log,
                         log / 'stream-retry',
-                        *(log / f'retry-{n}' for n in range(2, 10)),
+                        *(log / f'retry-{n}' for n in range(2, 100)),
                     )
+                    max_live_attempts = 12
+                    live_attempts = 0
                     for idx, dest in enumerate(slots):
                         if idx < len(slots) - 1 and disconnected(dest):
                             if idx == 0 or transient_rate_limit_or_5xx(dest):
                                 continue
                         try:
+                            live_attempts += 1
                             with invocation(stage, dest, bool(idx or retry), len(attachments),
                                             len(canonical(payload)) if getattr(cfg, 'perf', False) else 0):
                                 raw = agent.invoke(
@@ -334,12 +337,13 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             can_retry = (
                                 exc.code == 'blocked_live'
                                 and idx < len(slots) - 1
+                                and live_attempts < max_live_attempts
                                 and (is_429 or (idx == 0 and is_disc))
                             )
                             if not can_retry:
                                 raise
                             if is_429 and config.get('timeout_s', 0) > 5:
-                                delay = min(90.0, 15.0 * (2**idx))
+                                delay = min(120.0, 15.0 * (2 ** (live_attempts - 1)))
                                 if os.environ.get('COWORLD_RETRY_BACKOFF_S') is not None:
                                     delay = max(0.0, float(os.environ['COWORLD_RETRY_BACKOFF_S']))
                                 if delay > 0.0:

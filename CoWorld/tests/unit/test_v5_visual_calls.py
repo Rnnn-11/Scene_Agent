@@ -162,6 +162,43 @@ def test_resume_past_exhausted_retry3_429_into_retry4(tmp_path, monkeypatch):
     assert resumed == [calls[0] / 'retry-4']
 
 
+def test_resume_past_exhausted_retry9_429_into_retry10_and_cap_per_run(tmp_path, monkeypatch):
+    a, b = images(tmp_path, 1, 14), images(tmp_path, 1, 24)
+    calls = []
+
+    def fail_429(log):
+        write(log / 'pending.json', {'key': 'x'})
+        write(log / 'invocation.json', {'key': 'x', 'status': 'failed', 'exit': 1})
+        (log / 'events.jsonl').write_text(
+            json.dumps({'type': 'turn.failed', 'reason': 'exceeded retry limit, last status: 429 Too Many Requests'})
+        )
+
+    # First run exhausts its per-run budget of 12 live attempts (0, stream-retry, retry-2..retry-11)
+    def always_429(self, stage, root, log, payload, **kwargs):
+        calls.append(log)
+        fail_429(log)
+        raise Failure('blocked_live', '429')
+
+    monkeypatch.setattr(CodexAgent, 'invoke', always_429)
+    with pytest.raises(Failure) as exc:
+        drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert exc.value.code == 'blocked_live'
+    assert len(calls) == 12
+    assert calls[-1].name == 'retry-11'
+
+    # Subsequent resume skips 0..retry-11 cleanly and succeeds in retry-12 without code edits
+    resumed = []
+
+    def succeed_on_resume(self, stage, root, log, payload, **kwargs):
+        resumed.append(log)
+        return {'winner': 'B', 'accepted': True, 'gain': 0.3}
+
+    monkeypatch.setattr(CodexAgent, 'invoke', succeed_on_resume)
+    verdict = drivers(tmp_path).ab_judge_fn(a, b, {})
+    assert verdict.accepted and verdict.winner == 'B'
+    assert [p.name for p in resumed] == ['retry-12']
+
+
 def test_final_sheets_preserve_every_view(tmp_path, monkeypatch):
     views = images(tmp_path, 35, 11)
 
