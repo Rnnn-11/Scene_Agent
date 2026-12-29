@@ -61,7 +61,8 @@ def test_stall_and_attempt_limits():
     assert not p8.repair_plan(batches, rows * 4)
 
 
-def test_review_covers_unseen_and_uncertain_families(tmp_path):
+@pytest.mark.parametrize("crowded", [False, True])
+def test_review_covers_unseen_and_uncertain_families(tmp_path, monkeypatch, crowded):
     path = tmp_path / "frame.png"
     Image.new("RGB", (150, 100), (100, 110, 123)).save(path)
     ir = WorldIR(
@@ -103,9 +104,33 @@ def test_review_covers_unseen_and_uncertain_families(tmp_path):
         },
     )
     pages = []
+    seen = set()
+    if crowded:
+        initial = {n.id: [f"{n.id}_{i}" for i in range(3)] for n in ir.nodes}
+        for nid, views in initial.items():
+            for view in views:
+                cap.rgb_paths[view] = str(path)
+                cap.coverage[nid]["per_view"][view] = 1000
+        monkeypatch.setattr(p8, "initial_views", lambda *args: initial)
+        monkeypatch.setattr(p6, "wm0_shot_entries", lambda _: [{"path": str(path)}] * 4)
+
+        def reshoot(shots, *args):
+            views = {s.subject: f"retry_{s.subject}" for s in shots}
+            for nid, view in views.items():
+                cap.rgb_paths[view] = str(path)
+                cap.coverage[nid]["per_view"][view] = 1500
+            return views
+
+        monkeypatch.setattr(p6, "_capture", reshoot)
 
     def observe(stage, data, schema, images, **kwargs):
-        pages.append(len(data["families"]))
+        assert len(images) <= 12
+        assert all(x["view"] in data["views"] for x in data["reshoots"].values())
+        if not data["attempt"]:
+            pages.append(len(data["families"]))
+            seen.update(data["families"])
+            if crowded:
+                assert len(data["views"]) == 3 * len(data["families"])
         return schema(
             findings=[
                 {
@@ -141,7 +166,8 @@ def test_review_covers_unseen_and_uncertain_families(tmp_path):
         None,
     )
     report = p6.review(*args, revision="abc", bounded=True)
-    assert pages == [5, 5, 1] and len(report["unverified"]) == 11
+    assert pages == ([2, 2, 2, 2, 2, 1] if crowded else [5, 5, 1])
+    assert len(seen) == len(report["unverified"]) == 11
     sign = p6.sign_off(report, "abc", "final", tmp_path / "signoff.json", strict=False)
     assert not sign["passed"] and len(sign["unverified"]) == 11
     with pytest.raises(Failure, match="differs from delivery"):

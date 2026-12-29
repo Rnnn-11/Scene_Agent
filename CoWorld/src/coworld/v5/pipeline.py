@@ -2,6 +2,7 @@
 
 import inspect as py_inspect
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -796,6 +797,7 @@ class V5Drivers:
     wm0_plan_fn: Callable | None = None
     requirements_fn: Callable | None = None
     observation_fn: Callable | None = None
+    live_media: bool = False
 
 
 def _default_ab_judge(_before, _after, _meta) -> BlindABVerdict:
@@ -807,6 +809,7 @@ def _make_daemon_ctx(cfg: V5Config, run: Path, *, allow_image: bool, gpu_lock_pa
         return nullcontext(None)
     if cfg.qwen_mock:
         return QwenDaemonClient(
+            lazy=True,
             mock=True,
             steps=min(4, cfg.qwen_steps),
             log_path=run / 'guidance/qwen-daemon.log',
@@ -814,6 +817,8 @@ def _make_daemon_ctx(cfg: V5Config, run: Path, *, allow_image: bool, gpu_lock_pa
         )
     if cfg.qwen_weights:
         return QwenDaemonClient(
+            lazy=True,
+            idle_release_s=180 if cfg.p8 and os.getenv('COWORLD_IDLE_GPU_JOB') else 0,
             weights=cfg.qwen_weights,
             python_bin=cfg.qwen_python,
             ready_timeout_s=1800,
@@ -1258,6 +1263,9 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             perf.switch(state.current_stage)
             backend.configure_performance(perf, cfg.fast)
         control = _build_experiment_control(cfg, run)
+        if cfg.p8 and not cfg.qwen_mock and not cfg.video_mock and drivers.live_media:
+            from ..guidance.idle_gpu import idle_gpu_job
+            stack.enter_context(idle_gpu_job(run, control.gpu_lock_path))
         flags = cfg.flags()
         ledger = Ledger(run / 'ledger.sqlite')
         paired_limits = control.limits
@@ -2528,20 +2536,21 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                     return p5_refs.audit_reference(
                                         src_path,
                                         edited_path,
-                                        mode=mode_arg,
+                                        mode='appearance' if mode_arg == 'palette' else mode_arg,
                                         scope=scope,
                                         target_id=target_id,
                                         brief=brief,
                                         call=drivers.observation_fn,
                                         out_dir=attempt_dir,
                                         wm0_path=_wm0,
+                                        palette_only=mode_arg == 'palette',
                                     )
 
                                 p5_kwargs['p5_audit_fn'] = _p5_audit_cb
                                 if scope == 'global_anchor' and exp_policy.group == 'E3':
                                     def review_anchor(source, target, audit):
                                         return p5_refs.review_anchor_details(
-                                            source, target, audit, call=drivers.observation_fn, brief=brief)
+                                            source, target, audit, call=drivers.observation_fn, brief=brief, relative=cfg.p8 and purpose == 'WM1')
                                     p5_kwargs['review_anchor_fn'] = review_anchor
                                     p5_kwargs['recover_palette'] = cfg.p8 and purpose == 'WM1'
                         g = run_visual_guidance(

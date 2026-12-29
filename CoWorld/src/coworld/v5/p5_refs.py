@@ -71,6 +71,11 @@ def spatial_permission_guards(
     return allowed, forbidden
 
 
+class PaletteAudit(RefAudit):
+    # Old cached verdicts have no differential verdict and must pass the full review.
+    palette_safe: bool | None = None
+
+
 def audit_reference(
     source_path: str | Path,
     target_path: str | Path,
@@ -82,6 +87,7 @@ def audit_reference(
     call=None,
     out_dir: Path | None = None,
     wm0_path: str | Path | None = None,
+    palette_only: bool = False,
 ) -> dict[str, Any] | None:
     """Compare source render and edited reference to detect missing/fabricated objects or placeholder remnants."""
     if call is None:
@@ -101,7 +107,16 @@ def audit_reference(
         'attachments': roles,
         'brief': {k: brief[k] for k in ('prompt', 'must_have') if brief and k in brief},
     }
-    verdict = RefAudit.model_validate(call('p5_ref_audit', payload, RefAudit, images, once=True))
+    schema = PaletteAudit if palette_only else RefAudit
+    if palette_only:
+        payload['palette_check'] = (
+            'Also judge palette_safe independently from the absolute craft score. This image '
+            'conditions a video. Set true only if all source subjects, positions, counts, '
+            'framing and silhouettes remain identifiable and unchanged, every placeholder is '
+            'inherited unchanged from the source, and colour, exposure and contrast are usable '
+            'without clipping or new visual defects. False for any doubt or newly lost detail.'
+        )
+    verdict = schema.model_validate(call('p5_ref_audit', payload, schema, images, once=True))
     result = verdict.model_dump()
     result['mode'] = mode
     result['source_sha256'] = filehash(src)
@@ -145,7 +160,11 @@ class AnchorDetailReview(RefAudit):
     unresolved_details: list[str] = Field(max_length=12)
 
 
-def review_anchor_details(source, target, audit, *, call, brief):
+class RelativeAnchorReview(AnchorDetailReview):
+    material_safe: bool = False
+
+
+def review_anchor_details(source, target, audit, *, call, brief, relative=False):
     """One bounded comparison of the actual source and edit. Never infer severity from names."""
     images = [str(source), str(target)]
     payload = {
@@ -165,5 +184,13 @@ def review_anchor_details(source, target, audit, *, call, brief):
             'Do not use the brief to assume something is present.'
         ),
     }
-    review = AnchorDetailReview.model_validate(call('p5_ref_audit', payload, AnchorDetailReview, images, once=True))
+    schema = RelativeAnchorReview if relative else AnchorDetailReview
+    if relative:
+        payload['material_check'] = (
+            'Separate from approved, material_safe permits only pre-existing distant crude '
+            'surfaces or unresolved internal details. Require preserved layout, counts, framing, '
+            'identifiable subjects, geometry, and openings. Reject new or dominant placeholders, '
+            'missing or invented elements, changed silhouettes, or uncertainty.'
+        )
+    review = schema.model_validate(call('p5_ref_audit', payload, schema, images, once=True))
     return review.model_dump() | {'source_sha256': filehash(source), 'target_sha256': filehash(target)}

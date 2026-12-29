@@ -376,6 +376,12 @@ def main():
         if getattr(args, flag) or frozen.get(flag):
             opts.append('--' + flag)
     if args.p8 or frozen.get('p8'):
+        from coworld.guidance.idle_gpu import idle_executable
+        try:
+            job = idle_executable()
+        except Failure as exc:
+            raise SystemExit(str(exc)) from exc
+        print('P8 idle GPU job', job or 'disabled (COWORLD_IDLE_GPU_JOB unset)', flush=True)
         opts.append('--p8')
     elif args.p6 or frozen.get('p6'):
         opts.append('--p6')

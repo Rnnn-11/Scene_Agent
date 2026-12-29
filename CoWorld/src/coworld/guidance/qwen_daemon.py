@@ -29,6 +29,8 @@ class QwenDaemonClient:
         ready_timeout_s: float = 600.0,
         request_timeout_s: float = 300.0,
         mock: bool = False,
+        lazy: bool = False,
+        idle_release_s: float = 0,
         log_path: Path | str | None = None,
         gpu_lock_path: Path | str | None = None,
     ):
@@ -40,6 +42,9 @@ class QwenDaemonClient:
         self.ready_timeout_s = float(ready_timeout_s)
         self.request_timeout_s = float(request_timeout_s)
         self.mock = bool(mock)
+        self.lazy = lazy
+        self._idle_timer = None
+        self._idle_seconds = idle_release_s
         self.log_path = Path(log_path) if log_path is not None else None
         self.gpu_lock_path = Path(gpu_lock_path).resolve() if gpu_lock_path is not None else None
         self._gpu_lock_cm = None
@@ -60,7 +65,8 @@ class QwenDaemonClient:
         }
 
     def __enter__(self) -> "QwenDaemonClient":
-        self.start()
+        if not self.lazy:
+            self.start()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -87,11 +93,11 @@ class QwenDaemonClient:
             if self._proc.poll() is not None:
                 raise Failure("qwen_daemon_exited", f"Qwen daemon terminated (rc={self._proc.returncode})")
 
-    @timing('media.qwen_load')
     def start(self) -> dict:
         with self._lock:
             return self._start_unlocked()
 
+    @timing('media.qwen_load')
     def _start_unlocked(self) -> dict:
         if self._proc is not None and self._proc.poll() is None:
             return self.ready_info
@@ -142,16 +148,16 @@ class QwenDaemonClient:
             cm.__enter__()
             self._gpu_lock_cm = cm
 
-        self._proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr_target,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
         try:
+            self._proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_target,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
             handshake = self._read_json_line(self.ready_timeout_s)
         except Exception:
             self._close_unlocked()
@@ -165,6 +171,11 @@ class QwenDaemonClient:
         self._started_once = True
         self.telemetry["load_s"] = round(self.telemetry["load_s"] + float(handshake.get("load_s", 0.0)), 3)
         return handshake
+
+    def _expire_idle(self):
+        with self._lock:
+            if self._idle_timer is threading.current_thread():
+                self._close_unlocked()
 
     @timing('media.qwen_edit')
     def edit(
@@ -218,6 +229,12 @@ class QwenDaemonClient:
                     raise Failure("qwen_daemon_protocol", f"Mismatched response id: {resp.get('id')} != {req_id}")
                 if resp.get("status") != "ok":
                     raise Failure("qwen_image_process_failed", str(resp.get("error", "unknown error")))
+                if self._idle_seconds:
+                    if self._idle_timer:
+                        self._idle_timer.cancel()
+                    self._idle_timer = threading.Timer(self._idle_seconds, self._expire_idle)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
                 self.telemetry["requests"] += 1
                 self.telemetry["total_inference_s"] = round(
                     self.telemetry["total_inference_s"] + float(resp.get("inference_s", 0.0)), 3
@@ -242,6 +259,9 @@ class QwenDaemonClient:
             self._close_unlocked()
 
     def _close_unlocked(self) -> None:
+        if self._idle_timer:
+            self._idle_timer.cancel()
+            self._idle_timer = None
         if self._proc is not None:
             try:
                 if self._proc.poll() is None and self._proc.stdin is not None:

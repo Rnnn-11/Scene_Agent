@@ -8,6 +8,7 @@ from .evidence import _apply_post_render_gate
 from .inspector import generate_focus_candidates
 
 PAGE_SIZE = 5
+AUDIT_IMAGES = 12
 MAX_BATCHES = 4
 NO_GAIN_LIMIT = 3
 BUILDINGS = {"pitched_building", "hip_building", "flat_building", "pavilion"}

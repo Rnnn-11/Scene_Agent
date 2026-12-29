@@ -209,7 +209,7 @@ def run_visual_guidance(
 
 def _palette_anchor(best, dest, audit_fn, options, review):
     """Transfer only global colour statistics. No edited edges or pixels enter the source."""
-    from ..v5.p5_refs import RefAudit, spatial_permission_guards
+    from ..v5.p5_refs import PaletteAudit, spatial_permission_guards
 
     donor = Path(best.bundle_dir)
     source, edited = donor / 'source.png', donor / 'target.png'
@@ -245,14 +245,16 @@ def _palette_anchor(best, dest, audit_fn, options, review):
         source, target, source_mask_path=mask, source_depth_path=depth,
         lookdev_frozen=options.get('lookdev_frozen', False),
     )
-    raw = audit_fn(source, target, 'appearance', folder)
-    if (not raw or raw.get('source_sha256') != meta['source_sha256']
+    raw = audit_fn(source, target, 'palette', folder)
+    if (not raw or filehash(source) != meta['source_sha256'] or raw.get('source_sha256') != meta['source_sha256']
             or raw.get('target_sha256') != filehash(target) or filehash(target) != read(receipt)['target']):
         raise Failure('stale_revision', 'palette audit does not match the new anchor')
-    verdict = RefAudit.model_validate({k: raw[k] for k in RefAudit.model_fields if k in raw})
+    verdict = PaletteAudit.model_validate({k: raw[k] for k in PaletteAudit.model_fields if k in raw})
+    palette_safe = verdict.palette_safe
+    if palette_safe is None:
+        palette_safe = verdict.approved and verdict.craft_score >= .65 and not verdict.placeholder_remnants
     admitted = (decision.admitted and decision.tier in ('Geometry + Appearance', 'Appearance Only', 'Material Only')
-                and verdict.approved and verdict.craft_score >= .65 and not verdict.missing_objects
-                and not verdict.fabricated_objects and not verdict.placeholder_remnants)
+                and palette_safe and not verdict.missing_objects and not verdict.fabricated_objects)
     allowed, forbidden = spatial_permission_guards(
         allowed_uses=['color_palette'] if admitted else [],
         forbidden_uses=[*decision.forbidden_uses, 'geometry', 'silhouette', 'layout',
@@ -280,7 +282,7 @@ def _palette_anchor(best, dest, audit_fn, options, review):
 
 def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palette_audit=None, options=None):
     """Recheck one high-quality global candidate. Preserve every rejected bundle."""
-    from ..v5.p5_refs import AnchorDetailReview, spatial_permission_guards
+    from ..v5.p5_refs import AnchorDetailReview, RelativeAnchorReview, spatial_permission_guards
 
     def eligible(item):
         audit = item.generation_metrics.get('p5_audit') or {}
@@ -308,7 +310,8 @@ def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palet
     raw = review(source, target, audit)
     if any(raw.get(k) != v for k, v in hashes.items()):
         raise Failure('stale_revision', 'anchor review image changed')
-    verdict = AnchorDetailReview.model_validate({k: v for k, v in raw.items() if k not in hashes})
+    schema = RelativeAnchorReview if palette_audit else AnchorDetailReview
+    verdict = schema.model_validate({k: v for k, v in raw.items() if k not in hashes})
     write(dest / 'anchor-detail-review.json', raw)
     strict_pass = (
         verdict.approved and verdict.only_unresolved_details and bool(verdict.unresolved_details)
@@ -323,7 +326,10 @@ def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palet
         and verdict.craft_score >= .65
         and not verdict.fabricated_objects
     )
-    if palette_audit and not strict_pass:
+    if palette_audit:
+        appearance_fallback = (appearance_fallback and verdict.material_safe
+                               and not verdict.missing_objects)
+    if palette_audit and not (strict_pass or appearance_fallback):
         # The actual PNG conditions Solar. A metadata restriction cannot hide a deleted subject.
         if verdict.fabricated_objects or verdict.craft_score < .65:
             return None

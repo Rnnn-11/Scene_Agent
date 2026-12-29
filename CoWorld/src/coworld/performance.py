@@ -22,6 +22,25 @@ def _number(path):
         return None
 
 
+def _v1_pressure(folder, used):
+    """Discount only clean backed pages, using counters from the same hierarchy."""
+    try:
+        stats = dict(
+            line.split() for line in (folder / "memory.stat").read_text().splitlines()
+        )
+        prefix = "total_" if any(k.startswith("total_") for k in stats) else ""
+
+        def value(k):
+            return max(0, int(stats[prefix + k]))
+
+        files = value("active_file") + value("inactive_file")
+        backed = value("cache") - value("shmem")
+        clean = max(0, min(files, backed) - value("dirty") - value("writeback"))
+        return min(used, max(value("rss"), used - clean))
+    except (OSError, ValueError, KeyError):
+        return used
+
+
 def resources(root=Path("/sys/fs/cgroup")):
     cpus = (
         len(os.sched_getaffinity(0))
@@ -48,6 +67,8 @@ def resources(root=Path("/sys/fs/cgroup")):
     ]:
         cap, used = _number(root / limit), _number(root / current)
         if cap and cap > 0 and used is not None:
+            if current == "memory/memory.usage_in_bytes":
+                used = _v1_pressure(root / "memory", used)
             free = min(free, max(0, cap - used))
     return cpus, free
 

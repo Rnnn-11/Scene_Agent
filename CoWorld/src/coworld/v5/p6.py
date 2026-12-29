@@ -228,8 +228,10 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     if bounded and phase in ('pre_anchor', 'final_review', 'delivery_review'):
         initial = p8.initial_views(ir, families, cap, backend, ws, folder/'exteriors', phase, designs)
     size = p8.PAGE_SIZE if bounded else 8
-    for start in range(0,len(pending),size):
-        group=pending[start:start+size]
+    cursor = 0
+    while cursor < len(pending):
+        start = cursor
+        group = pending[start:start + size]
         reshoots={}
         for attempt in range(max_attempts):
             nodes={n for p in group for n in members[p]}
@@ -245,11 +247,25 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
                     for n in examples[:2]:
                         if pixels[n]:
                             family_views.append(max(pixels[n], key=pixels[n].get))
-                    names.extend(list(dict.fromkeys(family_views))[:3])
+                    if attempt:
+                        # Reshoots are authoritative. Keep one earlier context view if space allows.
+                        family_views = [v for v in family_views if v not in names][:1]
+                    proposed = list(dict.fromkeys(names + list(dict.fromkeys(family_views))[:3]))
+                    if len(proposed) + len(concepts) > p8.AUDIT_IMAGES:
+                        if attempt:
+                            continue
+                        group = group[:group.index(p)]
+                        nodes = {n for pid in group for n in members[pid]}
+                        break
+                    names = proposed
                     continue
                 for n in examples[:2]:
                     if pixels[n]:
                         names.append(max(pixels[n],key=pixels[n].get))
+            if not attempt:
+                if not group:
+                    raise Failure('invalid_config', 'no room for audit evidence')
+                cursor += len(group)
             names=list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
             measured={n:{k:v for k,v in pixels[n].items() if k in names} for n in sorted(nodes)}
             payload=dict(phase=phase,revision=revision,reshoots=reshoots,attempt=attempt,

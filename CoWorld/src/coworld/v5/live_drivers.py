@@ -1441,6 +1441,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         return call('v5_image_camera_review', context, StillCameraReview, images=images, once=True)
 
     return V5Drivers(
+        live_media=not cached_only,
         intent_fn=intent,
         requirements_fn=lambda ctx: call('v5_requirements', ctx, Inventory, check=lambda obj: obj.validate_ids(ctx)),
         wm0_plan_fn=lambda ctx: call('v5_wm0_plan', ctx, WM0ConceptPlan),

@@ -86,7 +86,9 @@ def shared_gpu_device_lock(lock_path: Path | str):
     """Global single-GPU mutex shared across Qwen, SolarRenderer, WorldRender, and GPU verifiers."""
     lp = Path(lock_path).resolve()
     lp.parent.mkdir(parents=True, exist_ok=True)
-    with lock(lp):
+    from .idle_gpu import demand_file
+    # Demand is held from before the GPU wait through model release.
+    with lock(demand_file(lp)), lock(lp):
         yield lp
 
 

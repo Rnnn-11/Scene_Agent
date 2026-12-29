@@ -22,6 +22,7 @@ def run(
     placeholders=None,
     semantic=None,
     enable_review=True,
+    relative=False,
     mode="appearance",
 ):
     src = tmp_path / "studio.png"
@@ -65,7 +66,7 @@ def run(
 
     def review(source, target, audit):
         return p5_refs.review_anchor_details(
-            source, target, audit, call=compare, brief={}
+            source, target, audit, call=compare, brief={}, relative=relative
         )
 
     result = run_visual_guidance(
@@ -80,6 +81,7 @@ def run(
         max_repairs=len(scores) - 1,
         p5_audit_fn=audit,
         review_anchor_fn=review if enable_review else None,
+        recover_palette=relative,
         semantic_review=semantic,
     )
     return result, reviews
@@ -208,3 +210,21 @@ def test_detail_review_cannot_upgrade_lighting_only(tmp_path, monkeypatch):
     monkeypatch.setattr(visual_guide, "validate_reference", lighting_only)
     result, reviews = run(tmp_path, scores=(0.99,))
     assert not result.admitted and not reviews
+
+
+def test_p8_verified_inherited_placeholder_retains_material_reference(tmp_path):
+    result, _ = run(
+        tmp_path,
+        relative=True,
+        placeholders=["distant block"],
+        verdict={
+            "approved": False,
+            "only_unresolved_details": False,
+            "unresolved_details": [],
+            "material_safe": True,
+            "placeholder_remnants": ["distant block"],
+        },
+    )
+    assert result.admitted and result.tier == "Material Only"
+    assert not result.admission.geometry_authorized
+    assert Path(result.bundle_dir).name == "wide-material"

@@ -623,7 +623,9 @@ def test_p5_e3_repaired_local_first_frame(tmp_path, p6, review_global):
                                       unresolved_details=[], missing_objects=['upper assembly'],
                                       reason='Primary silhouette changed.')
                     if Path(images[1]).parent.name == 'global-anchor-palette':
-                        return schema(approved=review_global == 'palette', craft_score=.8,
+                        assert 'palette_check' in data
+                        return schema(approved=False, craft_score=.46, placeholder_remnants=['existing block'],
+                                      palette_safe=review_global == 'palette',
                                       reason='Independent assessment of the new frame.')
                 if 'review_instruction' in data:
                     return schema(approved=True, craft_score=.8, only_unresolved_details=True,

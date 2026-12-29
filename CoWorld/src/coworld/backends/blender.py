@@ -370,6 +370,13 @@ class BlenderNativeBackend:
                 nonlocal count
                 if root != ws or hashes != [filehash(ws / rel) for rel in files]:
                     raise Failure('stale_revision', 'diagnostic workspace changed')
+                if proc.poll() is not None:
+                    # A timed-out persistent worker cannot accept split retries.
+                    del self._diagnostic.execute
+                    try:
+                        return self._run_worker(action, root, out, request)
+                    finally:
+                        self._diagnostic.execute = execute
                 count += 1
                 message = json.dumps([action, request], allow_nan=False).encode() + b'\n'
                 proc.stdin.write(message)
@@ -386,6 +393,8 @@ class BlenderNativeBackend:
                     if proc.poll() is not None:
                         raise Failure('blender_failed', str(folder/'worker.log'))
                     if time.monotonic() > deadline:
+                        proc.kill()
+                        proc.wait()
                         raise Failure('blender_timeout', 'diagnostic session')
                     time.sleep(.04)
                 if batch.is_symlink() or any(not f.is_file() or f.is_symlink() for f in batch.iterdir()):
@@ -948,7 +957,23 @@ class BlenderNativeBackend:
         if near_occlusion_dist_m is not None:
             req['near_occlusion_dist_m'] = float(near_occlusion_dist_m)
         write(out / 'precheck-request.json', req)
-        return self._worker('precheck', ws, out, req)
+        from .precheck_batches import BATCH_SIZE, precheck_batches
+
+        initial_timeout = False
+        if len(camera_specs) <= BATCH_SIZE and not (out / 'precheck-batches').is_dir():
+            try:
+                return self._worker('precheck', ws, out, req)
+            except Failure as exc:
+                if exc.code != 'blender_timeout' or len(camera_specs) <= 1:
+                    raise
+                initial_timeout = True
+        identity = [filehash(f) for f in (ws/'scene.blend', ws/'world-ir-meta.json', BLENDER_RUNNER)]
+        binary = Path(self._require_blender())
+        identity.extend((str(binary), binary.stat().st_ctime_ns))
+        return precheck_batches(
+            out, req, identity, lambda folder, chunk: self._worker('precheck', ws, folder, chunk),
+            initial_timeout=initial_timeout,
+        )
 
     def render_geometry_preview(
         self,
