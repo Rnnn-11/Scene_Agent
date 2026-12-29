@@ -601,3 +601,39 @@ def test_p6_split_budget_sibling_fallback_and_non_strict_signoff(tmp_path, monke
         p6.sign_off(placeholder_report, "rev1", "k", tmp_path / "signoff_strict.json", strict=True)
 
 
+def test_p6_review_wave_parallel_pages_when_llm_concurrency_gt_1(tmp_path, monkeypatch):
+    """When COWORLD_LLM_CONCURRENCY > 1, disjoint audit pages execute concurrently in wave 0
+    while keeping deterministic treatment ordering and main-thread reshoot captures."""
+    import threading
+
+    monkeypatch.setenv("COWORLD_LLM_CONCURRENCY", "4")
+    # 18 prototypes -> 3 pages of 8 (8, 8, 2) in standard P6 review.
+    ir = _ir(18)
+    cap = _cap(tmp_path, ir)
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def audit(stage, data, schema, images, **kw):
+        assert stage == "p6_audit"
+        if data["attempt"] == 0:
+            barrier.wait()  # Proves all 3 pages enter p6_audit concurrently
+        return schema(findings=[
+            dict(
+                prototype=pid,
+                instance=f"obj_{pid.split('_')[1]}",
+                status="refine" if pid in ("art_0", "art_10") else "verified",
+                evidence="rough surface" if pid in ("art_0", "art_10") else "clean",
+                view="test",
+                design="add bevels" if pid in ("art_0", "art_10") else None,
+            )
+            for pid in data["families"]
+        ])
+
+    report = p6.review(
+        ir, cap, Inventory(requirements=[]), {}, audit, tmp_path / "par", "pre_anchor",
+        None, {}, None, None, None,
+    )
+    assert [t["prototype"] for t in report["direction"]["treatments"]] == ["art_0", "art_10"]
+    assert all((tmp_path / "par" / f"page-{s}-0.json").is_file() for s in (0, 8, 16))
+
+
+

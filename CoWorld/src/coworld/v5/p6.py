@@ -223,6 +223,9 @@ def _capture(shots, cap, backend, ws, folder, ir, page):
 
 
 def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0,*,revision=None,bounded=False):
+    import contextvars, os
+    from concurrent.futures import ThreadPoolExecutor
+
     families=p5_art.priorities(ir,cap,inventory)
     members={p:[n.id for n in ir.nodes if n.prototype_id==p] for p in families}
     required={i for _,r in inventory.rules() for b in r.instances for i in (b.subject_id,b.counterpart_id)}
@@ -247,96 +250,160 @@ def review(ir,cap,inventory,brief,call,folder,phase,prior,designs,backend,ws,wm0
     if bounded and phase in ('pre_anchor', 'final_review', 'delivery_review'):
         initial = p8.initial_views(ir, families, cap, backend, ws, folder/'exteriors', phase, designs)
     size = p8.PAGE_SIZE if bounded else 8
-    cursor = 0
-    while cursor < len(pending):
-        start = cursor
-        group = pending[start:start + size]
-        reshoots={}
-        for attempt in range(max_attempts):
-            nodes={n for p in group for n in members[p]}
-            pixels={n:{k:v for k,v in cap.coverage.get(n, {}).get('per_view', {}).items()
-                       if v>=64 and k in cap.rgb_paths} for n in nodes}
-            # Each family can nominate a close view and a distinct instance for repetition checks.
-            # Always include newly captured reshoot views so requested close-ups are never shadowed.
-            names=[r['view'] for r in reshoots.values()]
-            for p in group:
-                examples=sorted(members[p],key=lambda n:max(pixels[n].values(),default=0),reverse=True)
-                if bounded:
-                    family_views = list(initial.get(families[p]['best'], []))
-                    for n in examples[:2]:
-                        if pixels[n]:
-                            family_views.append(max(pixels[n], key=pixels[n].get))
-                    if attempt:
-                        # Reshoots are authoritative. Keep one earlier context view if space allows.
-                        family_views = [v for v in family_views if v not in names][:1]
-                    proposed = list(dict.fromkeys(names + list(dict.fromkeys(family_views))[:3]))
-                    if len(proposed) + len(concepts) > p8.AUDIT_IMAGES:
-                        if attempt:
-                            continue
-                        group = group[:group.index(p)]
-                        nodes = {n for pid in group for n in members[pid]}
-                        break
-                    names = proposed
-                    continue
+    try:
+        llm_conc = max(1, min(8, int(os.environ.get('COWORLD_LLM_CONCURRENCY', '1'))))
+    except (TypeError, ValueError):
+        llm_conc = 1
+
+    def _prepare_page(group, reshoots, attempt):
+        nodes = {n for p in group for n in members[p]}
+        pixels = {n: {k: v for k, v in cap.coverage.get(n, {}).get('per_view', {}).items()
+                      if v >= 64 and k in cap.rgb_paths} for n in nodes}
+        # Each family can nominate a close view and a distinct instance for repetition checks.
+        # Always include newly captured reshoot views so requested close-ups are never shadowed.
+        names = [r['view'] for r in reshoots.values()]
+        for p in group:
+            examples = sorted(members[p], key=lambda n: max(pixels[n].values(), default=0), reverse=True)
+            if bounded:
+                family_views = list(initial.get(families[p]['best'], []))
                 for n in examples[:2]:
                     if pixels[n]:
-                        names.append(max(pixels[n],key=pixels[n].get))
-            if not attempt:
-                if not group:
-                    raise Failure('invalid_config', 'no room for audit evidence')
-                cursor += len(group)
-            names=list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
-            measured={n:{k:v for k,v in pixels[n].items() if k in names} for n in sorted(nodes)}
-            payload=dict(phase=phase,revision=revision,reshoots=reshoots,attempt=attempt,
-                attempts_remaining=max_attempts-1-attempt,brief=brief,views=names,last_frame=last_frame,
-                scene=p4_views.compact(ir,nodes),measured=measured,
-                families={p:families[p] for p in group},designs={p:designs.get(p) for p in group},
-                prior={p:previous[p] for p in group if p in previous})
-            if bounded:
-                payload['inspection'] = p8.AUDIT
-            def check(response):
-                return check_audit(response,group,measured,members,last_frame,reshoots)
-            images=[cap.rgb_paths[k] for k in names]+[s['path'] for s in concepts]
-            try:
-                result=call('p6_audit',payload,Audit,images,check=check)
-                page=check(Audit.model_validate(result))
-            except Failure as exc:
-                if not bounded or exc.code != 'invalid_response':
-                    raise
-                for p in group:
-                    records[p] = dict(status='need_view', evidence=str(exc)[:400])
+                        family_views.append(max(pixels[n], key=pixels[n].get))
+                if attempt:
+                    # Reshoots are authoritative. Keep one earlier context view if space allows.
+                    family_views = [v for v in family_views if v not in names][:1]
+                proposed = list(dict.fromkeys(names + list(dict.fromkeys(family_views))[:3]))
+                if len(proposed) + len(concepts) > p8.AUDIT_IMAGES:
+                    if attempt:
+                        continue
+                    group = group[:group.index(p)]
+                    nodes = {n for pid in group for n in members[pid]}
+                    break
+                names = proposed
+                continue
+            for n in examples[:2]:
+                if pixels[n]:
+                    names.append(max(pixels[n], key=pixels[n].get))
+        if not attempt and not group:
+            raise Failure('invalid_config', 'no room for audit evidence')
+        names = list(dict.fromkeys(names)) or list(cap.rgb_paths)[:2]
+        measured = {n: {k: v for k, v in pixels[n].items() if k in names} for n in sorted(nodes)}
+        payload = dict(phase=phase, revision=revision, reshoots=reshoots, attempt=attempt,
+            attempts_remaining=max_attempts - 1 - attempt, brief=brief, views=names, last_frame=last_frame,
+            scene=p4_views.compact(ir, nodes), measured=measured,
+            families={p: families[p] for p in group}, designs={p: designs.get(p) for p in group},
+            prior={p: previous[p] for p in group if p in previous})
+        if bounded:
+            payload['inspection'] = p8.AUDIT
+        images = [cap.rgb_paths[k] for k in names] + [s['path'] for s in concepts]
+        return group, names, measured, payload, images
+
+    def _invoke_audit(group, measured, reshoots, payload, images):
+        def check(response):
+            return check_audit(response, group, measured, members, last_frame, reshoots)
+        try:
+            result = call('p6_audit', payload, Audit, images, check=check)
+            return check(Audit.model_validate(result)), None
+        except Failure as exc:
+            if not bounded or exc.code != 'invalid_response':
+                raise
+            return None, str(exc)[:400]
+
+    def _record_and_extract(start, attempt, group, reshoots, names, page, err):
+        if page is None:
+            for p in group:
+                records[p] = dict(status='need_view', evidence=err)
+            return []
+        write(folder / f'page-{start}-{attempt}.json',
+              dict(revision=revision, reshoots=reshoots, views=names, **page.model_dump()))
+        requests = []
+        for row in page.findings:
+            p = row.prototype
+            records[p] = row.model_dump()
+            if row.status == 'need_view':
+                requests.append(row)
+                continue
+            families[p]['best'] = row.instance
+            if row.status != 'verified':
+                treatments.append(p5_art.Treatment(prototype=p, instance=row.instance, view=row.view,
+                    grade=families[p]['grade'], placeholder=row.status == 'placeholder',
+                    defect=row.evidence, design=row.design))
+        return requests
+
+    def _capture_reshoots(start, attempt, requests):
+        extra_dir = folder / (f'extra-{start}' if attempt == 0 else f'extra-{start}-r{attempt}')
+        page_tag = start if attempt == 0 else f'{start}_r{attempt}'
+        used = _capture([r.shot for r in requests], cap, backend, ws, extra_dir, ir, page_tag)
+        if not used:
+            return {}
+        # Bind each reshoot to the exact captured instance (preferring the requested instance,
+        # or an unobstructed sibling captured when the requested instance failed all prechecks).
+        reshoots = {}
+        for r in requests:
+            if r.instance in used:
+                reshoots[r.prototype] = dict(instance=r.instance, view=used[r.instance])
+            else:
+                sib = next((nid for nid in members[r.prototype] if nid in used), None)
+                if sib is not None:
+                    reshoots[r.prototype] = dict(instance=sib, view=used[sib])
+        return reshoots
+
+    if llm_conc > 1:
+        # Wave-parallel audit: all disjoint pages at the same attempt run concurrently,
+        # while reshoot captures mutate `cap` sequentially on the main thread between waves.
+        wave = []
+        cursor = 0
+        while cursor < len(pending):
+            start = cursor
+            group, names, measured, payload, images = _prepare_page(pending[start:start + size], {}, 0)
+            cursor += len(group)
+            wave.append((start, group, {}, names, measured, payload, images))
+        for attempt in range(max_attempts):
+            if not wave:
                 break
-            write(folder/f'page-{start}-{attempt}.json',dict(revision=revision,reshoots=reshoots,views=names,**page.model_dump()))
-            requests=[]
-            for row in page.findings:
-                p=row.prototype
-                records[p]=row.model_dump()
-                if row.status=='need_view':
-                    requests.append(row)
+            if len(wave) > 1:
+                with ThreadPoolExecutor(max_workers=min(len(wave), llm_conc)) as pool:
+                    futs = [
+                        pool.submit(
+                            contextvars.copy_context().run,
+                            _invoke_audit, group, measured, reshoots, payload, images,
+                        )
+                        for _, group, reshoots, _, measured, payload, images in wave
+                    ]
+                    outcomes = [f.result() for f in futs]
+            else:
+                _, group, reshoots, _, measured, payload, images = wave[0]
+                outcomes = [_invoke_audit(group, measured, reshoots, payload, images)]
+            next_wave = []
+            for (start, group, reshoots, names, _, _, _), (page, err) in zip(wave, outcomes):
+                requests = _record_and_extract(start, attempt, group, reshoots, names, page, err)
+                if not requests or attempt >= max_attempts - 1:
                     continue
-                families[p]['best']=row.instance
-                if row.status!='verified':
-                    treatments.append(p5_art.Treatment(prototype=p,instance=row.instance,view=row.view,
-                        grade=families[p]['grade'],placeholder=row.status=='placeholder',
-                        defect=row.evidence,design=row.design))
-            if not requests or attempt >= max_attempts - 1:
-                break
-            extra_dir = folder / (f'extra-{start}' if attempt == 0 else f'extra-{start}-r{attempt}')
-            page_tag = start if attempt == 0 else f'{start}_r{attempt}'
-            used=_capture([r.shot for r in requests],cap,backend,ws,extra_dir,ir,page_tag)
-            if not used:
-                break
-            # Bind each reshoot to the exact captured instance (preferring the requested instance,
-            # or an unobstructed sibling captured when the requested instance failed all prechecks).
+                new_reshoots = _capture_reshoots(start, attempt, requests)
+                if new_reshoots:
+                    n_group, n_names, n_measured, n_payload, n_images = _prepare_page(
+                        list(new_reshoots), new_reshoots, attempt + 1
+                    )
+                    next_wave.append((start, n_group, new_reshoots, n_names, n_measured, n_payload, n_images))
+            wave = next_wave
+    else:
+        cursor = 0
+        while cursor < len(pending):
+            start = cursor
+            group = pending[start:start + size]
             reshoots = {}
-            for r in requests:
-                if r.instance in used:
-                    reshoots[r.prototype] = dict(instance=r.instance, view=used[r.instance])
-                else:
-                    sib = next((nid for nid in members[r.prototype] if nid in used), None)
-                    if sib is not None:
-                        reshoots[r.prototype] = dict(instance=sib, view=used[sib])
-            group = list(reshoots)
+            for attempt in range(max_attempts):
+                group, names, measured, payload, images = _prepare_page(group, reshoots, attempt)
+                if not attempt:
+                    cursor += len(group)
+                page, err = _invoke_audit(group, measured, reshoots, payload, images)
+                requests = _record_and_extract(start, attempt, group, reshoots, names, page, err)
+                if not requests or attempt >= max_attempts - 1:
+                    break
+                reshoots = _capture_reshoots(start, attempt, requests)
+                if not reshoots:
+                    break
+                group = list(reshoots)
     write(folder/'audit.json',records)
     write(folder/'priorities.json',families)
     missing=[p for p in ids if families[p]['mandatory'] and records[p]['status']=='need_view']
