@@ -22,8 +22,8 @@ class Caption(Strict):
     @model_validator(mode="after")
     def continuous_shot(self):
         d = self.detailed_description
-        if not 350 <= len(d.split()) <= 500:
-            raise ValueError(f"write 350–500 words, got {len(d.split())}")
+        if not 220 <= len(d.split()) <= 600:
+            raise ValueError(f"write 220–600 words, got {len(d.split())}")
         if re.findall(r"\[Shot[^\]]*\]", d) != ["[Shot 1]"] or re.search(r"\d+:\d+", d):
             raise ValueError("one continuous [Shot 1] without timestamps")
         for s in self.model_dump(exclude={"schema_version"}).values():
@@ -110,7 +110,7 @@ def reference(
                 fps=8 if cfg.video_mock else 24,
                 width=256 if cfg.video_mock else 672,
                 height=144 if cfg.video_mock else 384,
-                samples=4,
+                samples=4 if cfg.video_mock else 6,
                 denoise=True,
             )
             frames = decode_video_keyframes(mp4, out / "decoded", max_frames=6)

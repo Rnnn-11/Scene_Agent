@@ -24,7 +24,7 @@ def checked(result):
     return result
 
 
-def confine_files(executable, worker, inputs, outputs, scratch, resources):
+def confine_files(executable, worker, inputs, outputs, scratch, resources, *, gpu_capture=False):
     if sys.platform != 'linux' or platform.machine() != 'x86_64':
         raise RuntimeError('V5 Landlock launcher requires Linux x86-64')
     libc = c.CDLL(None, use_errno=True)
@@ -62,11 +62,32 @@ def confine_files(executable, worker, inputs, outputs, scratch, resources):
         if os.path.isfile(filename) or filename.startswith('/dev/'):
             allow(filename, read)
     allow('/dev/null', read | write)
+    if gpu_capture:
+        import glob as _glob
+
+        dev_rights = read | write | ((1 << 15) if abi >= 5 else 0)
+        for pat in ('/dev/nvidia*', '/dev/dri/*'):
+            for dev in _glob.glob(pat):
+                if os.path.exists(dev):
+                    allow(dev, dev_rights)
+        for folder in (
+            '/dev/dri',
+            '/proc',
+            '/sys/bus/pci',
+            '/sys/devices',
+            '/sys/module',
+            '/etc/OpenCL',
+            '/usr/local/cuda',
+        ):
+            if os.path.isdir(folder):
+                allow(folder, read | listing)
+        if os.path.isdir('/dev/shm'):
+            allow('/dev/shm', writable)
     checked(libc.syscall(restrict, fd, 0))
     os.close(fd)
 
 
-def confine_syscalls():
+def confine_syscalls(*, gpu_capture=False):
     # Deny by default. No network, new processes, namespace operations, signals to
     # other processes, tracing, metadata changes or alternate I/O interfaces.
     lib = c.CDLL('libseccomp.so.2', use_errno=True)
@@ -119,7 +140,15 @@ def confine_syscalls():
     rule('clone3', deny | errno.ENOSYS)
     rule('clone', arg=Argument(0, 7, 0x10000, 0x10000))  # CLONE_THREAD
     rule('prlimit64', arg=Argument(0, 4, 0, 0))  # own process only
-    rule('ioctl', arg=Argument(1, 4, termios.FIOCLEX, 0))
+    if gpu_capture:
+        # Trusted render-only capture with CUDA/OptiX requires NVIDIA driver ioctl & local IPC.
+        for name in ('ioctl', 'prctl', 'sched_setaffinity', 'shmget', 'shmat', 'shmdt', 'shmctl'):
+            rule(name)
+        rule('socket', arg=Argument(0, 4, 1, 0))  # AF_UNIX only
+        for name in ('connect', 'getsockopt', 'setsockopt', 'getsockname', 'sendmsg', 'recvmsg', 'sendto', 'recvfrom'):
+            rule(name)
+    else:
+        rule('ioctl', arg=Argument(1, 4, termios.FIOCLEX, 0))
     for name, index in (('open', 1), ('openat', 2)):
         # On older kernels Landlock does not check truncation on read-only opens.
         rule(name, arg=Argument(index, 7, os.O_TRUNC, 0))
@@ -135,8 +164,9 @@ if __name__ == '__main__':
     os.umask(0o077)
     # Load the trusted filter library before applying the file policy.
     seccomp = c.CDLL('libseccomp.so.2')
-    confine_files(exe, worker, inputs, outputs, scratch, resources)
-    confine_syscalls()
+    gpu_capture = action == 'capture' and os.environ.get('COWORLD_LANDLOCK_GPU') == '1'
+    confine_files(exe, worker, inputs, outputs, scratch, resources, gpu_capture=gpu_capture)
+    confine_syscalls(gpu_capture=gpu_capture)
     print('[V5] sandbox ready, starting Blender', flush=True)
     os.environ['COWORLD_LANDLOCK_WORKER'] = '1'
     try:

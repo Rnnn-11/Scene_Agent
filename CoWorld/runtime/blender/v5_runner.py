@@ -924,6 +924,33 @@ def capture(req):
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
+    if bool(req.get('use_gpu', False)):
+        gpu_enabled = False
+        try:
+            prefs = bpy.context.preferences.addons['cycles'].preferences
+            for backend_type in ('OPTIX', 'CUDA'):
+                try:
+                    prefs.compute_device_type = backend_type
+                    # Probe only the targeted NVIDIA backend so Intel SYCL/HIP probes never run.
+                    if hasattr(prefs, 'get_devices_for_type'):
+                        gpus = list(prefs.get_devices_for_type(backend_type))
+                    else:
+                        prefs.get_devices()
+                        gpus = [d for d in prefs.devices if d.type == backend_type]
+                    if gpus:
+                        for d in prefs.devices:
+                            d.use = (d.type == backend_type)
+                        scene.cycles.device = 'GPU'
+                        gpu_enabled = True
+                        print(f'[V5] capture using Cycles GPU ({backend_type}, {len(gpus)} device(s))', flush=True)
+                        break
+                except Exception:
+                    continue
+        except Exception as exc:
+            print(f'[V5] capture GPU probe failed, falling back to CPU: {exc}', flush=True)
+        if not gpu_enabled:
+            scene.cycles.device = 'CPU'
+            print('[V5] capture GPU unavailable, falling back to CPU', flush=True)
     scene.cycles.samples = samples
     scene.cycles.max_bounces = 6 if interior else 4
     scene.cycles.diffuse_bounces = 3 if interior else 2

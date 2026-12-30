@@ -164,8 +164,16 @@ def check_input(stage, payload):
 
 
 _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
-_AUX_DESIGN_STAGES = frozenset({'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera', 'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera'})
-_AUX_REVIEW_STAGES = frozenset({'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial', 'p6_audit', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query'})
+_AUX_DESIGN_STAGES = frozenset({
+    'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera',
+    'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera',
+    'p9_wm0', 'p9_concepts', 'p9_qwen', 'p9_tour', 'p9_action', 'p9_gaps',
+})
+_AUX_REVIEW_STAGES = frozenset({
+    'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial',
+    'p6_audit', 'v5_video_camera_review', 'v5_image_camera_review', 'v5_active_query',
+    'p9_pick', 'p9_review', 'p9_signoff',
+})
 
 
 def _effective_effort(stage: str, configured: str, *, judge: bool = False, critical_audit=False) -> str:
@@ -210,7 +218,19 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload = dict(input=context, response_schema=schema.model_json_schema())
         images = [Path(p) for p in images]
 
-        serial = getattr(cfg, 'p9', False) and (run/'p9/serial.json').exists()
+        def _p9_serial_active() -> bool:
+            if not getattr(cfg, 'p9', False):
+                return False
+            sf = run / 'p9/serial.json'
+            if not sf.exists():
+                return False
+            try:
+                until = read(sf).get('until')
+                return until is None or time.time() < float(until)
+            except Exception:
+                return True
+
+        serial = _p9_serial_active()
         guard = llm_sem if llm_sem is not None and not serial else lock(run.parent / '.v5-model.lock')
         with tempfile.TemporaryDirectory() as tmp, wait_for(guard, 'model_wait'):
             root = Path(tmp)
@@ -329,7 +349,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                         log / 'stream-retry',
                         *(log / f'retry-{n}' for n in range(2, 100)),
                     )
-                    max_live_attempts = 3 if getattr(cfg, 'p9', False) else 12
+                    max_live_attempts = 12
                     live_attempts = 0
                     for idx, dest in enumerate(slots):
                         if idx < len(slots) - 1 and disconnected(dest):
@@ -352,7 +372,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                         except Failure as exc:
                             is_429 = transient_rate_limit_or_5xx(dest)
                             if is_429 and getattr(cfg, 'p9', False):
-                                write(run/'p9/serial.json', dict(stage=stage, reason='rate_limit_or_5xx'))
+                                write(
+                                    run / 'p9/serial.json',
+                                    dict(stage=stage, reason='rate_limit_or_5xx', until=time.time() + 600.0),
+                                )
                             is_disc = bool(attachments) and disconnected(dest)
                             can_retry = (
                                 exc.code == 'blocked_live'

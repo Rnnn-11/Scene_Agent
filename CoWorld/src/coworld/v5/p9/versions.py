@@ -27,6 +27,11 @@ class Edit(Strict):
 def apply(ir, sources, patch, plan):
     if set(patch.sources) - sources.keys():
         raise ValueError("unknown asset module")
+    for pid, src in patch.sources.items():
+        try:
+            compile(src, pid, "exec")
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"{pid}: {exc}") from exc
     revised = ir.model_copy(deep=True)
     translate(revised, patch.translations)
     if patch.lookdev:
@@ -105,9 +110,10 @@ class Versions:
         self.revisions[key] = ir, sources, ws
         return key
 
-    def capture(self, key, cameras, *, custom=False):
+    def capture(self, key, cameras, *, custom=False, samples=None, denoise=True):
         ir, _, ws = self.revisions[key]
-        cid = digest(canonical([key, custom, [c.model_dump() for c in cameras]]))
+        eff_samples = int(samples if samples is not None else self.cfg.blender_capture_samples)
+        cid = digest(canonical([key, custom, eff_samples, bool(denoise), [c.model_dump() for c in cameras]]))
         path = self.root / "views" / cid
 
         def generate():
@@ -129,8 +135,8 @@ class Versions:
                 width=self.cfg.blender_capture_size[0],
                 height=self.cfg.blender_capture_size[1],
                 interior=ir.interior,
-                samples=self.cfg.blender_capture_samples,
-                denoise=True,
+                samples=eff_samples,
+                denoise=bool(denoise),
             )
             return {
                 "bundle": cap.model_dump(),

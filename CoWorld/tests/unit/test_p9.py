@@ -356,8 +356,10 @@ def test_rejected_batch_reopens_on_resume_without_substitution(tmp_path):
 
 
 def test_p9_serial_downshift(tmp_path, monkeypatch):
+    import time
     from threading import get_ident
 
+    from coworld.v5.live_drivers import _effective_effort
     from coworld.v5.p9.holons import wave
     from coworld.workspace import write
 
@@ -367,3 +369,192 @@ def test_p9_serial_downshift(tmp_path, monkeypatch):
         "a": get_ident(),
         "b": get_ident(),
     }
+    # Expired cooldown automatically restores concurrency.
+    write(
+        tmp_path / "p9/serial.json",
+        {"reason": "rate_limit_or_5xx", "until": time.time() - 5.0},
+    )
+    from coworld.v5.p9.holons import _serial_active
+
+    assert not _serial_active(tmp_path)
+    assert _effective_effort("p9_pick", "high") == "low"
+    assert _effective_effort("p9_action", "high") == "medium"
+    assert _effective_effort("p9_edit", "high") == "high"
+    assert _effective_effort("p9_leaf", "high") == "high"
+
+
+def test_p9_apply_rejects_syntax_error_and_caption_word_bounds():
+    from coworld.v5.p9.versions import Edit, apply
+
+    ir = fixture["_ir"]()
+    plan = fixture["_plan"]()
+    with pytest.raises(ValueError, match="hero_beacon"):
+        apply(
+            ir,
+            {"hero_beacon": fixture["HERO_V1"]},
+            Edit(sources={"hero_beacon": "def broken(:\n    pass"}, rationale="syntax"),
+            plan,
+        )
+    # 250-word caption is now accepted (within 220..600), while 50-word still fails.
+    mid = "[Shot 1] " + "Weathered limestone walls reflect warm sunlight along the water. " * 30
+    assert Caption(**dict(caption(), detailed_description=mid)).detailed_description == mid
+    short = "[Shot 1] " + "Short shot. " * 20
+    with pytest.raises(ValueError, match="220–600"):
+        Caption(**dict(caption(), detailed_description=short))
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(k) for k in ("blender", "ffmpeg", "ffprobe")),
+    reason="needs Blender & ffmpeg",
+)
+def test_p9_geometry_only_edit_skips_render_and_invalid_edit_replays(tmp_path):
+    cfg = V5Config(
+        arm="Q3",
+        p9=True,
+        p9_actions=3,
+        flux_mock=True,
+        qwen_mock=True,
+        video_mock=True,
+        blender_capture_size=[128, 96],
+        blender_capture_samples=1,
+        max_capture_attempts=1,
+    )
+    calls = []
+
+    def observe(stage, data, schema, images, check=None):
+        calls.append(stage)
+        if stage == "p9_concepts":
+            obj = schema(direction="neutral", adopt={"main": "proportions"}, exclusions=[])
+        elif stage == "p9_gaps":
+            obj = schema(
+                priorities=[
+                    {
+                        "owner": "courtyard",
+                        "evidence": "overview",
+                        "correction": "adjust geometry then finish",
+                        "verification": "rear",
+                    }
+                ],
+                ignored_reference_changes=[],
+            )
+        elif stage == "p9_leaf":
+            obj = schema(source=fixture["HERO_V1"], interfaces="ground")
+        elif stage == "p9_assemble":
+            # Bottom-up assembly must run geometry-only without Cycles render images (only concepts).
+            assert data["evidence_count"] == 0
+            obj = schema(interfaces="fits")
+        elif stage == "p9_qwen":
+            obj = schema(prompt="Add soft limestone grain.", preserve=["beacon"])
+        elif stage == "p9_pick":
+            obj = schema(selected=0, feedback="aligned")
+        elif stage == "p9_action":
+            n = calls.count("p9_action")
+            if n == 1:
+                obj = schema(
+                    action="edit",
+                    targets=["hero_beacon"],
+                    goal="first geometry staging edit without rendering",
+                    render_review=False,
+                    memory="stage geom",
+                    unresolved=["finish"],
+                )
+            elif n == 2:
+                obj = schema(
+                    action="edit",
+                    targets=["hero_beacon"],
+                    goal="trigger cached invalid_response then crash on next action",
+                    render_review=True,
+                    memory="retry",
+                    unresolved=["finish"],
+                )
+            else:
+                if n == 3 and not (tmp_path / "crashed_once").exists():
+                    (tmp_path / "crashed_once").write_text("1")
+                    raise Failure("blocked_live", "crash after invalid_response edit")
+                obj = schema(
+                    action="edit",
+                    targets=["hero_beacon"],
+                    goal="visually review staged geometry",
+                    render_review=True,
+                    memory="finalize",
+                    unresolved=[],
+                )
+        elif stage == "p9_edit":
+            n = calls.count("p9_edit")
+            if n == 1:
+                obj = schema(
+                    rationale="geometry tweak only",
+                    sources={"hero_beacon": fixture["HERO_V1"].replace("0.45,", "0.52,")},
+                )
+            elif n == 2:
+                raise Failure("invalid_response", "synthetic bad edit payload")
+            else:
+                assert "0.52," in data["current_sources"]["hero_beacon"]
+                obj = schema(
+                    rationale="final polish",
+                    sources={"hero_beacon": fixture["HERO_V1"].replace("0.45,", "0.60,")},
+                )
+        elif stage == "p9_review":
+            obj = schema(decision="COMPLETE", evidence="clean", next_step="roam", unresolved=[])
+        elif stage == "p9_tour":
+            obj = schema(
+                rationale="rear",
+                cameras=[{"name": "rear", "position": [2, 3, -7], "target": [0, 1, 0]}],
+            )
+        elif stage == "p9_signoff":
+            obj = schema(complete=True, evidence="checked", unresolved=[])
+        else:
+            raise AssertionError(f"unexpected stage {stage}")
+        return check(obj) if check else obj
+
+    drivers = V5Drivers(
+        plan_fn=lambda *_: (fixture["_plan"](), fixture["_ir"](), fixture["_style"]()),
+        wm0_plan_fn=concepts,
+        observation_fn=observe,
+        independent_judge_fn=fixture["_ok_judge"],
+        requirements_fn=lambda ctx: {"requirements": [{"index": 0, "rules": []}]},
+        backend_cfg={"sandbox": "landlock", "timeout_s": 90},
+    )
+    with pytest.raises(Failure, match="crash after invalid_response edit"):
+        run_v5(tmp_path, fixture["PROMPT"], cfg, drivers)
+    # On resume, action 1's invalid_response must replay deterministically without re-calling p9_edit!
+    edit_calls_before_resume = calls.count("p9_edit")
+    assert edit_calls_before_resume == 2
+    state = run_v5(tmp_path, None, cfg, drivers, resume=True)
+    assert state["status"] == "scored", state["error"]
+    assert calls.count("p9_edit") == 3
+    assert calls.count("p9_review") == 1
+    history = read(tmp_path / "p9/action-history.json")
+    assert history[0].get("skipped_render") is True
+    assert state["refinement_outcomes"][0]["status"] == "staged_geometry"
+    assert state["refinement_outcomes"][1]["status"] == "reverted_invalid_response"
+    assert state["refinement_outcomes"][2]["accepted"] is True
+
+
+@pytest.mark.skipif(not shutil.which("blender"), reason="needs Blender")
+def test_blender_opt_in_gpu_capture_uses_lock_and_falls_back_cleanly(tmp_path, monkeypatch):
+    from coworld.backends import BlenderNativeBackend, CameraSpec
+
+    monkeypatch.setenv("COWORLD_BLENDER_GPU", "1")
+    lock_file = tmp_path / "gpu.lock"
+    backend = BlenderNativeBackend(dict(sandbox="landlock", samples=1))
+    backend.gpu_lock_path = lock_file
+    ws = tmp_path / "scene"
+    ir = fixture["_ir"]()
+    plan = fixture["_plan"]()
+    backend.assemble(ir, plan, ws, custom_sources={"hero_beacon": fixture["HERO_V1"]})
+    # build must NEVER touch the GPU lock.
+    assert not lock_file.exists()
+    cap = backend.capture_views_and_masks(
+        ws,
+        tmp_path / "gpu-cap",
+        ir=ir,
+        cameras=[CameraSpec(name="main", position=[0, 2, 6], target=[0, 1, 0], fov=50)],
+        width=96,
+        height=64,
+        samples=1,
+        denoise=True,
+    )
+    assert lock_file.exists()
+    assert read(tmp_path / "gpu-cap/capture-request.json").get("use_gpu") is True
+    assert "main" in cap.rgb_paths and "main" in cap.mask_paths

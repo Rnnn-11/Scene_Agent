@@ -42,6 +42,7 @@ class Action(Strict):
     targets: list[str] = Field(default_factory=list)
     cameras: list[CameraSpec] = Field(default_factory=list, max_length=6)
     revision: str | None = None
+    render_review: bool = True
     memory: str = Field(min_length=1)
     unresolved: list[str]
 
@@ -247,20 +248,32 @@ def produce(
 
         return schema.model_validate(receipt(f"p9-{name}", invoke))
 
-    def patch(name, model, code, ctx, files):
+    def patch(name, model, code, ctx, files, *, allowed_sources=None):
+        allowed = sources if allowed_sources is None else allowed_sources
+
         def validate(edit):
-            apply(model, code, edit, plan)
+            apply(model, allowed, edit, plan)
             return edit
 
-        edit = cached(
-            name,
-            "p9_edit",
-            dict(ctx, world=model.model_dump(), current_sources=code),
-            Edit,
-            files,
-            validate,
-        )
-        return edit
+        def invoke():
+            try:
+                answer = ask(
+                    "p9_edit",
+                    dict(ctx, world=model.model_dump(), current_sources=code),
+                    Edit,
+                    files,
+                    check=validate,
+                )
+                return answer.model_dump()
+            except Failure as exc:
+                if exc.code != "invalid_response":
+                    raise
+                return {"_invalid_response": str(exc)[:3000]}
+
+        stored = receipt(f"p9-{name}", invoke)
+        if isinstance(stored, dict) and "_invalid_response" in stored:
+            raise Failure("invalid_response", stored["_invalid_response"])
+        return Edit.model_validate(stored)
 
     for i in range(cfg.max_failed_repairs + 1):
         progress("coarse_geometry", attempt=i)
@@ -287,14 +300,22 @@ def produce(
     progress("bottom_up_assembly")
 
     def measure(scene):
+        # Bottom-up assembly negotiates geometric placement/interfaces only; skip Cycles renders.
         rev = versions.build(scene, sources)
-        overview = versions.capture(rev, regression(scene)[:8])
-        return dict(versions.measurements[rev], **describe(overview)), images(overview)[
-            :4
-        ]
+        return dict(versions.measurements[rev]), []
 
     draft = receipt(
-        "p9-assembly", lambda: construct(run, ir, plan, ask, modules, sources, measure)
+        "p9-assembly",
+        lambda: construct(
+            run,
+            ir,
+            plan,
+            ask,
+            modules,
+            sources,
+            measure,
+            verify_build=lambda scene: versions.build(scene, sources),
+        ),
     )
     write(
         root / "holarchy.json",
@@ -525,6 +546,7 @@ def produce(
                     subset,
                     dict(context, goal=action.goal),
                     evidence,
+                    allowed_sources=subset,
                 )
                 revised, code = apply(ir, sources, edit, plan)
                 ownership = owners(
@@ -544,66 +566,87 @@ def produce(
                 )
                 event.update(ownership)
                 candidate = versions.build(revised, code)
-                before_ir = versions.revisions[current][0]
-                before = (
-                    versions.capture(current, action.cameras, custom=True)
-                    if action.cameras
-                    else None
+                skip_render = (
+                    not action.render_review
+                    and edit.lookdev is None
+                    and edit.materials is None
                 )
-                before = before or versions.capture(current, regression(before_ir)[:5])
-                # Camera-path changes are evaluated with both fixed poses and the new trajectory.
-                if before_ir.camera_graph != revised.camera_graph:
-                    before = versions.capture(current, regression(before_ir)[:4])
-                after = versions.capture(
-                    candidate, [c.model_copy(deep=True) for c in before.cameras]
-                )
-                track_evidence = []
-                if before_ir.camera_graph != revised.camera_graph:
-                    tracks = [c for c in regression(revised) if c.track is not None]
-                    if tracks:
-                        track_evidence = images(versions.capture(candidate, tracks[:3]))
-                review = cached(
-                    f"review-{index}",
-                    "p9_review",
-                    {
-                        "goal": action.goal,
-                        "before": describe(before),
-                        "after": describe(after),
-                        "ownership": ownership,
-                        "extra_trajectory_images_after_pairs": len(track_evidence),
-                        "geometry": versions.measurements[candidate],
-                        "candidate": candidate,
-                        "accepted": current,
-                        "rationale": edit.rationale,
-                        "memory": memory,
-                        "reference_revision": record["revision"],
-                    },
-                    Review,
-                    (
-                        images(before)
-                        + images(after)
-                        + track_evidence
-                        + refs(record)[:2]
-                    )[:12],
-                )
-                event.update(review=review.model_dump(), candidate=candidate)
-                memory.update(unresolved=review.unresolved, feedback=review.next_step)
-                keep = review.decision in ("KEEP", "COMPLETE")
-                complete = review.decision == "COMPLETE"
-                pending = (
-                    candidate if review.decision in ("REVISE", "EXPLORE") else None
-                )
-                if keep:
-                    current = candidate
-                    committed.append(current)
-                cap = after if keep or pending else before
-                outcome.update(
-                    accepted=keep,
-                    reverted=not keep and not pending,
-                    status=review.decision.lower(),
-                    revision=candidate,
-                    decision_reasons=[review.evidence],
-                )
+                if skip_render:
+                    pending = candidate
+                    event.update(candidate=candidate, skipped_render=True)
+                    memory["feedback"] = (
+                        "Geometry edit passed BVH/gate checks and is staged as a provisional "
+                        "revision without rendering. Continue geometry edits or run an inspect "
+                        "/ render_review=true edit to review visually and commit."
+                    )
+                    outcome.update(
+                        accepted=False,
+                        reverted=False,
+                        status="staged_geometry",
+                        revision=candidate,
+                        decision_reasons=["geometry_verified_render_deferred"],
+                    )
+                else:
+                    before_ir = versions.revisions[current][0]
+                    before = (
+                        versions.capture(current, action.cameras, custom=True)
+                        if action.cameras
+                        else None
+                    )
+                    before = before or versions.capture(current, regression(before_ir)[:4])
+                    # Camera-path changes are evaluated with both fixed poses and the new trajectory.
+                    if before_ir.camera_graph != revised.camera_graph:
+                        before = versions.capture(current, regression(before_ir)[:4])
+                    after = versions.capture(
+                        candidate, [c.model_copy(deep=True) for c in before.cameras]
+                    )
+                    track_evidence = []
+                    if before_ir.camera_graph != revised.camera_graph:
+                        tracks = [c for c in regression(revised) if c.track is not None]
+                        if tracks:
+                            track_evidence = images(versions.capture(candidate, tracks[:3]))
+                    review = cached(
+                        f"review-{index}",
+                        "p9_review",
+                        {
+                            "goal": action.goal,
+                            "before": describe(before),
+                            "after": describe(after),
+                            "ownership": ownership,
+                            "extra_trajectory_images_after_pairs": len(track_evidence),
+                            "geometry": versions.measurements[candidate],
+                            "candidate": candidate,
+                            "accepted": current,
+                            "rationale": edit.rationale,
+                            "memory": memory,
+                            "reference_revision": record["revision"],
+                        },
+                        Review,
+                        (
+                            images(before)
+                            + images(after)
+                            + track_evidence
+                            + refs(record)[:2]
+                        )[:12],
+                    )
+                    event.update(review=review.model_dump(), candidate=candidate)
+                    memory.update(unresolved=review.unresolved, feedback=review.next_step)
+                    keep = review.decision in ("KEEP", "COMPLETE")
+                    complete = review.decision == "COMPLETE"
+                    pending = (
+                        candidate if review.decision in ("REVISE", "EXPLORE") else None
+                    )
+                    if keep:
+                        current = candidate
+                        committed.append(current)
+                    cap = after if keep or pending else before
+                    outcome.update(
+                        accepted=keep,
+                        reverted=not keep and not pending,
+                        status=review.decision.lower(),
+                        revision=candidate,
+                        decision_reasons=[review.evidence],
+                    )
             except Failure as exc:
                 if exc.code not in (
                     "geometry_failed",

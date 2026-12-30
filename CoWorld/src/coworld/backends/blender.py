@@ -49,6 +49,7 @@ BUILD_COMPATIBLE_PRIOR_RUNNER_SHAS = (
     'a7eb1776acc5117b133b0eba739b705115aa372c837f6527b33de81718752cbb',
     'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2',
     'a48d0f9e83626e6740892fcf160c6ff0f7b0973c8462e183b96b93319811c256',
+    'a33d2f285527dbb013cc9d450adedd26700f56bc2eb9a698e91821d588083a17',
 )
 
 
@@ -217,6 +218,11 @@ class BlenderNativeBackend:
         self._validate_lock = threading.Lock()
         self.perf = self.render_cache = None
         self.fast = False
+        self.gpu_lock_path: Path | None = None
+
+    def _use_gpu_capture(self) -> bool:
+        raw = str(self.cfg.get('cycles_device') or os.environ.get('COWORLD_BLENDER_GPU') or '').strip().lower()
+        return raw in ('1', 'true', 'yes', 'gpu', 'cuda', 'optix')
 
     def configure_performance(self, trace, fast):
         self.perf, self.fast = trace, fast
@@ -238,7 +244,7 @@ class BlenderNativeBackend:
             raise Failure('missing_sandbox', 'bubblewrap required')
         return str(Path(self.blender_bin).resolve())
 
-    def _command(self, tmp, blender, runner, action):
+    def _command(self, tmp, blender, runner, action, *, use_gpu: bool = False):
         inputs, outputs = Path(tmp) / 'in', Path(tmp) / 'out'
         resources = [
             Path(p) for p in ('/usr/share', '/usr/lib', '/lib', '/lib64') if Path(p).is_dir()
@@ -300,6 +306,16 @@ class BlenderNativeBackend:
             ]:
                 if Path(path).exists():
                     cmd += ['--ro-bind', path, path]
+            if use_gpu and action == 'capture':
+                import glob as _glob
+
+                for pat in ('/dev/nvidia*', '/dev/dri'):
+                    for dev in _glob.glob(pat):
+                        if Path(dev).exists():
+                            cmd += ['--dev-bind', dev, dev]
+                for extra in ('/proc/driver/nvidia', '/sys/devices', '/sys/bus/pci', '/etc/OpenCL'):
+                    if Path(extra).exists():
+                        cmd += ['--ro-bind', extra, extra]
             if binary.parent != Path('/usr/bin'):
                 cmd += ['--ro-bind', blender, '/runtime/blender']
                 for folder in bundled:
@@ -345,6 +361,10 @@ class BlenderNativeBackend:
             'PYTHONUNBUFFERED': '1',
             'COWORLD_BLENDER_THREADS': str(threads),
         }
+        if use_gpu and action == 'capture':
+            env['COWORLD_LANDLOCK_GPU'] = '1'
+            if 'CUDA_VISIBLE_DEVICES' in os.environ:
+                env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
         return cmd, env
 
     @contextmanager
@@ -429,7 +449,8 @@ class BlenderNativeBackend:
             files = (Path(self._require_blender()), Path(BLENDER_RUNNER))
             stamp = tuple((f, f.stat().st_ctime_ns) for f in files)
             if self.render_identity is None or stamp != self._identity_stamp:
-                self.render_identity = (*map(filehash, files), 'CYCLES_CPU', self.parallelism['threads'])
+                device_tag = 'CYCLES_GPU' if self._use_gpu_capture() else 'CYCLES_CPU'
+                self.render_identity = (*map(filehash, files), device_tag, self.parallelism['threads'])
                 self._identity_stamp = stamp
         return self.render_cache.capture(ws, out, request, self.render_identity, execute, self.perf)
 
@@ -453,7 +474,8 @@ class BlenderNativeBackend:
                 (inputs / rel).parent.mkdir(exist_ok=True)
                 shutil.copyfile(ws / rel, inputs / rel)
             write(inputs / 'request.json', request or {})
-            cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action)
+            use_gpu = (action == 'capture') and bool((request or {}).get('use_gpu', False))
+            cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action, use_gpu=use_gpu)
             log = out / (action + '.log')
             default_timeout = 600 if action == 'capture' else 300
             timeout = (
@@ -461,7 +483,15 @@ class BlenderNativeBackend:
                 if action == 'capture'
                 else self.cfg.get('timeout_s', default_timeout)
             )
-            with log.open('w') as fh:
+            from contextlib import nullcontext
+            from ..guidance.single_gpu_media import shared_gpu_device_lock
+
+            gpu_guard = (
+                shared_gpu_device_lock(self.gpu_lock_path)
+                if (use_gpu and self.gpu_lock_path is not None)
+                else nullcontext()
+            )
+            with gpu_guard, log.open('w') as fh:
                 print(f'[V5] {action} launch, timeout={timeout}s', file=fh, flush=True)
                 try:
                     result = subprocess.run(
@@ -832,6 +862,7 @@ class BlenderNativeBackend:
             if subframes and c.name in subframes:
                 item['subframe'] = float(subframes[c.name])
             cam_payload.append(item)
+        use_gpu = self._use_gpu_capture() and not hasattr(self._diagnostic, 'execute')
         req = dict(
             cameras=cam_payload,
             width=width or size[0],
@@ -842,9 +873,11 @@ class BlenderNativeBackend:
             denoise=bool(denoise),
             interior=bool(interior or getattr(ir, 'interior', False)),
         )
+        if use_gpu:
+            req['use_gpu'] = True
         write(out / 'capture-request.json', req)
         workers = 1
-        if parallel and len(cam_payload) >= 8 and not hasattr(self._diagnostic, 'execute'):
+        if parallel and not use_gpu and len(cam_payload) >= 8 and not hasattr(self._diagnostic, 'execute'):
             max_workers = worker_limit(self, ws)
             workers = min(max_workers, max(1, len(cam_payload) // 4))
         if workers > 1:

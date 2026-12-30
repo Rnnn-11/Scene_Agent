@@ -104,7 +104,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_requirements.md': '5d7b41b624981b1fa1028cea72e16a20a227cf97e6102ee599b4fc36f7c54896',
     'v5_wm0_plan.md': 'f735e64d9ce20d021292d4f6fb41c88bb2e588410fd26d281573be18ad5b99fd',
     'v5_build.md': '226a9f9825a14ff27dd583f42be610008c0c25b9da9048699dad0ac66bce138f',
-    'v5_runner.py': 'a33d2f285527dbb013cc9d450adedd26700f56bc2eb9a698e91821d588083a17',
+    'v5_runner.py': 'fc20d564f3db5f6fcdfd6296cb9dc2b032168bc0c9e825f203ed28e58d14f9ed',
     'v5_scene.py': '351fceebfb0f63f242df361c8e64175155dff8bf2684668932b82bbee97d4970',
     'v5_final.md': '72d6007555603bc0019768a2aca43f1aba50ca8a97ea37f9cd480e10e633b5f9',
     'v5_kit.py': 'd0a4ccc4622a0cf6edfee8ea9fec6d8a82fb2c6f8db48191743dad080be4aad6',
@@ -114,6 +114,7 @@ CURRENT_RUNTIME_VERSIONS = {
     'v5_active_query.md': 'ef9dd5ee66671884c5c1c92933f269a446b6e4dc8c17aaede8947c45371443be',
 }
 
+_PRE_GPU_CAPTURE_V5_RUNNER_SHA = 'a33d2f285527dbb013cc9d450adedd26700f56bc2eb9a698e91821d588083a17'
 _PRE_BATCH_PRECHECK_V5_RUNNER_SHA = 'f877b2c9f46cddb17bf49ef55708f774270e711365dfce1dfa74c6cadfb85f47'
 _PRE_FAST_PRECHECK_V5_RUNNER_SHA = 'a7eb1776acc5117b133b0eba739b705115aa372c837f6527b33de81718752cbb'
 _FAST_MASK_PRIOR_V5_RUNNER_SHA = 'e373712773d565a627392060b52564e9d06aa62cb7cf3158a1c7ba4dc8e2cdd2'
@@ -143,6 +144,8 @@ _PRE_P3_PROMPTS = {
 }
 
 KNOWN_PRIOR_RUNTIME_MANIFESTS: tuple[dict[str, str], ...] = (
+    # Last release before opt-in GPU Cycles capture in v5_runner.py.
+    {'v5_runner.py': _PRE_GPU_CAPTURE_V5_RUNNER_SHA},
     # Last release before frustum-culled batched NumPy precheck & material cache in v5_runner.py.
     {'v5_runner.py': _PRE_BATCH_PRECHECK_V5_RUNNER_SHA},
     # Last release before vectorized AABB-lazy precheck & static caching in v5_runner.py.
@@ -1267,6 +1270,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             perf.switch(state.current_stage)
             backend.configure_performance(perf, cfg.fast)
         control = _build_experiment_control(cfg, run)
+        backend.gpu_lock_path = control.gpu_lock_path
         if (cfg.p8 or cfg.p9) and not cfg.qwen_mock and not cfg.video_mock and drivers.live_media:
             from ..guidance.idle_gpu import idle_gpu_job
             stack.enter_context(idle_gpu_job(run, control.gpu_lock_path))
@@ -4305,7 +4309,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                                  selected_images=len(refs), solar_calls=videos, wm0_images=len(wm0_data['shots']))
                     r_tel.update(backend_succeeded=images+videos, adopted=len(refs)+videos)
                     write(run / 'v531/reference-router-summary.json', r_tel)
-                    state.metrics.update(p9_references=r_tel, qwen_admission_rate=round(len(refs)/images, 4))
+                    state.metrics.update(
+                        p9_references=r_tel,
+                        qwen_admission_rate=round(len(refs) / images, 4) if images else 0.0,
+                    )
                     paired_report = {k:v for k,v in paired_report.items()
                                      if k.startswith('holdout_') or k in ('rollbacks', 'candidate_commits_used',
                                         'unverified_counts','wm0','wm0_images','repair_rounds_used')}

@@ -65,12 +65,26 @@ def translate(ir, offsets):
             ]
 
 
+def _serial_active(run):
+    import time
+    from ...workspace import read
+
+    sf = run / "p9/serial.json"
+    if not sf.exists():
+        return False
+    try:
+        until = read(sf).get("until")
+        return until is None or time.time() < float(until)
+    except Exception:
+        return True
+
+
 def wave(run, jobs, worker):
     """Only submit jobs in the current dependency frontier. Merge in stable order."""
     from ..live_drivers import _llm_concurrency
 
     keys = sorted(jobs)
-    slots = 1 if (run / "p9/serial.json").exists() else _llm_concurrency()
+    slots = 1 if _serial_active(run) else _llm_concurrency()
     if len(keys) <= 1 or slots == 1:
         return {k: worker(k) for k in keys}
     with ThreadPoolExecutor(max_workers=min(slots, len(keys))) as pool:
@@ -117,7 +131,7 @@ def plan_groups(run, ir, plan, ask):
             # Recheck against already merged siblings, even after parallel validation.
             try:
                 ir = apply_subdivision(ir, plan, k, draft, cameras=ir.camera_graph)
-            except Failure:
+            except (Failure, ValueError):
                 ir = apply_subdivision(
                     ir, plan, k, expand(k, ir), cameras=ir.camera_graph
                 )
@@ -158,7 +172,7 @@ def author(run, ir, ask):
     return {pid: module.model_dump() for pid, module in modules.items()}
 
 
-def construct(run, ir, plan, ask, modules, sources, measure):
+def construct(run, ir, plan, ask, modules, sources, measure, *, verify_build=None):
     ir = ir.model_copy(deep=True)
     reports = {
         n.id: {
@@ -232,7 +246,7 @@ def construct(run, ir, plan, ask, modules, sources, measure):
             todo.remove(k)
         if before != ir:
             try:
-                measure(ir)
+                (verify_build or measure)(ir)
             except Failure as exc:
                 if exc.code not in (
                     "geometry_failed",
