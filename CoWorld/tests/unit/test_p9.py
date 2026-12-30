@@ -558,3 +558,62 @@ def test_blender_opt_in_gpu_capture_uses_lock_and_falls_back_cleanly(tmp_path, m
     assert lock_file.exists()
     assert read(tmp_path / "gpu-cap/capture-request.json").get("use_gpu") is True
     assert "main" in cap.rgb_paths and "main" in cap.mask_paths
+
+
+def test_expand_layout_deduplicates_duplicate_array_relations_and_respects_id_limit():
+    from coworld.v5.layout import Array, Layout, expand
+    from coworld.world.spatial import SpatialRelation
+
+    ir = fixture["_ir"]()
+    bank = ir.nodes[0].model_copy(
+        update={
+            "id": "north_bank",
+            "base": [0.0, 0.0, 0.0],
+            "size": [20.0, 0.5, 4.0],
+            "volumes": [],
+        }
+    )
+    house = ir.nodes[0].model_copy(
+        update={
+            "id": "north_red",
+            "base": [-6.0, 0.5, 0.0],
+            "size": [3.0, 4.0, 3.0],
+            "support": "north_bank",
+            "volumes": [],
+        }
+    )
+    rel = SpatialRelation(subject="north_red", relation="supported_by", target="north_bank")
+    long_rel = SpatialRelation(
+        id="x" * 62,
+        subject="north_red",
+        relation="adjacent_to",
+        target="north_bank",
+    )
+    long_rel_2 = SpatialRelation(
+        id="x" * 62,
+        subject="north_red",
+        relation="attached_to",
+        target="north_bank",
+    )
+    ir = ir.model_copy(
+        update={
+            "nodes": [bank, house],
+            "motion_graph": [],
+            "spatial_relations": [rel, rel.model_copy(deep=True), long_rel, long_rel_2],
+        }
+    )
+    expanded, _ = expand(
+        ir,
+        Layout(arrays=[Array(members=["north_red"], count_x=3, count_z=1, gap_x=1.0)]),
+    )
+    ids = [r.id for r in expanded.spatial_relations]
+    assert all(len(rid) <= 64 for rid in ids)
+    assert len(set(ids[4:])) == len(ids[4:])
+    expanded_supported = [
+        (r.subject, r.target)
+        for r in expanded.spatial_relations
+        if r.relation == "supported_by"
+    ]
+    assert ("north_red_1_0", "north_bank") in expanded_supported
+    assert ("north_red_2_0", "north_bank") in expanded_supported
+    assert expanded_supported.count(("north_red_1_0", "north_bank")) == 1

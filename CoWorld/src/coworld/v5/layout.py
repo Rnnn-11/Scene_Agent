@@ -137,6 +137,7 @@ def expand(scene, layout):
     used = set()
     ids = set(seeds)
     relation_ids = {r.id for r in scene.spatial_relations}
+    relation_keys = {(r.subject, r.relation, r.target) for r in scene.spatial_relations}
     volumes = {v.id for n in scene.nodes for v in n.volumes}
     trial = scene.model_copy(deep=True)
     copies = {k: [k] for k in seeds}
@@ -152,7 +153,16 @@ def expand(scene, layout):
             used.add(k)
         members = [seeds[k] for k in a.members]
         dx, dz = _pitch(members, a)
-        relations = [r for r in scene.spatial_relations if r.subject in a.members]
+        seen_seed_rels = set()
+        relations = []
+        for r in scene.spatial_relations:
+            if r.subject not in a.members:
+                continue
+            rkey = (r.subject, r.relation, r.target)
+            if rkey in seen_seed_rels:
+                continue
+            seen_seed_rels.add(rkey)
+            relations.append(r)
         if len(trial.spatial_relations) + len(relations) * (a.count_x * a.count_z - 1) > 4096:
             raise ValueError('expanded layout exceeds 4096 relations')
         for z in range(a.count_z):
@@ -182,9 +192,20 @@ def expand(scene, layout):
                     r = rel.model_copy(deep=True)
                     r.subject = mapping[r.subject]
                     r.target = mapping.get(r.target, r.target)
-                    r.id += suffix
-                    if r.id in relation_ids:
-                        raise ValueError(f'array relation ID collision: {r.id}')
+                    rkey = (r.subject, r.relation, r.target)
+                    if rkey in relation_keys:
+                        continue
+                    relation_keys.add(rkey)
+                    cand_id = f'{r.id[:max(1, 64 - len(suffix))]}{suffix}'
+                    if cand_id in relation_ids:
+                        idx = 2
+                        while True:
+                            tag = f'{suffix}_{idx}'
+                            cand_id = f'{r.id[:max(1, 64 - len(tag))]}{tag}'
+                            if cand_id not in relation_ids:
+                                break
+                            idx += 1
+                    r.id = cand_id
                     relation_ids.add(r.id)
                     trial.spatial_relations.append(r)
     if set(layout.seat_on_support) - seeds.keys():
