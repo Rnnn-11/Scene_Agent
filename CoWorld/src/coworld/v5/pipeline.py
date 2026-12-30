@@ -2566,7 +2566,11 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                             refinement_focus=effective_focus,
                             steps=cfg.qwen_steps,
                             seed=req_seed,
-                            max_repairs=1 if cfg.p8 else cfg.max_failed_repairs,
+                            max_repairs=(
+                                min(2, cfg.max_failed_repairs)
+                                if (cfg.p8 and scope == 'global_anchor')
+                                else (1 if cfg.p8 else cfg.max_failed_repairs)
+                            ),
                             lookdev_frozen=_resolve_lookdev(ir).frozen,
                             **p5_kwargs,
                         )
@@ -4038,15 +4042,28 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     else cfg.model_copy(update={'max_capture_attempts': 0})
                 )
                 final = inspect_views(
-                    backend, dest, run / 'atlas', ir, atlas_cfg, overview_cameras=p5_overviews
+                    backend,
+                    dest,
+                    run / 'atlas',
+                    ir,
+                    atlas_cfg,
+                    overview_cameras=p5_overviews,
+                    denoise=True,
+                    samples=16,
+                    focus_samples=10,
                 )
                 if cfg.p3:
-                    requirements.supplement(backend, dest, run / 'atlas/groups', ir, inventory, final)
+                    requirements.supplement(
+                        backend, dest, run / 'atlas/groups', ir, inventory, final,
+                        denoise=True, samples=12,
+                    )
                     if cfg.active_views:
                         gaps = requirements.measure(
                             ir, inventory, final.coverage, gate.checks['blender_reopen_and_bvh']['samples'])
                         requirements.supplement(
-                            backend, dest, run / 'atlas/count-detail', ir, inventory, final, gaps=gaps)
+                            backend, dest, run / 'atlas/count-detail', ir, inventory, final,
+                            gaps=gaps, denoise=True, samples=12,
+                        )
                     write(run / 'atlas/capture-bundle.json', final.model_dump())
                     counts = requirements.measure(
                         ir, inventory, final.coverage, gate.checks['blender_reopen_and_bvh']['samples']
@@ -4061,11 +4078,19 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                 write(run / 'atlas/temporal.json', samples)
                 keep_cap('atlas', final)
                 if cfg.shared_s3_baseline and cfg.p3 and not cfg.external_final:
+                    import inspect as _py_inspect
                     from .evidence import paired_cameras
                     _, baseline_ir, *_ = load_and_verify_shared_s3_baseline(Path(cfg.shared_s3_baseline))
+                    fixed_kw = {}
+                    _cap_p = _py_inspect.signature(backend.capture_views_and_masks).parameters
+                    if 'denoise' in _cap_p:
+                        fixed_kw['denoise'] = True
+                    if 'samples' in _cap_p:
+                        fixed_kw['samples'] = 16
                     fixed = backend.capture_views_and_masks(
                         dest, run / 'atlas/fixed', ir=ir,
-                        cameras=paired_cameras(WorldIR.model_validate(baseline_ir)), interior=ir.interior)
+                        cameras=paired_cameras(WorldIR.model_validate(baseline_ir)),
+                        interior=ir.interior, **fixed_kw)
                     keep_cap('fixed-atlas', fixed)
                 state.checkpoints['samples'] = _store(run, samples)
                 write(run / 'completion/delivery.json', state.deliverable)

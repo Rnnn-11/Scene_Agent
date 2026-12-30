@@ -230,12 +230,12 @@ def material_weathering(mat, grain_xyz, relief=.006):
             n.inputs['Distance'].default_value=relief
 
 
-def _sprays(anchor, collection, size, lobes, leaves):
+def _sprays(anchor, collection, size, lobes, leaves, per_lobe=54):
     # Each spray sits partly inside a lobe. Group leaf blades into one editable mesh.
     nid=anchor['coworld_id']
     verts,faces=[],[]
     for i,(center,radii) in enumerate(lobes):
-        for j in range(54):
+        for j in range(per_lobe):
             a=math.tau*instance_seed(nid,f'angle-{i}-{j}')
             y=instance_rand(nid,f'splay-{i}-{j}',-.88,.88)
             radial=math.sqrt(1-y*y)
@@ -258,32 +258,75 @@ def _sprays(anchor, collection, size, lobes, leaves):
 def _tree(anchor, collection, size, leaf, bark, color, level, projection, density, roughness):
     nid = anchor['coworld_id']
     w,h,d = size
-    r = min(w,d,h)*.052
+    # Seeded per-instance variation inward within the approved envelope prevents uniform copy-paste trees.
+    crown_h = h * instance_rand(nid, 'crown_h', .87, 1.0)
+    crown_w = w * instance_rand(nid, 'crown_w', .84, 1.0)
+    crown_d = d * instance_rand(nid, 'crown_d', .84, 1.0)
+    r = min(crown_w, crown_d, crown_h) * instance_rand(nid, 'trunk_r', .046, .058)
     material_weathering(bark,(3.1,.32,3.1),.012)
-    bend = instance_rand(nid, 'lean', -.05, .05)
-    trunk_pts = [(0,0,0),(0,h*.16,0),(bend*w,h*.44,0),(0,h*.78,0)]
-    trunk_rads = [r*1.5,r,r*.79,r*.28]
-    leaves = [leaf] + [_make_material(nid+f'_tone{j}',color,roughness=roughness,metallic=0,
-                         instance_id=nid+str(j)) for j in range(2)]
-    lobes = [((0,.80*h,0),(.24*w,.20*h,.24*d))]
+    bend_x = instance_rand(nid, 'lean_x', -.065, .065)
+    bend_z = instance_rand(nid, 'lean_z', -.065, .065)
+    # Keep the root segment strictly vertical so the base sweep ring stays flat at y = 0.
+    trunk_pts = [
+        (0, 0, 0),
+        (0, crown_h * .16, 0),
+        (bend_x * crown_w, crown_h * .44, bend_z * crown_d),
+        (bend_x * crown_w * .45, crown_h * .78, bend_z * crown_d * .45),
+    ]
+    trunk_rads = [r*1.55, r, r*.78, r*.27]
+    leaves = [leaf] + [
+        make_varied_pbr_material(
+            nid + f'_tone{j}',
+            color,
+            instance_id=f'{nid}_leaf_{j}',
+            roughness=roughness,
+            metallic=0.0,
+            bump_strength=0.09,
+            color_jitter=0.14,
+        )
+        for j in range(3)
+    ]
+
+    def _bounded_lobe(center, radii):
+        cx, cy, cz = center
+        rx, ry, rz = radii
+        rx = min(rx, w * .49)
+        ry = min(ry, h * .45)
+        rz = min(rz, d * .49)
+        cx = max(-w * .495 + rx, min(w * .495 - rx, cx))
+        cz = max(-d * .495 + rz, min(d * .495 - rz, cz))
+        cy = max(ry + h * .02, min(h * .995 - ry, cy))
+        return ((cx, cy, cz), (rx, ry, rz))
+
+    lobes = [
+        _bounded_lobe(
+            (bend_x * crown_w * .35, .80 * crown_h, bend_z * crown_d * .35),
+            (.23 * crown_w, .19 * crown_h, .23 * crown_d),
+        )
+    ]
     branches = []
-    count = round({'economy':5,'standard':9,'hero':14}[level] * density)
+    count = max(4, round({'economy': 6, 'standard': 10, 'hero': 15}[level] * density * instance_rand(nid, 'bcnt', .88, 1.12)))
     for i in range(count):
-        a = i*2.39996 + math.tau*instance_seed(nid,'branch')
-        spread = projection * instance_rand(nid, f'span{i}',.20,.29)
-        x,z = w*math.cos(a)*spread, d*math.sin(a)*spread
-        y = h*(.51 + .30*i/count + instance_rand(nid, f'height{i}',-.03,.03))
-        start = h*(.34+.27*i/count)
-        start_x = bend*w*min((start/h-.16)/.28,(.78-start/h)/.34)
-        branches.append(([(start_x,start,0),(.69*x,start+.34*(y-start),.69*z),(x,y,z)],
-                         [r*.48,r*.32,r*.13]))
-        lobes.append(((x,y,z),(.20*w,.16*h,.20*d)))
+        a = i * 2.39996 + math.tau * instance_seed(nid, 'branch') + instance_rand(nid, f'ang{i}', -.22, .22)
+        spread = projection * instance_rand(nid, f'span{i}', .18, .29)
+        x, z = crown_w * math.cos(a) * spread, crown_d * math.sin(a) * spread
+        y = crown_h * (.48 + .32 * i / count + instance_rand(nid, f'height{i}', -.045, .045))
+        start = crown_h * (.32 + .28 * i / count)
+        frac = max(0.0, min(1.0, (start / crown_h - .16) / .28)) if start < .44 * crown_h else max(0.0, min(1.0, (.78 - start / crown_h) / .34))
+        start_x, start_z = bend_x * crown_w * frac, bend_z * crown_d * frac
+        branches.append(([(start_x, start, start_z), (.69 * x, start + .34 * (y - start), .69 * z), (x, y, z)],
+                         [r * .48, r * .31, r * .13]))
+        lobe_s = instance_rand(nid, f'lobe_s{i}', .82, 1.12)
+        lobes.append(_bounded_lobe((x, y, z), (.19 * crown_w * lobe_s, .15 * crown_h * lobe_s, .19 * crown_d * lobe_s)))
         if level != 'economy':
-            lobes.append(((x*1.25,y+.055*h,z*1.25),(.13*w,.11*h,.13*d)))
+            lobes.append(_bounded_lobe((x * 1.22, min(crown_h * .92, y + .055 * crown_h), z * 1.22),
+                                       (.13 * crown_w * lobe_s, .105 * crown_h * lobe_s, .13 * crown_d * lobe_s)))
     branch_network(nid, trunk_pts, trunk_rads, branches, bark, anchor, collection, sides=10)
     foliage_cluster(nid+'_canopy', lobes, leaves, anchor, collection)
     if level == 'hero':
-        _sprays(anchor,collection,size,lobes,leaves)
+        _sprays(anchor, collection, size, lobes, leaves, per_lobe=54)
+    elif level == 'standard':
+        _sprays(anchor, collection, size, lobes, leaves, per_lobe=20)
 
 
 def _lantern(anchor, collection, size, metal, trim, color, level, projection, density):

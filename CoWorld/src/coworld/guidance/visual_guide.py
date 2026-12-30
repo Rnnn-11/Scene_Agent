@@ -286,9 +286,15 @@ def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palet
 
     def eligible(item):
         audit = item.generation_metrics.get('p5_audit') or {}
-        # In appearance mode Qwen is forbidden from redesigning whitebox geometry, so
-        # distant whitebox placeholder_remnants must not block material-only review.
-        remnants_ok = (reference_mode == 'appearance') or (audit.get('placeholder_remnants') == [])
+        # In appearance mode Qwen is forbidden from redesigning whitebox geometry, and when
+        # palette_audit is enabled (_palette_anchor transfers only global RGB curves onto the
+        # untouched source.png), distant whitebox placeholder_remnants in the donor must not
+        # block material/palette recovery.
+        remnants_ok = (
+            reference_mode == 'appearance'
+            or palette_audit is not None
+            or audit.get('placeholder_remnants') == []
+        )
         return (item.admission.rejection_codes == ['p5_ref_audit']
                 and audit.get('approved') is False and audit.get('craft_score', 0) >= .65
                 and audit.get('fabricated_objects') == []
@@ -327,8 +333,13 @@ def _review_anchor(attempts, dest, review, *, reference_mode='appearance', palet
         and not verdict.fabricated_objects
     )
     if palette_audit:
-        appearance_fallback = (appearance_fallback and verdict.material_safe
-                               and not verdict.missing_objects)
+        appearance_fallback = (
+            reference_mode in ('appearance', 'redesign')
+            and verdict.craft_score >= .65
+            and not verdict.fabricated_objects
+            and verdict.material_safe
+            and not verdict.missing_objects
+        )
     if palette_audit and not (strict_pass or appearance_fallback):
         # The actual PNG conditions Solar. A metadata restriction cannot hide a deleted subject.
         if verdict.fabricated_objects or verdict.craft_score < .65:

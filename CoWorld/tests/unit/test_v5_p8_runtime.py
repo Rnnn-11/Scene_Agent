@@ -246,3 +246,270 @@ def test_idle_gpu_job_kills_unresponsive_supervisor_on_teardown(tmp_path, monkey
         pass
     assert killed == [(424242, idle_gpu.signal.SIGKILL)]
     assert fake_proc.wait.call_count == 2
+
+
+def test_final_inspect_views_passes_denoise_and_samples(tmp_path):
+    from types import SimpleNamespace
+    from coworld.backends import CameraSpec, CaptureBundle
+    from coworld.v5.evidence import inspect_views
+    from coworld.world.ir import ParametricStyle, Prototype, RecursiveNode, WorldIR
+
+    img = tmp_path / "v.png"
+    Image.new("RGB", (64, 48), (120, 120, 120)).save(img)
+    ir = WorldIR(
+        style="test",
+        prototypes=[
+            Prototype(
+                id="p1",
+                authoring_mode="parametric",
+                category="prop",
+                brief="crate",
+                checks=["solid"],
+                parametric=ParametricStyle(archetype="prop_solid"),
+            )
+        ],
+        nodes=[
+            RecursiveNode(
+                id="n1",
+                parent="zone",
+                region="zone",
+                depth=1,
+                layer="core",
+                accessible=False,
+                authoring_mode="parametric",
+                prototype_id="p1",
+                base=[0, 0, 0],
+                size=[1, 1, 1],
+                brief="crate",
+                checks=["solid"],
+            )
+        ],
+    )
+    recorded = []
+
+    class FakeBackend:
+        def capture_views_and_masks(
+            self,
+            ws,
+            out,
+            *,
+            ir=None,
+            cameras=None,
+            interior=False,
+            width=None,
+            height=None,
+            samples=None,
+            denoise=False,
+            parallel=True,
+            overview_cameras=None,
+        ):
+            recorded.append(dict(is_focus=cameras is not None, samples=samples, denoise=denoise))
+            cam = (cameras or [CameraSpec(name="ov", position=[0, 2, 4], target=[0, 0, 0], fov=50)])[0]
+            px = 600 if cameras is not None else 0
+            return CaptureBundle(
+                backend="blender",
+                capture_mode="exterior",
+                out_dir=str(out),
+                cameras=[cam],
+                rgb_paths={cam.name: str(img)},
+                mask_paths={cam.name: str(img)},
+                coverage={
+                    "n1": {
+                        "per_view": {cam.name: px},
+                        "pixels": px,
+                        "views": 1 if px else 0,
+                        "coverage_ratio": 0.1 if px else 0.0,
+                        "verified_views": 2 if px else 0,
+                        "status": "verified" if px else "unverified",
+                        "components": {},
+                    }
+                },
+            )
+
+    cfg = SimpleNamespace(max_capture_attempts=1, blender_capture_size=[64, 48])
+    inspect_views(FakeBackend(), tmp_path, tmp_path / "default", ir, cfg)
+    assert recorded == [
+        dict(is_focus=False, samples=None, denoise=False),
+        dict(is_focus=True, samples=None, denoise=False),
+    ]
+    recorded.clear()
+    inspect_views(
+        FakeBackend(),
+        tmp_path,
+        tmp_path / "final",
+        ir,
+        cfg,
+        denoise=True,
+        samples=16,
+        focus_samples=10,
+    )
+    assert recorded == [
+        dict(is_focus=False, samples=16, denoise=True),
+        dict(is_focus=True, samples=10, denoise=True),
+    ]
+
+
+def test_real_blender_horizon_atmosphere_denoise_and_varied_trees(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from coworld.backends import BlenderNativeBackend, CameraSpec
+    from coworld.scene_records import ScenePlan
+    from coworld.world.ir import ParametricStyle, Prototype, RecursiveNode, WorldIR
+    from coworld.world.lookdev import AtmosphereSpec, LightSpec, LookdevSnapshot, SkySpec
+
+    blender_bin = shutil.which("blender")
+    if not blender_bin:
+        pytest.skip("Blender not available")
+
+    plan = ScenePlan(
+        intent_sha256="p8-env-test",
+        capabilities=[],
+        assumptions=[],
+        spatial_relations=[],
+        edit_granularity="object",
+        regions=[
+            dict(
+                id="park",
+                zone="park",
+                center=[0, 2, 0],
+                extents=[24, 12, 24],
+                editable_paths=[],
+                neighbors=[],
+                shared_resources=[],
+            )
+        ],
+        acceptance=[dict(id="open", text="reopen", intent_ids=[], method="native_reopen", hard=True)],
+    )
+    lookdev = LookdevSnapshot(
+        interior=False,
+        lighting_intent="golden_hour",
+        lights=[LightSpec(name="PrimarySun", light_type="SUN", color_rgb=[1.0, 0.9, 0.72], energy=4.0, rotation_euler=[1.15, 0.1, 0.4])],
+        sky=SkySpec(mode="gradient", color_rgba=[0.28, 0.45, 0.72, 1.0], horizon_rgba=[0.96, 0.72, 0.46, 1.0], strength=1.1),
+        atmosphere=AtmosphereSpec(enabled=True, density=0.0024, color_rgb=[0.92, 0.80, 0.64], horizon_haze=0.45),
+    )
+    ir = WorldIR(
+        style="golden_hour",
+        interior=False,
+        environment={"lookdev": lookdev.model_dump()},
+        prototypes=[
+            Prototype(
+                id="canal_tree",
+                authoring_mode="parametric",
+                category="vegetation",
+                brief="canal bank deciduous tree",
+                checks=["grounded"],
+                parametric=ParametricStyle(archetype="tree_foliage", primary_color="#4a6b38", trim_color="#5c4734"),
+            )
+        ],
+        nodes=[
+            RecursiveNode(
+                id="tree_a",
+                parent="park",
+                region="park",
+                depth=1,
+                layer="core",
+                accessible=False,
+                authoring_mode="parametric",
+                prototype_id="canal_tree",
+                base=[-4, 0, 0],
+                size=[3.6, 5.2, 3.6],
+                brief="left bank tree",
+                checks=["grounded"],
+            ),
+            RecursiveNode(
+                id="tree_b",
+                parent="park",
+                region="park",
+                depth=1,
+                layer="core",
+                accessible=False,
+                authoring_mode="parametric",
+                prototype_id="canal_tree",
+                base=[4, 0, 0],
+                size=[3.6, 5.2, 3.6],
+                brief="right bank tree",
+                checks=["grounded"],
+            ),
+        ],
+    )
+    backend = BlenderNativeBackend(
+        dict(
+            sandbox="landlock",
+            samples=4,
+            p6=True,
+            asset_designs={
+                "canal_tree": {
+                    "detail": "standard",
+                    "controls": {
+                        "projection": 0.9,
+                        "detail_density": 1.0,
+                        "roughness": 0.78,
+                        "shape_variation": 0.5,
+                    },
+                }
+            },
+        )
+    )
+    ws = tmp_path / "scene"
+    backend.assemble(ir, plan, ws)
+    gate = backend.validate_gates(ws, tmp_path / "gate", ir=ir)
+    assert gate.passed, gate.errors
+
+    # Inspect built .blend directly for layered horizon, mist pass, and distinct sibling tree silhouettes.
+    probe = subprocess.run(
+        [
+            blender_bin,
+            "-b",
+            "-noaudio",
+            "--factory-startup",
+            str(ws / "scene.blend"),
+            "--python-expr",
+            (
+                "import bpy, json\n"
+                "s = bpy.context.scene\n"
+                "backdrops = {o.name: (bool(o.get('coworld_backdrop')), bool(o.visible_shadow)) "
+                "for o in s.objects if o.name.startswith('CoWorld_Horizon')}\n"
+                "def tree_stats(tid):\n"
+                "    ms = [o for o in s.objects if o.type=='MESH' and o.get('coworld_id')==tid]\n"
+                "    verts = sum(len(o.data.vertices) for o in ms)\n"
+                "    ys = [v.co.y for o in ms for v in o.data.vertices]\n"
+                "    return {'meshes': len(ms), 'verts': verts, 'max_y': round(max(ys), 4)}\n"
+                "out = {\n"
+                "  'backdrops': backdrops,\n"
+                "  'mist_error': s.get('coworld_mist_error'),\n"
+                "  'use_compositing': bool(s.render.use_compositing),\n"
+                "  'mist_falloff': s.world.mist_settings.falloff,\n"
+                "  'tree_a': tree_stats('tree_a'),\n"
+                "  'tree_b': tree_stats('tree_b'),\n"
+                "}\n"
+                "print('PROBE_JSON:' + json.dumps(out))\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    line = next(l for l in probe.stdout.splitlines() if l.startswith("PROBE_JSON:"))
+    info = json.loads(line.split("PROBE_JSON:", 1)[1])
+    assert info["mist_error"] is None
+    assert info["use_compositing"] is True
+    assert info["mist_falloff"] == "INVERSE_QUADRATIC"
+    for name in ("CoWorld_HorizonGround", "CoWorld_HorizonMidBand", "CoWorld_HorizonRidge"):
+        assert info["backdrops"][name] == [True, False]
+    assert info["tree_a"]["max_y"] != info["tree_b"]["max_y"] or info["tree_a"]["verts"] != info["tree_b"]["verts"]
+
+    cap = backend.capture_views_and_masks(
+        ws,
+        tmp_path / "denoised",
+        ir=ir,
+        cameras=[CameraSpec(name="main", position=[0, 2.5, 11], target=[0, 2.2, 0], fov=50)],
+        width=160,
+        height=120,
+        samples=10,
+        denoise=True,
+    )
+    assert "main" in cap.rgb_paths and "main" in cap.mask_paths
+    assert cap.coverage["tree_a"]["status"] == "verified"
+    assert cap.coverage["tree_b"]["status"] == "verified"

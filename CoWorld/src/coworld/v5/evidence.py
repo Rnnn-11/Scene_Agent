@@ -73,14 +73,31 @@ def _apply_post_render_gate(cap, *, post_checks: list[dict], dark_scene_expected
 
 
 def inspect_views(
-    backend, ws, out, ir, cfg, *, view_offset=0, clip_start: float = 0.10, overview_cameras=None
+    backend,
+    ws,
+    out,
+    ir,
+    cfg,
+    *,
+    view_offset=0,
+    clip_start: float = 0.10,
+    overview_cameras=None,
+    denoise: bool = False,
+    samples: int | None = None,
+    focus_samples: int | None = None,
 ):
+    cap_params = py_inspect.signature(backend.capture_views_and_masks).parameters
+
     def capture(folder, **kwargs):
         for attempt in range(cfg.max_capture_attempts + 1):
             dest = folder if not attempt else folder / f'recapture-{attempt}'
             try:
                 if hasattr(backend, 'precheck_cameras'):
                     kwargs.setdefault('clip_start', clip_start)
+                if denoise and 'denoise' in cap_params:
+                    kwargs.setdefault('denoise', True)
+                if samples is not None and 'samples' in cap_params:
+                    kwargs.setdefault('samples', int(samples))
                 return backend.capture_views_and_masks(ws, dest, ir=ir, **kwargs)
             except Failure as exc:
                 if (
@@ -92,7 +109,7 @@ def inspect_views(
 
     post_checks: list[dict] = []
     cap_kw: dict = {'interior': ir.interior}
-    if overview_cameras is not None and 'overview_cameras' in py_inspect.signature(backend.capture_views_and_masks).parameters:
+    if overview_cameras is not None and 'overview_cameras' in cap_params:
         cap_kw['overview_cameras'] = overview_cameras
     cap = capture(out, **cap_kw)
     _apply_post_render_gate(cap, post_checks=post_checks)
@@ -170,6 +187,8 @@ def inspect_views(
         def _capture_focus_batch(item):
             start, cams_slice = item
             extra_kw = {'parallel': False} if (workers > 1 and supports_parallel) else {}
+            if focus_samples is not None and 'samples' in cap_params:
+                extra_kw['samples'] = int(focus_samples)
             return capture(
                 out / f'focus-{attempt}-{start}',
                 cameras=cams_slice,

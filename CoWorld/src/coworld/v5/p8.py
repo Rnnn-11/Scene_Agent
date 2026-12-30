@@ -16,6 +16,9 @@ DESIGN = (
     "Finish the entire exterior, including distant families. Design exposed returns, reverse "
     "elevations and tops according to function and neighbours. Keep shared walls plausible. "
     "Specify layered silhouettes, joins, material scale, weathering and restrained variation. "
+    "Give ground/paving surfaces micro-relief, curbs, stone joints or drainage transitions so they "
+    "never read as flat slabs, and give vegetation families varied silhouettes, branching, foliage "
+    "tone variation and understorey layering rather than uniform copies. "
     "Do not leave placeholder geometry or rely on the main camera hiding unfinished surfaces."
 )
 AUDIT = (

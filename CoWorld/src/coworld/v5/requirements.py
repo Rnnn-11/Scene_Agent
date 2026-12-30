@@ -329,7 +329,8 @@ def cameras(ir, inventory, limit=16, *, gaps=None):
     return list(rigs.values())
 
 
-def supplement(backend, ws, out, ir, inventory, cap, *, gaps=None):
+def supplement(backend, ws, out, ir, inventory, cap, *, gaps=None, denoise: bool = False, samples: int | None = None):
+    import inspect as _inspect
     from .evidence import _apply_post_render_gate, _merge
 
     rigs = cameras(ir, inventory) if gaps is None else cameras(ir, inventory, 12, gaps=gaps)
@@ -364,8 +365,14 @@ def supplement(backend, ws, out, ir, inventory, cap, *, gaps=None):
         selected = [rig[0] for _, rig in rigs]
     if not selected:
         return
+    cap_params = _inspect.signature(backend.capture_views_and_masks).parameters
+    cap_kw = {}
+    if denoise and 'denoise' in cap_params:
+        cap_kw['denoise'] = True
+    if samples is not None and 'samples' in cap_params:
+        cap_kw['samples'] = int(samples)
     extra = backend.capture_views_and_masks(
-        ws, out / 'views', ir=ir, cameras=selected, width=960, height=640
+        ws, out / 'views', ir=ir, cameras=selected, width=960, height=640, **cap_kw
     )
     checks = []
     invalid = _apply_post_render_gate(extra, post_checks=checks)

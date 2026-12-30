@@ -228,3 +228,84 @@ def test_p8_verified_inherited_placeholder_retains_material_reference(tmp_path):
     assert result.admitted and result.tier == "Material Only"
     assert not result.admission.geometry_authorized
     assert Path(result.bundle_dir).name == "wide-material"
+
+
+def test_p8_redesign_with_placeholder_remnants_recovers_via_palette_anchor(tmp_path):
+    """In P8 (recover_palette=True), a high-craft zero-hallucination redesign candidate
+    with distant placeholder_remnants and small missing_objects must enter RelativeAnchorReview
+    and fall back to _palette_anchor (global RGB curves on untouched source.png) rather than
+    silently denying E3 video."""
+    src = tmp_path / "studio.png"
+    Image.new("RGB", (896, 512), (90, 95, 100)).save(src)
+    dest = tmp_path / "wide"
+    dest.mkdir(exist_ok=True)
+    write(dest / "image-camera-plan.json", {"camera": {"frame": 1}})
+    audit_modes = []
+
+    def audit(source, target, mode_arg, folder):
+        audit_modes.append(mode_arg)
+        if mode_arg == "palette":
+            return {
+                **p5_refs.PaletteAudit(
+                    approved=True,
+                    palette_safe=True,
+                    craft_score=0.79,
+                    missing_objects=[],
+                    fabricated_objects=[],
+                    placeholder_remnants=[],
+                    reason="Global palette preserved source geometry cleanly.",
+                ).model_dump(),
+                "source_sha256": filehash(source),
+                "target_sha256": filehash(target),
+            }
+        return {
+            **p5_refs.RefAudit(
+                approved=False,
+                craft_score=0.81,
+                missing_objects=["cropped rowboat at lower left"],
+                fabricated_objects=[],
+                placeholder_remnants=["distant trees resemble straight sticks"],
+                retry_hint="restore cropped boat",
+                reason="Warm light reads well but cropped edge prop missing.",
+            ).model_dump(),
+            "source_sha256": filehash(source),
+            "target_sha256": filehash(target),
+        }
+
+    def compare(stage, payload, schema, images, *, once):
+        return schema(
+            approved=False,
+            only_unresolved_details=False,
+            craft_score=0.81,
+            unresolved_details=[],
+            missing_objects=["cropped rowboat at lower left"],
+            fabricated_objects=[],
+            placeholder_remnants=["distant trees resemble straight sticks"],
+            material_safe=False,
+            reason="Cropped foreground boat omitted; palette only.",
+        )
+
+    def review(source, target, prev_audit):
+        return p5_refs.review_anchor_details(
+            source, target, prev_audit, call=compare, brief={}, relative=True
+        )
+
+    result = run_visual_guidance(
+        QwenDaemonClient(mock=True),
+        dest_dir=dest,
+        scope="global_anchor",
+        target_id="scene_global",
+        source_image=src,
+        visible_context="canal",
+        refinement_focus="golden hour masonry",
+        reference_mode="redesign",
+        max_repairs=1,
+        p5_audit_fn=audit,
+        review_anchor_fn=review,
+        recover_palette=True,
+    )
+    assert "palette" in audit_modes
+    assert result.admitted and result.tier == "Material Only"
+    assert not result.admission.geometry_authorized
+    assert Path(result.bundle_dir).name == "wide-palette"
+    assert result.generation_metrics.get("palette_transfer") is not None

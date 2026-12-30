@@ -8,7 +8,7 @@ from pathlib import Path
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 
 AXIS = Matrix.Rotation(math.pi / 2, 4, 'X')
 
@@ -64,7 +64,64 @@ def _apply_lookdev(scene, data):
         ramp.color_ramp.elements[-1].color = zenith
         nt.links.new(coord.outputs['Generated'], sep.inputs['Vector'])
         nt.links.new(sep.outputs['Z'], ramp.inputs['Fac'])
-        nt.links.new(ramp.outputs['Color'], bg.inputs['Color'])
+        sky_out = ramp.outputs['Color']
+        # For outdoor scenes, add a soft directional solar halo aligned with the primary SUN lamp
+        # so low-angle daylight/golden-hour skies have authentic radiance instead of a flat band.
+        primary_sun = next(
+            (l for l in lookdev.get('lights', []) if l.get('light_type', 'SUN') == 'SUN'),
+            None,
+        )
+        if primary_sun is not None and not lookdev.get('interior'):
+            try:
+                rot = tuple(primary_sun.get('rotation_euler', [0.65, 0.15, 0.45]))
+                sun_dir = (Euler(rot, 'XYZ').to_matrix() @ Vector((0.0, 0.0, 1.0))).normalized()
+                sun_rgb = list(primary_sun.get('color_rgb', [1.0, 0.94, 0.84]))
+                glow_rgba = (
+                    min(1.6, max(horiz[0], sun_rgb[0] * 1.15)),
+                    min(1.5, max(horiz[1], sun_rgb[1] * 1.05)),
+                    min(1.4, max(horiz[2], sun_rgb[2] * 0.90)),
+                    1.0,
+                )
+                dot = nt.nodes.new('ShaderNodeVectorMath')
+                dot.operation = 'DOT_PRODUCT'
+                dot.inputs[1].default_value = tuple(sun_dir)
+                clamp_dot = nt.nodes.new('ShaderNodeMath')
+                clamp_dot.operation = 'MAXIMUM'
+                clamp_dot.inputs[1].default_value = 0.0
+                tight = nt.nodes.new('ShaderNodeMath')
+                tight.operation = 'POWER'
+                tight.inputs[1].default_value = 12.0
+                tight_s = nt.nodes.new('ShaderNodeMath')
+                tight_s.operation = 'MULTIPLY'
+                tight_s.inputs[1].default_value = 0.48
+                broad = nt.nodes.new('ShaderNodeMath')
+                broad.operation = 'POWER'
+                broad.inputs[1].default_value = 3.0
+                broad_s = nt.nodes.new('ShaderNodeMath')
+                broad_s.operation = 'MULTIPLY'
+                broad_s.inputs[1].default_value = 0.22
+                glow_fac = nt.nodes.new('ShaderNodeMath')
+                glow_fac.operation = 'ADD'
+                glow_fac.use_clamp = True
+                glow_mix = nt.nodes.new('ShaderNodeMix')
+                glow_mix.data_type = 'RGBA'
+                g_in = [s for s in glow_mix.inputs if s.type == 'RGBA']
+                g_out = [s for s in glow_mix.outputs if s.type == 'RGBA']
+                g_in[1].default_value = glow_rgba
+                nt.links.new(coord.outputs['Generated'], dot.inputs[0])
+                nt.links.new(dot.outputs['Value'], clamp_dot.inputs[0])
+                nt.links.new(clamp_dot.outputs['Value'], tight.inputs[0])
+                nt.links.new(tight.outputs['Value'], tight_s.inputs[0])
+                nt.links.new(clamp_dot.outputs['Value'], broad.inputs[0])
+                nt.links.new(broad.outputs['Value'], broad_s.inputs[0])
+                nt.links.new(tight_s.outputs['Value'], glow_fac.inputs[0])
+                nt.links.new(broad_s.outputs['Value'], glow_fac.inputs[1])
+                nt.links.new(glow_fac.outputs['Value'], glow_mix.inputs[0])
+                nt.links.new(sky_out, g_in[0])
+                sky_out = g_out[0]
+            except Exception:
+                pass
+        nt.links.new(sky_out, bg.inputs['Color'])
     elif sky_mode == 'sky_texture' and bg:
         try:
             tex = nt.nodes.new('ShaderNodeTexSky')
@@ -82,6 +139,8 @@ def _apply_lookdev(scene, data):
                 tex.sun_rotation = math.radians(float(sky['sun_rotation_deg']))
             if hasattr(tex, 'turbidity'):
                 tex.turbidity = float(sky.get('turbidity', 2.2))
+            if hasattr(tex, 'air_density'):
+                tex.air_density = 1.15
             nt.links.new(tex.outputs['Color'], bg.inputs['Color'])
         except Exception:
             pass
@@ -190,26 +249,29 @@ def _build_outdoor_horizon(scene, data):
     rings = 96
     g_verts = []
     g_faces = []
-    # Inner ring (under/around scene) -> mid ring -> far outer horizon ring
+    # Inner ring (under/around scene) -> near-surround -> midground -> far outer horizon ring
     radii = (
-        max(half_r * 0.5, 4.0),
-        max(half_r * 1.15, span * 0.65),
-        max(half_r * 2.5, span * 2.2),
+        max(half_r * 0.50, 4.0),
+        max(half_r * 0.96, span * 0.55),
+        max(half_r * 1.45, span * 0.95),
+        max(half_r * 2.50, span * 2.15),
         outer_r,
     )
     # Center vertex under scene
     g_verts.append(AXIS @ Vector((cx, ground_y - 0.04, cz)))
     for ri, rad in enumerate(radii):
-        # Gentle vertical lift at the very outer rim to seal the visual horizon cleanly.
-        y_off = 0.0 if ri < 2 else (0.15 if ri == 2 else max(1.2, span * 0.03))
+        # Gentle organic terrain continuation outside the authored footprint to eliminate
+        # flat tabletop/diorama edges while never intruding into the authored scene.
+        y_off = 0.0 if ri < 2 else (0.12 if ri == 2 else (0.35 if ri == 3 else max(1.6, span * 0.035)))
         for si in range(rings):
             ang = 2.0 * math.pi * si / rings
             px = cx + rad * math.cos(ang)
             pz = cz + rad * math.sin(ang)
-            # Break up the flat midground only beyond the full authored footprint.
             rise = 0.0
-            if ri >= 2:
-                rise = 0.012 * rad * (1.0 + 0.6 * math.sin(5 * ang + ri) + 0.4 * math.cos(9 * ang))
+            if ri == 2:
+                rise = 0.008 * rad * (0.5 + 0.5 * math.sin(6 * ang + 0.4) * math.cos(3 * ang))
+            elif ri >= 3:
+                rise = 0.014 * rad * (1.0 + 0.55 * math.sin(5 * ang + ri) + 0.38 * math.cos(9 * ang))
             g_verts.append(AXIS @ Vector((px, ground_y + y_off + rise, pz)))
     for si in range(rings):
         nxt = (si + 1) % rings
@@ -246,41 +308,120 @@ def _build_outdoor_horizon(scene, data):
         mapr.inputs['To Min'].default_value = 0.0
         mapr.inputs['To Max'].default_value = min(0.95, max(0.55, haze_strength + 0.35))
         noise = gnt.nodes.new('ShaderNodeTexNoise')
-        noise.inputs['Scale'].default_value = 0.08
-        noise.inputs['Detail'].default_value = 4.0
+        noise.inputs['Scale'].default_value = 0.06
+        noise.inputs['Detail'].default_value = 6.0
+        fine_noise = gnt.nodes.new('ShaderNodeTexNoise')
+        fine_noise.inputs['Scale'].default_value = 0.35
+        fine_noise.inputs['Detail'].default_value = 5.0
         def _rgba_sockets(mix_node):
             color_in = [s for s in mix_node.inputs if s.type == 'RGBA']
             color_out = [s for s in mix_node.outputs if s.type == 'RGBA']
             return mix_node.inputs[0], color_in[0], color_in[1], color_out[0]
 
+        # Harmonize surrounding landscape tones gently with scene horizon/haze warmth
+        # instead of a stark flat gray disc that accentuates rectangular scene borders.
         near_mix = gnt.nodes.new('ShaderNodeMix')
         near_mix.data_type = 'RGBA'
         n_fac, n_a, n_b, n_out = _rgba_sockets(near_mix)
-        n_a.default_value = (0.14, 0.15, 0.14, 1.0)
-        n_b.default_value = (0.24, 0.23, 0.21, 1.0)
+        n_a.default_value = (
+            0.16 + 0.10 * haze_rgb[0],
+            0.18 + 0.09 * haze_rgb[1],
+            0.14 + 0.07 * haze_rgb[2],
+            1.0,
+        )
+        n_b.default_value = (
+            0.25 + 0.12 * haze_rgb[0],
+            0.24 + 0.10 * haze_rgb[1],
+            0.20 + 0.08 * haze_rgb[2],
+            1.0,
+        )
         far_mix = gnt.nodes.new('ShaderNodeMix')
         far_mix.data_type = 'RGBA'
         f_fac, f_a, f_b, f_out = _rgba_sockets(far_mix)
         f_b.default_value = (
-            haze_rgb[0] * 0.65,
-            haze_rgb[1] * 0.65,
-            haze_rgb[2] * 0.65,
+            haze_rgb[0] * 0.72,
+            haze_rgb[1] * 0.72,
+            haze_rgb[2] * 0.72,
             1.0,
         )
         gnt.links.new(geom.outputs['Position'], vmath.inputs[0])
         gnt.links.new(vmath.outputs['Value'], mapr.inputs['Value'])
         gnt.links.new(geom.outputs['Position'], noise.inputs['Vector'])
+        gnt.links.new(geom.outputs['Position'], fine_noise.inputs['Vector'])
         gnt.links.new(noise.outputs['Fac'], n_fac)
         gnt.links.new(mapr.outputs['Result'], f_fac)
         gnt.links.new(n_out, f_a)
         gnt.links.new(f_out, bsdf.inputs['Base Color'])
+        if 'Normal' in bsdf.inputs:
+            gbump = gnt.nodes.new('ShaderNodeBump')
+            gbump.inputs['Strength'].default_value = 0.22
+            gbump.inputs['Distance'].default_value = 0.08
+            gnt.links.new(fine_noise.outputs['Fac'], gbump.inputs['Height'])
+            gnt.links.new(gbump.outputs['Normal'], bsdf.inputs['Normal'])
         if 'Roughness' in bsdf.inputs:
-            bsdf.inputs['Roughness'].default_value = 0.94
+            bsdf.inputs['Roughness'].default_value = 0.92
         if 'Specular IOR Level' in bsdf.inputs:
             bsdf.inputs['Specular IOR Level'].default_value = 0.08
     g_obj.data.materials.append(g_mat)
 
-    # 2. Distant soft atmospheric horizon silhouette rim (shadow-invisible so grazing sun is never blocked).
+    # 2a. Mid-distance atmospheric horizon silhouette band (breaks up empty aprons between
+    #     the authored perimeter and far ridges without intruding into authored footprints).
+    mid_r_in = max(half_r * 1.65, span * 1.55)
+    mid_r_out = mid_r_in * 1.42
+    mid_segs = 144
+    m_verts, m_faces = [], []
+    base_mid_y = ground_y - 0.15
+    for si in range(mid_segs):
+        ang = 2.0 * math.pi * si / mid_segs
+        ca, sa = math.cos(ang), math.sin(ang)
+        depth = 0.88 + 0.10 * math.sin(5 * ang + 0.6) + 0.07 * math.cos(11 * ang)
+        inner = mid_r_in * depth
+        outer = inner + (mid_r_out - mid_r_in) * (0.85 + 0.20 * math.sin(7 * ang))
+        wave = (
+            0.45
+            + 0.22 * math.sin(4.0 * ang + 0.2)
+            + 0.18 * math.cos(9.0 * ang - 0.5)
+            + 0.15 * math.sin(17.0 * ang + 1.1)
+        )
+        crest = 0.5 * (inner + outer)
+        crest_y = base_mid_y + max(2.2, crest * (0.025 + 0.042 * wave))
+        m_verts.append(AXIS @ Vector((cx + inner * ca, base_mid_y, cz + inner * sa)))
+        m_verts.append(AXIS @ Vector((cx + crest * ca, crest_y, cz + crest * sa)))
+        m_verts.append(AXIS @ Vector((cx + outer * ca, base_mid_y, cz + outer * sa)))
+    for si in range(mid_segs):
+        nxt = (si + 1) % mid_segs
+        a0, a1, a2 = 3 * si, 3 * si + 1, 3 * si + 2
+        b0, b1, b2 = 3 * nxt, 3 * nxt + 1, 3 * nxt + 2
+        m_faces.append((a0, a1, b1, b0))
+        m_faces.append((a1, a2, b2, b1))
+
+    m_mesh = bpy.data.meshes.new('CoWorld_HorizonMidBandMesh')
+    m_mesh.from_pydata([tuple(v) for v in m_verts], [], m_faces)
+    m_mesh.update()
+    m_obj = bpy.data.objects.new('CoWorld_HorizonMidBand', m_mesh)
+    m_obj['coworld_backdrop'] = True
+    m_obj.visible_shadow = False
+    col.objects.link(m_obj)
+
+    m_mat = bpy.data.materials.new('CoWorld_HorizonMidBandMat')
+    m_mat.use_nodes = True
+    mnt = m_mat.node_tree
+    m_bsdf = mnt.nodes.get('Principled BSDF')
+    if m_bsdf:
+        m_blend = min(0.75, max(0.42, haze_strength + 0.15))
+        m_bsdf.inputs['Base Color'].default_value = (
+            (1.0 - m_blend) * 0.19 + m_blend * haze_rgb[0] * 0.68,
+            (1.0 - m_blend) * 0.21 + m_blend * haze_rgb[1] * 0.68,
+            (1.0 - m_blend) * 0.18 + m_blend * haze_rgb[2] * 0.68,
+            1.0,
+        )
+        if 'Roughness' in m_bsdf.inputs:
+            m_bsdf.inputs['Roughness'].default_value = 0.96
+        if 'Specular IOR Level' in m_bsdf.inputs:
+            m_bsdf.inputs['Specular IOR Level'].default_value = 0.02
+    m_obj.data.materials.append(m_mat)
+
+    # 2b. Distant soft atmospheric horizon silhouette rim (shadow-invisible so grazing sun is never blocked).
     ridge_r_in = max(120.0, span * 4.2)
     ridge_r_out = ridge_r_in * 1.45
     segs = 160
@@ -337,14 +478,21 @@ def _build_outdoor_horizon(scene, data):
 
     # 3. Zero-overhead physical aerial perspective via ViewLayer Mist Pass + Compositor
     #    (avoids Cycles CPU heterogeneous Volume Scatter ray-marching slowdown while never dimming SUN).
-    atmo_density = float(atmo.get('density', 0.0)) if atmo.get('enabled') else 0.0
+    #    Apply subtle default aerial depth for outdoor scenes even when lookdev leaves atmosphere unset.
+    if atmo.get('enabled') is False and 'density' in atmo and float(atmo.get('density', 0.0)) == 0.0:
+        atmo_density = 0.0014
+    elif atmo.get('enabled'):
+        atmo_density = float(atmo.get('density', 0.0022))
+    else:
+        atmo_density = 0.0016
     if atmo_density > 0.0 and scene.world is not None:
         try:
-            # Keep foreground/midground crisp and contrasty while fading distant horizon silhouettes smoothly.
-            mist_strength = min(0.45, max(0.10, atmo_density * 120.0 + haze_strength * 0.20))
-            scene.world.mist_settings.start = max(half_r * 0.50, 8.0)
-            scene.world.mist_settings.depth = max(span * 3.8, 100.0)
-            scene.world.mist_settings.falloff = 'QUADRATIC'
+            # Physical inverse-quadratic falloff gives crisp foregrounds, gentle midground depth
+            # separation, and smooth horizon fade (unlike QUADRATIC which is near-zero in midground).
+            mist_strength = min(0.45, max(0.16, atmo_density * 95.0 + haze_strength * 0.22))
+            scene.world.mist_settings.start = max(half_r * 0.25, 6.0)
+            scene.world.mist_settings.depth = max(span * 2.4, 75.0)
+            scene.world.mist_settings.falloff = 'INVERSE_QUADRATIC'
             for vl in scene.view_layers:
                 if hasattr(vl, 'use_pass_mist'):
                     vl.use_pass_mist = True
