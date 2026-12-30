@@ -22,7 +22,7 @@ def summarize(path, *, matched=True):
     cfg = V5Config.model_validate(read(path / "v5-config.json"))
     report, state = read(path / "experiment-report.json"), read(path / "v5-state.json")
     paired = report["paired_q"]
-    profile = "p8" if cfg.p8 else "p7" if cfg.p7 else "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
+    profile = "p9" if cfg.p9 else "p8" if cfg.p8 else "p7" if cfg.p7 else "p6" if cfg.p6 else "p5" if cfg.p5 else ("p4-" + cfg.p4 if cfg.p4 else "p3")
     if not cfg.p3 or profile != paired["profile"] or cfg.arm != report["ablation_arm"]:
         raise Failure("invalid_comparison", "profile or arm mismatch")
     if (
@@ -108,7 +108,7 @@ def summarize(path, *, matched=True):
         "protocol": protocol,
         "guidance": report["guidance"],
         "wm0": cfg.enable_wm0,
-        "budget": limits.model_dump(exclude={"scheduled_manifest", "profile_name"}),
+        "budget": {"max_actions":cfg.p9_actions} if cfg.p9 else limits.model_dump(exclude={"scheduled_manifest", "profile_name"}),
         "acceptance_rate": kept / len(edits) if edits else None,
         "rollback_rate": rollback / len(edits) if edits else None,
         "raw": (score.get("scene_v2_score") or {}).get("weighted_raw"),
@@ -148,7 +148,7 @@ def summarize(path, *, matched=True):
         else None,
     }
     frozen = _comparison_config(cfg)
-    return (paired["s3_baseline_hash"], frozen, report["guidance"], protocol), metrics
+    return (paired.get("s3_baseline_hash") if cfg.p9 else paired["s3_baseline_hash"], frozen, report["guidance"], protocol), metrics
 
 
 def compare(paths, *, require_equal_budget=False):

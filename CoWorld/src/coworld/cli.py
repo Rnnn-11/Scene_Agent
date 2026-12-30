@@ -66,6 +66,8 @@ def parser():
     gen.add_argument('--perf', action='store_true', help='Record stage, render and model timings')
     gen.add_argument('--fast', action='store_true', help='Auto-size CPU workers and cache identical captures')
     gen.add_argument('--p7', action='store_true', help='P6 plus compressed contexts, focused inspection and retry scheduling')
+    gen.add_argument('--p9', action='store_true', help='Autonomous holon workflow with WM0, Qwen and optional E3 Solar')
+    gen.add_argument('--p9-actions', type=int, help='P9 discretionary action budget (default 32)')
     gen.add_argument('--p8', action='store_true', help='P7 acceleration plus bounded full-asset design and review for Q3/E3.')
     gen.add_argument('--p6', action='store_true', help='Enable P6 designed builds and mandatory asset audits on Q3/E3.')
     gen.add_argument('--p5', action='store_true', help='Enable P5 directed asset builds and scene review on Q3/E3.')
@@ -249,6 +251,8 @@ def execute(a):
                 perf=a.perf or frozen.get("perf", False),
                 fast=a.fast or frozen.get("fast", False),
                 p7=a.p7 or frozen.get("p7", False),
+                p9=a.p9 or frozen.get("p9", False),
+                p9_actions=a.p9_actions if a.p9_actions is not None else frozen.get("p9_actions", 32),
                 p8=a.p8 or frozen.get("p8", False),
                 p6=a.p6 or frozen.get("p6", False),
                 p5=a.p5 or frozen.get("p5", False),

@@ -818,7 +818,7 @@ def _make_daemon_ctx(cfg: V5Config, run: Path, *, allow_image: bool, gpu_lock_pa
     if cfg.qwen_weights:
         return QwenDaemonClient(
             lazy=True,
-            idle_release_s=180 if cfg.p8 and os.getenv('COWORLD_IDLE_GPU_JOB') else 0,
+            idle_release_s=180 if (cfg.p8 or cfg.p9) and os.getenv('COWORLD_IDLE_GPU_JOB') else 0,
             weights=cfg.qwen_weights,
             python_bin=cfg.qwen_python,
             ready_timeout_s=1800,
@@ -1102,6 +1102,10 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             templates.extend((source_root / 'prompts').glob('p6_*.md'))
             workers.append(source_root.parents[1] / 'runtime/blender/p6_kit.py')
             runtime['p6'] = True
+        if cfg.p9:
+            runtime['p9'] = True
+            templates.extend((source_root / 'prompts').glob('p9_*.md'))
+            workers.extend((source_root / 'v5/p9').glob('*.py'))
         files = {p.name: filehash(p) for p in templates + workers}
         runtime['runtime_sha256'] = digest(canonical(files))
         if state_path.exists():
@@ -1263,7 +1267,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
             perf.switch(state.current_stage)
             backend.configure_performance(perf, cfg.fast)
         control = _build_experiment_control(cfg, run)
-        if cfg.p8 and not cfg.qwen_mock and not cfg.video_mock and drivers.live_media:
+        if (cfg.p8 or cfg.p9) and not cfg.qwen_mock and not cfg.video_mock and drivers.live_media:
             from ..guidance.idle_gpu import idle_gpu_job
             stack.enter_context(idle_gpu_job(run, control.gpu_lock_path))
         flags = cfg.flags()
@@ -2030,13 +2034,31 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     )
                     wm0_adapter = FluxDevT2IAdapter(flux_cfg)
                     from .wm0_ideation import run_flux_wm0_ideation
+                    if cfg.p9 and not drivers.wm0_plan_fn:
+                        raise Failure('missing_driver', 'P9 requires a concept planner')
                     wm0_rcpt = run_flux_wm0_ideation(
+                        p9=cfg.p9,
                         adapter=wm0_adapter, out_dir=run / 'reference/wm0-ideation',
                         brief=brief, intent=intent.model_dump(), wm0_plan_fn=drivers.wm0_plan_fn,
                     )
                     write(run / 'v531/wm0-ideation.json', wm0_rcpt)
                     state.checkpoints['wm0'] = _store(run, wm0_rcpt)
                 finish('stage1_plan')
+
+            if cfg.p9 and state.current_stage not in ('stage6_deliver', 'stage7_independent', 'done'):
+                from .p9.workflow import produce
+                with _make_daemon_ctx(cfg, run, allow_image=True,
+                                      gpu_lock_path=control.gpu_lock_path) as daemon:
+                    ir, plan, selected, cap = produce(
+                        run, prompt, brief, cfg, drivers, backend, daemon, video_adapter,
+                        receipt, state, finish, ledger, _load(run, state.checkpoints['intent']),
+                        _load(run, state.checkpoints['wm0']), inventory_for)
+                    qm = quality_map(ir, cfg, cap, {})
+                    with tempfile.TemporaryDirectory(dir=run) as tmp:
+                        ws = Path(tmp)/'scene'
+                        shutil.copytree(selected, ws)
+                        freeze(ws)
+                    finish('stage6_deliver')
 
             if state.current_stage == 'stage1_plan':
                 if cfg.shared_s3_baseline:
@@ -4112,7 +4134,7 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                         view_count=current.view_count,
                         multiview_visibility=current.multiview_visibility,
                     )
-                if state.stop_decision and state.stop_decision['accepted'] and (
+                if not cfg.p9 and state.stop_decision and state.stop_decision['accepted'] and (
                     qm.collect_unresolved() or state.deliverable.get('unverified_counts')
                 ):
                     state.stop_decision.update(
@@ -4272,6 +4294,22 @@ def run_v5(run_dir, prompt, cfg: V5Config, drivers: V5Drivers, *, resume=False, 
                     'holdout_leaked': holdout_audit['holdout_leaked'],
                     'holdout_files_scanned': holdout_audit['files_scanned'],
                 }
+                if cfg.p9:
+                    details = read(run/'p9/summary.json')
+                    refs = details['references']
+                    images = sum(r['qwen_attempts'] for r in refs)
+                    videos = sum(r['solar'] for r in refs)
+                    guidance_label = ('offline_mock' if cfg.flux_mock or cfg.qwen_mock or
+                                      (videos and cfg.video_mock) else 'local_weights')
+                    r_tel = dict(group=cfg.arm, query_policy='p9_agent', qwen_attempts=images,
+                                 selected_images=len(refs), solar_calls=videos, wm0_images=len(wm0_data['shots']))
+                    r_tel.update(backend_succeeded=images+videos, adopted=len(refs)+videos)
+                    write(run / 'v531/reference-router-summary.json', r_tel)
+                    state.metrics.update(p9_references=r_tel, qwen_admission_rate=round(len(refs)/images, 4))
+                    paired_report = {k:v for k,v in paired_report.items()
+                                     if k.startswith('holdout_') or k in ('rollbacks', 'candidate_commits_used',
+                                        'unverified_counts','wm0','wm0_images','repair_rounds_used')}
+                    paired_report.update(profile='p9', **details)
                 write(
                     run / 'experiment-report.json',
                     dict(

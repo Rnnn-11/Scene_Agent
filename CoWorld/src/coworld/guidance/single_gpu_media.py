@@ -306,13 +306,14 @@ class SingleGPUVideoAdapter:
         depth_path: Path | None = None,
         cameras_path: Path | None = None,
         exported_conditions: list[str] | None = None,
+        complete_caption: bool = False,
     ) -> VideoGenerationReceipt:
         """Execute local single-GPU video generation under the shared GPU device lock."""
         out = Path(out_dir).resolve()
         out.mkdir(parents=True, exist_ok=True)
         prompt_file = out / 'prompt.txt'
         solar = self.cfg.backend == 'solar_single_gpu' and not self.cfg.mock
-        if solar:
+        if solar and not complete_caption:
             anchor = ' <Video 2> is the appearance anchor at frame zero.' if first_frame else ''
             prompt = (
                 f'subject_definitions:\n<Video 1> is a Blender camera trajectory through the scene.{anchor}\n\n'

@@ -77,6 +77,14 @@ class WM0IdeationBundle(Strict):
     external_media_api_cost: float = 0.0
 
 
+class P9ConceptPlan(WM0ConceptPlan):
+    shots: list[WM0ConceptShot] = Field(min_length=1, max_length=6)
+
+
+class P9ConceptBundle(WM0IdeationBundle):
+    shots: list[WM0GeneratedShot] = Field(min_length=1, max_length=6)
+
+
 def build_fallback_wm0_plan(prompt: str, must_have: list[str] | None = None) -> WM0ConceptPlan:
     reqs = '; '.join(str(x).strip() for x in (must_have or []) if str(x).strip())
     detail = (
@@ -105,7 +113,7 @@ def build_fallback_wm0_plan(prompt: str, must_have: list[str] | None = None) -> 
 def _normalize_plan(plan: WM0ConceptPlan) -> WM0ConceptPlan:
     seen: set[str] = set()
     shots: list[WM0ConceptShot] = []
-    for idx, s in enumerate(plan.shots[:4]):
+    for idx, s in enumerate(plan.shots):
         base_id = _slug(s.shot_id, f'shot_{idx}')
         sid = base_id
         suffix = 2
@@ -114,7 +122,7 @@ def _normalize_plan(plan: WM0ConceptPlan) -> WM0ConceptPlan:
             suffix += 1
         seen.add(sid)
         shots.append(s.model_copy(update={'shot_id': sid}))
-    return WM0ConceptPlan(
+    return type(plan)(
         rationale=plan.rationale,
         shared_style_anchor=plan.shared_style_anchor.strip(),
         shots=shots,
@@ -129,8 +137,11 @@ def run_flux_wm0_ideation(
     intent: dict[str, Any],
     wm0_plan_fn: Callable[[dict[str, Any]], WM0ConceptPlan] | None = None,
     seed: int = 0,
+    p9: bool = False,
 ) -> dict[str, Any]:
-    """Plan 1..4 coherent concept shots and render them in one FLUX.1-dev GPU load."""
+    """Plan coherent concept shots and render them in one FLUX.1-dev GPU load."""
+    plan_type = P9ConceptPlan if p9 else WM0ConceptPlan
+    bundle_type = P9ConceptBundle if p9 else WM0IdeationBundle
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     prompt_text = str(brief.get('prompt') or intent.get('prompt') or '').strip()
@@ -145,17 +156,17 @@ def run_flux_wm0_ideation(
         cached = read(manifest)
         if cached['key'] != key or not plan_path.exists() or filehash(plan_path) != cached['plan']:
             raise Failure('stale_revision', 'WM0 inputs or shot plan changed')
-        concept_plan = WM0ConceptPlan.model_validate(read(plan_path))
+        concept_plan = plan_type.model_validate(read(plan_path))
         planner_source = cached['source']
         if 'bundle' in cached:
             if not bundle_path.exists() or filehash(bundle_path) != cached['bundle']:
                 raise Failure('stale_revision', 'WM0 bundle changed')
-            data = WM0IdeationBundle.model_validate(read(bundle_path)).model_dump()
+            data = bundle_type.model_validate(read(bundle_path)).model_dump()
             wm0_shot_entries(data)
             return data
     elif wm0_plan_fn is not None:
         raw_plan = wm0_plan_fn({'brief': brief, 'intent': intent})
-        concept_plan = WM0ConceptPlan.model_validate(raw_plan)
+        concept_plan = plan_type.model_validate(raw_plan)
         planner_source = 'llm'
     else:
         concept_plan = build_fallback_wm0_plan(prompt_text, must_have)
@@ -207,7 +218,7 @@ def run_flux_wm0_ideation(
         )
 
     first = receipts[0]
-    bundle = WM0IdeationBundle(
+    bundle = bundle_type(
         backend_name=first.backend_name,
         mode=first.mode,
         rationale=concept_plan.rationale,

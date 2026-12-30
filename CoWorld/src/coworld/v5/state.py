@@ -242,6 +242,8 @@ class V5Config(Strict):
     perf: bool = Field(default=False, exclude_if=lambda v: not v)
     fast: bool = Field(default=False, exclude_if=lambda v: not v)
     p7: bool = Field(default=False, exclude_if=lambda v: not v)
+    p9: bool = Field(default=False, exclude_if=lambda v: not v)
+    p9_actions: int = Field(default=32, ge=1, le=256, exclude_if=lambda v: v == 32)
     p8: bool = Field(default=False, exclude_if=lambda v: not v)
     p6: bool = Field(default=False, exclude_if=lambda v: not v)
     p5: bool = Field(default=False, exclude_if=lambda v: not v)
@@ -249,6 +251,18 @@ class V5Config(Strict):
 
     @model_validator(mode='after')
     def p4_controls(self):
+        if not self.p9 and self.p9_actions != 32:
+            raise ValueError('p9_actions requires P9')
+        if self.p9:
+            if 'blender_capture_size' not in self.model_fields_set:
+                self.blender_capture_size = [896, 512]
+            if (self.arm not in ('E3', 'Q3') or self.p4 or self.p5 or self.p6 or self.p7 or self.p8
+                    or self.shared_s3_baseline or self.extension_profile or self.paired_q_limits
+                    or self.enable_joint_transactions or self.enable_counterfactual_diagnosis
+                    or self.video_backend not in (None, 'solar_single_gpu')
+                    or (self.arm == 'Q3' and self.video_backend)):
+                raise ValueError('P9 requires a fresh Q3 or E3 profile without other experiment presets')
+            self.enable_wm0 = self.fast = self.p3 = True
         if self.p8:
             self.p7 = True
         if self.p7:

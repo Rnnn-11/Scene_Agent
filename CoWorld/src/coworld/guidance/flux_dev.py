@@ -142,9 +142,9 @@ class FluxDevT2IAdapter:
         out_dir: Path,
         seed: int = 0,
     ) -> list[FluxDevReceipt]:
-        """Load FLUX.1-dev ONCE on GPU and generate 1..4 concept shots in a single subprocess."""
-        if not 1 <= len(shots) <= 4:
-            raise ValueError('WM0 requires one to four shots')
+        """Load FLUX.1-dev ONCE on GPU and generate 1..6 concept shots in a single subprocess."""
+        if not 1 <= len(shots) <= 6:
+            raise ValueError('WM0 requires one to six shots')
         out = Path(out_dir).resolve()
         out.mkdir(parents=True, exist_ok=True)
         ok, reason = self.preflight()

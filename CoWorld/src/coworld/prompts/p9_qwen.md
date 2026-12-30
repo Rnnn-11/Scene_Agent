@@ -1,0 +1,7 @@
+Examine the actual input render, the selected concept evidence and the active group's contracts. Write one concise English editing instruction for the visible image. Choose a specific goal tied to the current view. Lead with the visible subject, the part to edit and the desired result. Identify its location using visible landmarks. State what remains fixed with equally concrete anchors. Choose a few physical changes whose size will be legible at this camera distance. Explain the change in highlight, shadow or silhouette each should produce. Describe distant surfaces as broad patterns and reserve tiny detail for close shots. Refer only to images actually sent to the editor.
+
+For a video first frame, keep the exact projection, crop, horizon, subject identities, facing, gross silhouettes, contact points, openings and occlusion order of the first structural frame. Preserve all visible subjects, including small partially cropped ones. Match the selected world lighting. Improve the appearance at the original positions. If the desired outline requires a structural change, request a Blender edit before regenerating the frame.
+
+For a separate local design study, state explicitly which subparts can be rebuilt and which mounting planes, clearances, neighbours and sizes must hold. Request physically connected pieces that can be recreated in native geometry. A design study is not an approved video first frame.
+
+Return only prompt and preserve in the requested JSON format. On retry address the specific discrepancy in feedback.

@@ -248,6 +248,7 @@ def report(run):
     edits = state['refinement_outcomes']
     checkpoints = state.get('checkpoints', {})
     repair = run / 'optimization' / 'plan-repair.json'
+    p9_progress = run / 'p9' / 'progress.json'
     summary = run / 'usage_summary.json'
     usage = json.loads(summary.read_text())['overall'] if summary.exists() else {}
     print(
@@ -260,6 +261,7 @@ def report(run):
                 stage=state['current_stage'],
                 completed=state['completed_stages'],
                 elapsed_s=round(state['elapsed_s'], 1),
+                **(dict(p9=json.loads(p9_progress.read_text())) if p9_progress.is_file() else {}),
                 plan_repair=json.loads(repair.read_text()) if repair.is_file() else None,
                 coarse_repairs=sum(k.startswith('coarse-repair-') for k in checkpoints),
                 contact_repairs=sum(k.startswith('coarse-contact-') for k in checkpoints),
@@ -294,6 +296,8 @@ def main():
     parser.add_argument('--perf', action='store_true', help='Record stage, render and model timings')
     parser.add_argument('--fast', action='store_true', help='Auto-size CPU workers and cache identical captures')
     parser.add_argument('--p7', action='store_true', help='P6 plus compressed contexts, focused inspection and retry scheduling')
+    parser.add_argument('--p9', action='store_true', help='Autonomous holon workflow with WM0, Qwen and optional E3 Solar')
+    parser.add_argument('--p9-actions', type=int, help='P9 discretionary action budget (default 32)')
     parser.add_argument('--p8', action='store_true', help='P7 acceleration plus bounded full-asset design and review for Q3/E3')
     parser.add_argument('--p6', action='store_true', help='P6 designed builds, environment and asset audits')
     parser.add_argument('--p5', action='store_true', help='P5 directed generation and scene review')
@@ -351,6 +355,17 @@ def main():
         raise SystemExit('--baseline-run is for Q3, E2 or E3 start/check only. Resume uses the frozen baseline.')
     if arm == 'E2' and args.action == 'check-qwen':
         raise SystemExit('E2 uses SolarRenderer only. Use check --arm E2.')
+    if resume and args.p9 and not frozen.get('p9'):
+        raise SystemExit('Cannot enable P9 on resume')
+    if args.p9 or frozen.get('p9'):
+        if (arm not in ('Q3', 'E3') or args.baseline_run or args.p4 or args.p5 or args.p6 or args.p7 or args.p8):
+            raise SystemExit('P9 requires a fresh Q3 or E3 without other presets')
+        if args.p9_actions is not None and (not 1 <= args.p9_actions <= 256
+                or (resume and args.p9_actions != frozen.get('p9_actions', 32))):
+            raise SystemExit('P9 action budget must be 1..256 and cannot change on resume')
+        args.wm0 = True
+    elif args.p9_actions is not None:
+        raise SystemExit('--p9-actions requires P9')
     if resume and ((args.p3 and not frozen.get('p3')) or (args.wm0 and not frozen.get('enable_wm0'))):
         raise SystemExit('Cannot enable P3 or WM0 on resume')
     if resume and args.p8 and not frozen.get('p8'):
@@ -380,14 +395,17 @@ def main():
     for flag in ('perf', 'fast', 'p7'):
         if getattr(args, flag) or frozen.get(flag):
             opts.append('--' + flag)
-    if args.p8 or frozen.get('p8'):
+    if args.p8 or frozen.get('p8') or args.p9 or frozen.get('p9'):
         from coworld.guidance.idle_gpu import idle_executable
         try:
             job = idle_executable()
         except Failure as exc:
             raise SystemExit(str(exc)) from exc
-        print('P8 idle GPU job', job or 'disabled (COWORLD_IDLE_GPU_JOB unset)', flush=True)
-        opts.append('--p8')
+        p9 = args.p9 or frozen.get('p9')
+        print('P9 idle GPU job' if p9 else 'P8 idle GPU job', job or 'disabled (COWORLD_IDLE_GPU_JOB unset)', flush=True)
+        opts.append('--p9' if p9 else '--p8')
+        if args.p9_actions is not None:
+            opts.extend(['--p9-actions', str(args.p9_actions)])
     elif args.p6 or frozen.get('p6'):
         opts.append('--p6')
     elif args.p5 or frozen.get('p5'):

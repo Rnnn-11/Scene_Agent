@@ -43,7 +43,7 @@ from .media_camera import (
 )
 from .pipeline import V5Drivers
 from .requirements import Inventory
-from .wm0_ideation import WM0ConceptPlan, wm0_shot_entries
+from .wm0_ideation import WM0ConceptPlan, P9ConceptPlan, wm0_shot_entries
 from .visual_calls import (
     SplitComparison,
     combine,
@@ -210,7 +210,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         payload = dict(input=context, response_schema=schema.model_json_schema())
         images = [Path(p) for p in images]
 
-        guard = llm_sem if llm_sem is not None else lock(run.parent / '.v5-model.lock')
+        serial = getattr(cfg, 'p9', False) and (run/'p9/serial.json').exists()
+        guard = llm_sem if llm_sem is not None and not serial else lock(run.parent / '.v5-model.lock')
         with tempfile.TemporaryDirectory() as tmp, wait_for(guard, 'model_wait'):
             root = Path(tmp)
             attachments = []
@@ -328,7 +329,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                         log / 'stream-retry',
                         *(log / f'retry-{n}' for n in range(2, 100)),
                     )
-                    max_live_attempts = 12
+                    max_live_attempts = 3 if getattr(cfg, 'p9', False) else 12
                     live_attempts = 0
                     for idx, dest in enumerate(slots):
                         if idx < len(slots) - 1 and disconnected(dest):
@@ -350,6 +351,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                             break
                         except Failure as exc:
                             is_429 = transient_rate_limit_or_5xx(dest)
+                            if is_429 and getattr(cfg, 'p9', False):
+                                write(run/'p9/serial.json', dict(stage=stage, reason='rate_limit_or_5xx'))
                             is_disc = bool(attachments) and disconnected(dest)
                             can_retry = (
                                 exc.code == 'blocked_live'
@@ -495,7 +498,7 @@ def make_live_drivers(run, cfg, *, cached_only=False):
 
         try:
             result = call(
-                'v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates
+                'p9_plan' if getattr(cfg, 'p9', False) else 'v5_plan', context, Proposal, wm0_images, check=validate, candidates=candidates
             )
         except Failure as exc:
             if exc.code != 'invalid_response' or not (candidates or reference_candidates):
@@ -1489,7 +1492,8 @@ def make_live_drivers(run, cfg, *, cached_only=False):
         live_media=not cached_only,
         intent_fn=intent,
         requirements_fn=lambda ctx: call('v5_requirements', ctx, Inventory, check=lambda obj: obj.validate_ids(ctx)),
-        wm0_plan_fn=lambda ctx: call('v5_wm0_plan', ctx, WM0ConceptPlan),
+        wm0_plan_fn=lambda ctx: (call('p9_wm0', ctx, P9ConceptPlan)
+                                 if getattr(cfg, 'p9', False) else call('v5_wm0_plan', ctx, WM0ConceptPlan)),
         plan_fn=plan,
         subdivide_call=subdivide,
         coarse_hero_fn=coarse,

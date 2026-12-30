@@ -684,7 +684,14 @@ class BlenderNativeBackend:
                 raise Failure('missing_source', proto.id)
             target.write_text(custom[proto.id])
             proto_refs[proto.id] = dict(source_ref=rel, source_sha256=filehash(target))
-        shutil.copyfile(RUNTIME / 'v5_scene.py', ws / 'scene_main.py')
+        if self.cfg.get('p9') and not ir.environment.get('p9_outdoor_horizon', False):
+            scene = (RUNTIME / 'v5_scene.py').read_text()
+            hook = '    _build_outdoor_horizon(scene, data)\n'
+            if scene.count(hook) != 1:
+                raise Failure('invalid_workspace', 'unexpected horizon hook')
+            (ws / 'scene_main.py').write_text(scene.replace(hook, ''))
+        else:
+            shutil.copyfile(RUNTIME / 'v5_scene.py', ws / 'scene_main.py')
         write(ws / 'world-ir-meta.json', meta)
         self._ensure(ws, ir)
         return AssembleResult(
