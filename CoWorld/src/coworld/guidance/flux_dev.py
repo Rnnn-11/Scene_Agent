@@ -71,7 +71,7 @@ class FluxDevT2IAdapter:
         if not ok:
             raise Failure('capability_missing', f'WM0 FLUX.1-dev unavailable: {reason}')
 
-        with shared_gpu_device_lock(self.cfg.gpu_lock_path):
+        with shared_gpu_device_lock(self.cfg.gpu_lock_path, owner='flux'):
             t0 = time.monotonic()
             if self.cfg.mock:
                 rng = np.random.default_rng(seed)
@@ -177,7 +177,7 @@ class FluxDevT2IAdapter:
                 }
             )
 
-        with shared_gpu_device_lock(self.cfg.gpu_lock_path):
+        with shared_gpu_device_lock(self.cfg.gpu_lock_path, owner='flux'):
             t0 = time.monotonic()
             receipts: list[FluxDevReceipt] = []
             if self.cfg.mock:

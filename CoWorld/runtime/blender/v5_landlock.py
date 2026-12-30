@@ -65,24 +65,40 @@ def confine_files(executable, worker, inputs, outputs, scratch, resources, *, gp
     if gpu_capture:
         import glob as _glob
 
+        trunc = (1 << 14) if abi >= 3 else 0
         dev_rights = read | write | ((1 << 15) if abi >= 5 else 0)
-        for pat in ('/dev/nvidia*', '/dev/dri/*'):
+        for pat in (
+            '/dev/nvidia[0-9]*',
+            '/dev/nvidiactl',
+            '/dev/nvidia-uvm',
+            '/dev/nvidia-uvm-tools',
+            '/dev/nvidia-modeset',
+            '/dev/nvidia-caps/*',
+            '/dev/dri/*',
+        ):
             for dev in _glob.glob(pat):
                 if os.path.exists(dev):
                     allow(dev, dev_rights)
         for folder in (
+            '/dev/nvidia-caps',
             '/dev/dri',
-            '/proc',
+            '/proc/driver/nvidia',
             '/sys/bus/pci',
             '/sys/devices',
-            '/sys/module',
+            '/sys/module/nvidia',
+            '/sys/module/nvidia_uvm',
             '/etc/OpenCL',
-            '/usr/local/cuda',
         ):
             if os.path.isdir(folder):
                 allow(folder, read | listing)
-        if os.path.isdir('/dev/shm'):
-            allow('/dev/shm', writable)
+        # libcuda sets internal worker thread names via /proc/self/task/<tid>/comm.
+        # Confine /proc access to our own PID plus static system info files (never whole /proc or /dev/shm).
+        own_proc = f'/proc/{os.getpid()}'
+        if os.path.isdir(own_proc):
+            allow(own_proc, read | listing | write | trunc)
+        for pfile in ('/proc/cpuinfo', '/proc/meminfo', '/proc/stat', '/proc/filesystems'):
+            if os.path.isfile(pfile):
+                allow(pfile, read)
     checked(libc.syscall(restrict, fd, 0))
     os.close(fd)
 
@@ -141,11 +157,15 @@ def confine_syscalls(*, gpu_capture=False):
     rule('clone', arg=Argument(0, 7, 0x10000, 0x10000))  # CLONE_THREAD
     rule('prlimit64', arg=Argument(0, 4, 0, 0))  # own process only
     if gpu_capture:
-        # Trusted render-only capture with CUDA/OptiX requires NVIDIA driver ioctl & local IPC.
-        for name in ('ioctl', 'prctl', 'sched_setaffinity', 'shmget', 'shmat', 'shmdt', 'shmctl'):
+        # Trusted render-only capture with CUDA/OptiX requires NVIDIA driver ioctl and
+        # an abstract AF_UNIX cuda-uvmfd socket (no AF_INET/AF_INET6 networking, no SysV SHM).
+        for name in ('ioctl', 'prctl', 'sched_setaffinity'):
             rule(name)
         rule('socket', arg=Argument(0, 4, 1, 0))  # AF_UNIX only
-        for name in ('connect', 'getsockopt', 'setsockopt', 'getsockname', 'sendmsg', 'recvmsg', 'sendto', 'recvfrom'):
+        for name in (
+            'bind', 'listen', 'accept', 'accept4', 'connect', 'shutdown',
+            'getsockopt', 'setsockopt', 'getsockname', 'sendmsg', 'recvmsg', 'sendto', 'recvfrom',
+        ):
             rule(name)
     else:
         rule('ioctl', arg=Argument(1, 4, termios.FIOCLEX, 0))

@@ -37,7 +37,7 @@ class GapPlan(Strict):
 
 
 class Action(Strict):
-    action: Literal["inspect", "qwen", "solar", "edit", "revert", "complete"]
+    action: Literal["inspect", "qwen", "solar", "edit", "review", "revert", "complete"]
     goal: str = Field(min_length=1)
     targets: list[str] = Field(default_factory=list)
     cameras: list[CameraSpec] = Field(default_factory=list, max_length=6)
@@ -73,11 +73,16 @@ def poses(cameras):
     return cameras
 
 
-def describe(cap):
-    return {
+def describe(cap, *, revision=None, tier=None):
+    info = {
         "cameras": [c.model_dump() for c in cap.cameras],
         "pixels": {k: v["per_view"] for k, v in cap.coverage.items()},
     }
+    if revision is not None:
+        info["capture_revision"] = revision
+    if tier is not None:
+        info["capture_tier"] = tier
+    return info
 
 
 def images(cap):
@@ -248,6 +253,21 @@ def produce(
 
         return schema.model_validate(receipt(f"p9-{name}", invoke))
 
+    def cached_or_invalid(name, stage, ctx, schema, files=(), check=None):
+        def invoke():
+            try:
+                answer = ask(stage, ctx, schema, files, check=check)
+                return answer.model_dump()
+            except Failure as exc:
+                if exc.code != "invalid_response":
+                    raise
+                return {"_invalid_response": str(exc)[:3000]}
+
+        stored = receipt(f"p9-{name}", invoke)
+        if isinstance(stored, dict) and "_invalid_response" in stored:
+            raise Failure("invalid_response", stored["_invalid_response"])
+        return schema.model_validate(stored)
+
     def patch(name, model, code, ctx, files, *, allowed_sources=None):
         allowed = sources if allowed_sources is None else allowed_sources
 
@@ -325,7 +345,8 @@ def produce(
     current = versions.build(ir, sources)
     advance("stage2_coarse", "stage3_anchor")
     progress("anchor", revision=current)
-    cap = versions.capture(current, regression(ir)[:8])
+    cap = versions.capture(current, regression(ir)[:8], tier="full")
+    cap_revision, cap_tier = current, "full"
     record = reference(
         root,
         "global",
@@ -381,6 +402,7 @@ def produce(
     advance("stage3_anchor", "stage4_hero")
     history, committed, outcomes = [], [current], []
     pending = None
+    pending_meta: dict = {}
     memory = {
         "initial_gap_plan": gaps.model_dump(),
         "interfaces": draft["interfaces"]["@scene"],
@@ -391,6 +413,13 @@ def produce(
         ],
     }
     stop = "action_limit"
+    recoverable_errors = (
+        "geometry_failed",
+        "blender_failed",
+        "invalid_capture",
+        "missing_source",
+        "invalid_response",
+    )
 
     def persist():
         state.refinement_outcomes = outcomes.copy()
@@ -401,25 +430,27 @@ def produce(
                 committed=committed,
                 current=current,
                 pending=pending,
+                images_revision=cap_revision,
+                images_tier=cap_tier,
                 references=[r["name"] for r in records],
             ),
         )
         write(root / "action-history.json", history)
         write(
             root / "decisions.json",
-            [e for e in history if e["action"] in ("edit", "revert", "complete")],
+            [e for e in history if e["action"] in ("edit", "review", "revert", "complete")],
         )
         write(root / "unresolved-issues.json", memory["unresolved"])
 
     def roam(index):
         scene = versions.revisions[current][0]
-        overview = versions.capture(current, regression(scene)[:6])
+        overview = versions.capture(current, regression(scene)[:6], tier="full")
         context = dict(
             revision=current,
             scene=compact(scene),
             memory=memory,
             counts=mapping.model_dump(),
-            **describe(overview),
+            **describe(overview, revision=current, tier="full"),
         )
 
         def validate(request):
@@ -429,14 +460,14 @@ def produce(
         request = cached(
             f"tour-{index}", "p9_tour", context, Tour, images(overview), validate
         )
-        extra = versions.capture(current, request.cameras, custom=True)
+        extra = versions.capture(current, request.cameras, custom=True, tier="full")
         report = cached(
             f"signoff-{index}",
             "p9_signoff",
             dict(
                 context,
                 requested=request.model_dump(),
-                extra=describe(extra) if extra else None,
+                extra=describe(extra, revision=current, tier="full") if extra else None,
             ),
             Signoff,
             images(overview) + (images(extra) if extra else []),
@@ -449,15 +480,78 @@ def produce(
         write(root / "final-roam.json", data)
         return data
 
+    def visual_review(index, action, candidate, revised, ownership, rationale):
+        nonlocal current, pending, pending_meta, cap, cap_revision, cap_tier
+        before_ir = versions.revisions[current][0]
+        before = (
+            versions.capture(current, action.cameras, custom=True, tier="full")
+            if action.cameras
+            else None
+        )
+        before = before or versions.capture(current, regression(before_ir)[:4], tier="full")
+        # Camera-path changes are evaluated with both fixed poses and the new trajectory.
+        if before_ir.camera_graph != revised.camera_graph:
+            before = versions.capture(current, regression(before_ir)[:4], tier="full")
+        after = versions.capture(
+            candidate, [c.model_copy(deep=True) for c in before.cameras], tier="full"
+        )
+        track_evidence = []
+        if before_ir.camera_graph != revised.camera_graph:
+            tracks = [c for c in regression(revised) if c.track is not None]
+            if tracks:
+                track_evidence = images(versions.capture(candidate, tracks[:3], tier="full"))
+        review = cached_or_invalid(
+            f"review-{index}",
+            "p9_review",
+            {
+                "goal": action.goal,
+                "before": describe(before, revision=current, tier="full"),
+                "after": describe(after, revision=candidate, tier="full"),
+                "ownership": ownership,
+                "extra_trajectory_images_after_pairs": len(track_evidence),
+                "geometry": versions.measurements[candidate],
+                "candidate": candidate,
+                "accepted": current,
+                "rationale": rationale,
+                "memory": memory,
+                "reference_revision": record["revision"],
+            },
+            Review,
+            (
+                images(before)
+                + images(after)
+                + track_evidence
+                + refs(record)[:2]
+            )[:12],
+        )
+        keep = review.decision in ("KEEP", "COMPLETE")
+        next_pending = candidate if review.decision in ("REVISE", "EXPLORE") else None
+        if keep:
+            current = candidate
+            committed.append(current)
+            pending = None
+            pending_meta = {}
+            cap, cap_revision, cap_tier = after, current, "full"
+        elif next_pending is not None:
+            pending = next_pending
+            cap, cap_revision, cap_tier = after, pending, "full"
+        else:
+            pending = None
+            pending_meta = {}
+            cap, cap_revision, cap_tier = before, current, "full"
+        return review, keep, review.decision == "COMPLETE"
+
     for index in range(cfg.p9_actions):
         if index:
             advance("stage4_hero", "stage5_region")
         progress("agent", action=index + 1, revision=current, pending=pending)
         base = pending or current
         ir, sources, _ = versions.revisions[base]
+        images_stale = cap_revision != base
         context = dict(
             revision=base,
             accepted=current,
+            pending=pending,
             committed=committed,
             memory=memory,
             scene=compact(ir),
@@ -466,12 +560,26 @@ def produce(
             remaining_actions=cfg.p9_actions - index,
             geometry_passed=True,
             geometry=versions.measurements[base],
+            images_revision=cap_revision,
+            images_tier=cap_tier,
+            images_stale=images_stale,
+            **(
+                {
+                    "images_warning": (
+                        f"Attached Blender renders show revision {cap_revision}, NOT current "
+                        f"provisional draft {base}. Geometry measurements reflect {base}. "
+                        f"Run inspect, review, or edit(render_review=true) to render {base}."
+                    )
+                }
+                if images_stale
+                else {}
+            ),
             reference_revision=record["revision"],
             reference_count=len(refs(record)),
             allowed_video=cfg.arm == "E3",
             requirements=mapping.model_dump(),
             holons=draft["children"],
-            **describe(cap),
+            **describe(cap, revision=cap_revision, tier=cap_tier),
         )
 
         def validate(action, sources=sources, pending=pending):
@@ -484,8 +592,10 @@ def produce(
                 raise ValueError("choose a committed revision")
             if action.action == "edit" and set(action.targets) - sources.keys():
                 raise ValueError("targets must be prototype IDs")
+            if action.action == "review" and not pending:
+                raise ValueError("review requires a provisional pending revision")
             if pending and action.action == "complete":
-                raise ValueError("resolve pending draft first by edit or revert")
+                raise ValueError("resolve pending draft first by review, edit or revert")
             return action
 
         evidence = images(cap)[:7] + refs(record)[:5]
@@ -496,19 +606,28 @@ def produce(
         event = dict(index=index, base=base, **action.model_dump())
         complete = action.action == "complete"
         if action.action == "revert":
-            current, pending = action.revision, None
+            current, pending, pending_meta = action.revision, None, {}
             cap = versions.capture(
-                current, regression(versions.revisions[current][0])[:8]
+                current, regression(versions.revisions[current][0])[:8], tier="full"
             )
+            cap_revision, cap_tier = current, "full"
         elif action.action in ("qwen", "solar"):
             if action.cameras:
-                selected_views = versions.capture(base, action.cameras, custom=True)
+                selected_views = versions.capture(base, action.cameras, custom=True, tier="full")
                 if selected_views is None:
                     event["failure"] = memory["feedback"] = (
                         "No requested reference camera cleared precheck"
                     )
                 else:
-                    cap = selected_views
+                    cap, cap_revision, cap_tier = selected_views, base, "full"
+            elif cap_revision != base:
+                # Never feed renders from an older revision into Qwen/Solar for a newer draft.
+                cap = versions.capture(base, regression(ir)[:4], tier="full")
+                cap_revision, cap_tier = base, "full"
+            elif cap_tier != "full":
+                # Upgrade draft-tier inspected pose to full reference resolution on the same revision.
+                cap = versions.capture(base, [cap.cameras[0].model_copy(deep=True)], tier="full")
+                cap_revision, cap_tier = base, "full"
             if "failure" not in event:
                 record = reference(
                     root,
@@ -526,9 +645,76 @@ def produce(
                 records.append(record)
                 event["reference"] = record["name"]
         elif action.action == "inspect":
-            extra = versions.capture(base, action.cameras, custom=True)
+            extra = versions.capture(base, action.cameras, custom=True, tier="draft")
             event["returned"] = [c.name for c in extra.cameras] if extra else []
-            cap = extra or cap
+            if extra is not None:
+                cap, cap_revision, cap_tier = extra, base, "draft"
+        elif action.action == "review":
+            outcome = {
+                "stage": "p9",
+                "target_id": ",".join(pending_meta.get("targets") or action.targets) or "scene",
+                "guidance_tier": "Video" if "solar" in record else "Appearance Only",
+                "accepted": False,
+                "reverted": False,
+                "reference": record["name"],
+                "revision": pending,
+            }
+            terminal_key = f"p9-terminal-{index}"
+            if terminal_key in state.checkpoints:
+                term = receipt(terminal_key, lambda: None)
+                event["failure"] = memory["feedback"] = term["detail"]
+                event["candidate"] = term.get("candidate", pending)
+                outcome.update(
+                    status="reverted_invalid_response"
+                    if term["code"] == "invalid_response"
+                    else "reverted_gate",
+                    gate_errors=[event["failure"]],
+                )
+            else:
+                ownership = pending_meta.get("ownership") or {
+                    "owner": "@scene",
+                    "groups": [],
+                    "global": False,
+                }
+                rationale = " | ".join(pending_meta.get("rationales") or [action.goal])
+                candidate = pending
+                try:
+                    review, keep, complete = visual_review(
+                        index, action, candidate, ir, ownership, rationale
+                    )
+                    event.update(
+                        ownership,
+                        review=review.model_dump(),
+                        candidate=candidate,
+                    )
+                    memory.update(unresolved=review.unresolved, feedback=review.next_step)
+                    outcome.update(
+                        accepted=keep,
+                        reverted=not keep and not pending,
+                        status=review.decision.lower(),
+                        revision=candidate,
+                        decision_reasons=[review.evidence],
+                    )
+                except Failure as exc:
+                    if exc.code not in recoverable_errors:
+                        raise
+                    detail = str(exc)[:3000]
+                    term_payload = {
+                        "code": exc.code,
+                        "detail": detail,
+                        "ownership": ownership,
+                        "candidate": candidate,
+                    }
+                    receipt(terminal_key, lambda payload=term_payload: payload)
+                    event["failure"] = memory["feedback"] = detail
+                    event["candidate"] = candidate
+                    outcome.update(
+                        status="reverted_invalid_response"
+                        if exc.code == "invalid_response"
+                        else "reverted_gate",
+                        gate_errors=[detail],
+                    )
+            outcomes.append(outcome)
         elif action.action == "edit":
             outcome = {
                 "stage": "p9",
@@ -538,131 +724,124 @@ def produce(
                 "reverted": True,
                 "reference": record["name"],
             }
-            subset = {k: sources[k] for k in action.targets}
-            try:
-                edit = patch(
-                    f"patch-{index}",
-                    ir,
-                    subset,
-                    dict(context, goal=action.goal),
-                    evidence,
-                    allowed_sources=subset,
-                )
-                revised, code = apply(ir, sources, edit, plan)
-                ownership = owners(
-                    ir,
-                    edit.sources,
-                    edit.translations,
-                    global_change=any(
-                        x is not None
-                        for x in (
-                            edit.lookdev,
-                            edit.camera_graph,
-                            edit.motion_graph,
-                            edit.materials,
-                            edit.outdoor_horizon,
-                        )
-                    ),
-                )
-                event.update(ownership)
-                candidate = versions.build(revised, code)
-                skip_render = (
-                    not action.render_review
-                    and edit.lookdev is None
-                    and edit.materials is None
-                )
-                if skip_render:
-                    pending = candidate
-                    event.update(candidate=candidate, skipped_render=True)
-                    memory["feedback"] = (
-                        "Geometry edit passed BVH/gate checks and is staged as a provisional "
-                        "revision without rendering. Continue geometry edits or run an inspect "
-                        "/ render_review=true edit to review visually and commit."
-                    )
-                    outcome.update(
-                        accepted=False,
-                        reverted=False,
-                        status="staged_geometry",
-                        revision=candidate,
-                        decision_reasons=["geometry_verified_render_deferred"],
-                    )
-                else:
-                    before_ir = versions.revisions[current][0]
-                    before = (
-                        versions.capture(current, action.cameras, custom=True)
-                        if action.cameras
-                        else None
-                    )
-                    before = before or versions.capture(current, regression(before_ir)[:4])
-                    # Camera-path changes are evaluated with both fixed poses and the new trajectory.
-                    if before_ir.camera_graph != revised.camera_graph:
-                        before = versions.capture(current, regression(before_ir)[:4])
-                    after = versions.capture(
-                        candidate, [c.model_copy(deep=True) for c in before.cameras]
-                    )
-                    track_evidence = []
-                    if before_ir.camera_graph != revised.camera_graph:
-                        tracks = [c for c in regression(revised) if c.track is not None]
-                        if tracks:
-                            track_evidence = images(versions.capture(candidate, tracks[:3]))
-                    review = cached(
-                        f"review-{index}",
-                        "p9_review",
-                        {
-                            "goal": action.goal,
-                            "before": describe(before),
-                            "after": describe(after),
-                            "ownership": ownership,
-                            "extra_trajectory_images_after_pairs": len(track_evidence),
-                            "geometry": versions.measurements[candidate],
-                            "candidate": candidate,
-                            "accepted": current,
-                            "rationale": edit.rationale,
-                            "memory": memory,
-                            "reference_revision": record["revision"],
-                        },
-                        Review,
-                        (
-                            images(before)
-                            + images(after)
-                            + track_evidence
-                            + refs(record)[:2]
-                        )[:12],
-                    )
-                    event.update(review=review.model_dump(), candidate=candidate)
-                    memory.update(unresolved=review.unresolved, feedback=review.next_step)
-                    keep = review.decision in ("KEEP", "COMPLETE")
-                    complete = review.decision == "COMPLETE"
-                    pending = (
-                        candidate if review.decision in ("REVISE", "EXPLORE") else None
-                    )
-                    if keep:
-                        current = candidate
-                        committed.append(current)
-                    cap = after if keep or pending else before
-                    outcome.update(
-                        accepted=keep,
-                        reverted=not keep and not pending,
-                        status=review.decision.lower(),
-                        revision=candidate,
-                        decision_reasons=[review.evidence],
-                    )
-            except Failure as exc:
-                if exc.code not in (
-                    "geometry_failed",
-                    "blender_failed",
-                    "invalid_capture",
-                    "missing_source",
-                    "invalid_response",
-                ):
-                    raise
-                event["failure"] = memory["feedback"] = str(exc)[:3000]
+            terminal_key = f"p9-terminal-{index}"
+            if terminal_key in state.checkpoints:
+                term = receipt(terminal_key, lambda: None)
+                if term.get("ownership"):
+                    event.update(term["ownership"])
+                if term.get("candidate"):
+                    event["candidate"] = term["candidate"]
+                    outcome["revision"] = term["candidate"]
+                event["failure"] = memory["feedback"] = term["detail"]
                 outcome.update(
                     status="reverted_invalid_response"
-                    if exc.code == "invalid_response"
+                    if term["code"] == "invalid_response"
                     else "reverted_gate",
                     gate_errors=[event["failure"]],
                 )
+            else:
+                subset = {k: sources[k] for k in action.targets}
+                step_ownership = None
+                step_candidate = None
+                try:
+                    edit = patch(
+                        f"patch-{index}",
+                        ir,
+                        subset,
+                        dict(context, goal=action.goal),
+                        evidence,
+                        allowed_sources=subset,
+                    )
+                    revised, code = apply(ir, sources, edit, plan)
+                    ownership = owners(
+                        ir,
+                        edit.sources,
+                        edit.translations,
+                        global_change=any(
+                            x is not None
+                            for x in (
+                                edit.lookdev,
+                                edit.camera_graph,
+                                edit.motion_graph,
+                                edit.materials,
+                                edit.outdoor_horizon,
+                            )
+                        ),
+                    )
+                    step_ownership = ownership
+                    event.update(ownership)
+                    candidate = versions.build(revised, code)
+                    step_candidate = candidate
+                    skip_render = (
+                        not action.render_review
+                        and edit.lookdev is None
+                        and edit.materials is None
+                    )
+                    if skip_render:
+                        pending = candidate
+                        prev_targets = list(pending_meta.get("targets") or [])
+                        prev_rationales = list(pending_meta.get("rationales") or [])
+                        pending_meta = {
+                            "ownership": ownership,
+                            "targets": sorted(set(prev_targets) | set(action.targets)),
+                            "rationales": [*prev_rationales, edit.rationale][-6:],
+                        }
+                        event.update(candidate=candidate, skipped_render=True)
+                        memory["feedback"] = (
+                            f"Geometry edit passed BVH/gate checks and is staged as provisional "
+                            f"revision {candidate} without rendering (attached renders remain from "
+                            f"{cap_revision}). Continue geometry edits or call review / inspect / "
+                            f"edit(render_review=true) to verify visually and commit."
+                        )
+                        outcome.update(
+                            accepted=False,
+                            reverted=False,
+                            status="staged_geometry",
+                            revision=candidate,
+                            decision_reasons=["geometry_verified_render_deferred"],
+                        )
+                    else:
+                        review, keep, complete = visual_review(
+                            index, action, candidate, revised, ownership, edit.rationale
+                        )
+                        event.update(review=review.model_dump(), candidate=candidate)
+                        memory.update(unresolved=review.unresolved, feedback=review.next_step)
+                        if pending == candidate:
+                            prev_targets = list(pending_meta.get("targets") or [])
+                            prev_rationales = list(pending_meta.get("rationales") or [])
+                            pending_meta = {
+                                "ownership": ownership,
+                                "targets": sorted(set(prev_targets) | set(action.targets)),
+                                "rationales": [*prev_rationales, edit.rationale][-6:],
+                            }
+                        outcome.update(
+                            accepted=keep,
+                            reverted=not keep and not pending,
+                            status=review.decision.lower(),
+                            revision=candidate,
+                            decision_reasons=[review.evidence],
+                        )
+                except Failure as exc:
+                    if exc.code not in recoverable_errors:
+                        raise
+                    detail = str(exc)[:3000]
+                    term_payload = {
+                        "code": exc.code,
+                        "detail": detail,
+                        "ownership": step_ownership,
+                        "candidate": step_candidate,
+                    }
+                    receipt(terminal_key, lambda payload=term_payload: payload)
+                    event["failure"] = memory["feedback"] = detail
+                    if step_candidate:
+                        event["candidate"] = step_candidate
+                        outcome["revision"] = step_candidate
+                    outcome.update(
+                        status="reverted_invalid_response"
+                        if exc.code == "invalid_response"
+                        else "reverted_gate",
+                        gate_errors=[detail],
+                    )
             outcomes.append(outcome)
         if complete or index == cfg.p9_actions - 1:
             advance("stage4_hero", "stage5_region")

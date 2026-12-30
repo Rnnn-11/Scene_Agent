@@ -144,7 +144,11 @@ class QwenDaemonClient:
         if self.gpu_lock_path is not None and self._gpu_lock_cm is None:
             from .single_gpu_media import shared_gpu_device_lock
 
-            cm = shared_gpu_device_lock(self.gpu_lock_path)
+            cm = shared_gpu_device_lock(
+                self.gpu_lock_path,
+                owner=f"qwen:{id(self)}",
+                release_cb=self.close,
+            )
             cm.__enter__()
             self._gpu_lock_cm = cm
 

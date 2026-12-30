@@ -363,6 +363,8 @@ class BlenderNativeBackend:
         }
         if use_gpu and action == 'capture':
             env['COWORLD_LANDLOCK_GPU'] = '1'
+            env['OPTIX_CACHE_PATH'] = home
+            env['CUDA_CACHE_PATH'] = home
             if 'CUDA_VISIBLE_DEVICES' in os.environ:
                 env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
         return cmd, env
@@ -473,9 +475,8 @@ class BlenderNativeBackend:
             for rel in paths:
                 (inputs / rel).parent.mkdir(exist_ok=True)
                 shutil.copyfile(ws / rel, inputs / rel)
-            write(inputs / 'request.json', request or {})
-            use_gpu = (action == 'capture') and bool((request or {}).get('use_gpu', False))
-            cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action, use_gpu=use_gpu)
+            req_payload = dict(request or {})
+            use_gpu = (action == 'capture') and bool(req_payload.get('use_gpu', False))
             log = out / (action + '.log')
             default_timeout = 600 if action == 'capture' else 300
             timeout = (
@@ -483,33 +484,59 @@ class BlenderNativeBackend:
                 if action == 'capture'
                 else self.cfg.get('timeout_s', default_timeout)
             )
-            from contextlib import nullcontext
-            from ..guidance.single_gpu_media import shared_gpu_device_lock
+            from contextlib import ExitStack
+            from ..guidance.single_gpu_media import GPULockTimeout, shared_gpu_device_lock
 
-            gpu_guard = (
-                shared_gpu_device_lock(self.gpu_lock_path)
-                if (use_gpu and self.gpu_lock_path is not None)
-                else nullcontext()
-            )
-            with gpu_guard, log.open('w') as fh:
-                print(f'[V5] {action} launch, timeout={timeout}s', file=fh, flush=True)
-                try:
-                    result = subprocess.run(
-                        cmd,
-                        check=False,
-                        stdout=fh,
-                        stderr=subprocess.STDOUT,
-                        stdin=subprocess.DEVNULL,
-                        env=env,
-                        timeout=timeout,
+            lock_note = None
+            with ExitStack() as lock_stack:
+                if use_gpu and self.gpu_lock_path is not None:
+                    raw_lock_timeout = self.cfg.get(
+                        'gpu_lock_timeout_s',
+                        os.environ.get('COWORLD_GPU_LOCK_TIMEOUT_S'),
                     )
-                except subprocess.TimeoutExpired as exc:
-                    with log.open('rb') as stream:
-                        stream.seek(max(0, log.stat().st_size - 1200))
-                        tail = stream.read(1200).decode(errors='replace').strip()
-                    raise Failure(
-                        'blender_timeout', f'{action} timed out after {timeout}s. Log tail: {tail}'
-                    ) from exc
+                    gpu_lock_timeout_s = (
+                        max(0.05, float(raw_lock_timeout))
+                        if raw_lock_timeout is not None
+                        else min(30.0, max(5.0, float(timeout) * 0.25))
+                    )
+                    try:
+                        lock_stack.enter_context(
+                            shared_gpu_device_lock(
+                                self.gpu_lock_path,
+                                owner='cycles',
+                                timeout_s=gpu_lock_timeout_s,
+                            )
+                        )
+                    except GPULockTimeout as exc:
+                        use_gpu = False
+                        req_payload['use_gpu'] = False
+                        lock_note = (
+                            f'[V5] GPU lock timed out after {gpu_lock_timeout_s:.1f}s '
+                            f'({exc}); falling back to CPU'
+                        )
+                write(inputs / 'request.json', req_payload)
+                cmd, env = self._command(tmp, blender, BLENDER_RUNNER, action, use_gpu=use_gpu)
+                with log.open('w') as fh:
+                    if lock_note:
+                        print(lock_note, file=fh, flush=True)
+                    print(f'[V5] {action} launch, timeout={timeout}s, use_gpu={use_gpu}', file=fh, flush=True)
+                    try:
+                        result = subprocess.run(
+                            cmd,
+                            check=False,
+                            stdout=fh,
+                            stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL,
+                            env=env,
+                            timeout=timeout,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        with log.open('rb') as stream:
+                            stream.seek(max(0, log.stat().st_size - 1200))
+                            tail = stream.read(1200).decode(errors='replace').strip()
+                        raise Failure(
+                            'blender_timeout', f'{action} timed out after {timeout}s. Log tail: {tail}'
+                        ) from exc
             if result.returncode or any(
                 not f.is_file() or f.is_symlink() for f in outputs.iterdir()
             ):

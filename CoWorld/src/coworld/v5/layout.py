@@ -111,6 +111,20 @@ def _seat(scene, members, moving):
             v.base[1] += dy
 
 
+def _rel_signature(r):
+    """Canonical geometric constraint key; distinct clearances/tolerances/regions stay distinct."""
+    return (
+        r.subject,
+        r.relation,
+        r.target,
+        tuple(r.allowed_immersion_m) if r.allowed_immersion_m is not None else None,
+        r.min_clearance_m,
+        tuple(sorted(r.allowed_regions)),
+        r.tolerance_m,
+        bool(r.boundary_contract),
+    )
+
+
 def expand(scene, layout):
     """Return a new, flat instance list with unchanged hierarchy and explicit relations."""
     if not layout.arrays and not layout.slides and not layout.seat_on_support:
@@ -137,7 +151,7 @@ def expand(scene, layout):
     used = set()
     ids = set(seeds)
     relation_ids = {r.id for r in scene.spatial_relations}
-    relation_keys = {(r.subject, r.relation, r.target) for r in scene.spatial_relations}
+    relation_keys = {_rel_signature(r) for r in scene.spatial_relations}
     volumes = {v.id for n in scene.nodes for v in n.volumes}
     trial = scene.model_copy(deep=True)
     copies = {k: [k] for k in seeds}
@@ -158,7 +172,7 @@ def expand(scene, layout):
         for r in scene.spatial_relations:
             if r.subject not in a.members:
                 continue
-            rkey = (r.subject, r.relation, r.target)
+            rkey = _rel_signature(r)
             if rkey in seen_seed_rels:
                 continue
             seen_seed_rels.add(rkey)
@@ -192,7 +206,7 @@ def expand(scene, layout):
                     r = rel.model_copy(deep=True)
                     r.subject = mapping[r.subject]
                     r.target = mapping.get(r.target, r.target)
-                    rkey = (r.subject, r.relation, r.target)
+                    rkey = _rel_signature(r)
                     if rkey in relation_keys:
                         continue
                     relation_keys.add(rkey)

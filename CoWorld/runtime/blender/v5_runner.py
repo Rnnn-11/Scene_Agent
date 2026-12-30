@@ -924,6 +924,8 @@ def capture(req):
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
+    cycles_device = 'CPU'
+    cycles_gpu_names = []
     if bool(req.get('use_gpu', False)):
         gpu_enabled = False
         try:
@@ -933,7 +935,7 @@ def capture(req):
                     prefs.compute_device_type = backend_type
                     # Probe only the targeted NVIDIA backend so Intel SYCL/HIP probes never run.
                     if hasattr(prefs, 'get_devices_for_type'):
-                        gpus = list(prefs.get_devices_for_type(backend_type))
+                        gpus = [d for d in prefs.get_devices_for_type(backend_type) if d.type == backend_type]
                     else:
                         prefs.get_devices()
                         gpus = [d for d in prefs.devices if d.type == backend_type]
@@ -941,8 +943,10 @@ def capture(req):
                         for d in prefs.devices:
                             d.use = (d.type == backend_type)
                         scene.cycles.device = 'GPU'
+                        cycles_device = backend_type
+                        cycles_gpu_names = [str(d.name) for d in gpus]
                         gpu_enabled = True
-                        print(f'[V5] capture using Cycles GPU ({backend_type}, {len(gpus)} device(s))', flush=True)
+                        print(f'[V5] capture using Cycles GPU ({backend_type}, {cycles_gpu_names})', flush=True)
                         break
                 except Exception:
                     continue
@@ -950,6 +954,8 @@ def capture(req):
             print(f'[V5] capture GPU probe failed, falling back to CPU: {exc}', flush=True)
         if not gpu_enabled:
             scene.cycles.device = 'CPU'
+            cycles_device = 'CPU'
+            cycles_gpu_names = []
             print('[V5] capture GPU unavailable, falling back to CPU', flush=True)
     scene.cycles.samples = samples
     scene.cycles.max_bounces = 6 if interior else 4
@@ -1024,6 +1030,8 @@ def capture(req):
             id_palette={},
             owners={},
             temporal=temporal,
+            cycles_device=cycles_device,
+            cycles_gpu_names=cycles_gpu_names,
         )
 
     # Instance mask pass: single ObjectInfo flat-emission override with zero bounces,
@@ -1080,6 +1088,8 @@ def capture(req):
         id_palette=id_palette,
         owners=owners,
         temporal=temporal,
+        cycles_device=cycles_device,
+        cycles_gpu_names=cycles_gpu_names,
     )
 
 

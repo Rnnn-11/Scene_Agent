@@ -64,6 +64,10 @@ def validate(data):
     return data
 
 
+DRAFT_MAX_SIZE = (512, 288)
+DRAFT_MAX_SAMPLES = 4
+
+
 class Versions:
     def __init__(self, run, backend, plan, receipt, cfg):
         self.root = run / "p9"
@@ -110,10 +114,42 @@ class Versions:
         self.revisions[key] = ir, sources, ws
         return key
 
-    def capture(self, key, cameras, *, custom=False, samples=None, denoise=True):
+    def capture(
+        self,
+        key,
+        cameras,
+        *,
+        custom=False,
+        tier="full",
+        width=None,
+        height=None,
+        samples=None,
+        denoise=True,
+    ):
         ir, _, ws = self.revisions[key]
-        eff_samples = int(samples if samples is not None else self.cfg.blender_capture_samples)
-        cid = digest(canonical([key, custom, eff_samples, bool(denoise), [c.model_dump() for c in cameras]]))
+        cfg_w, cfg_h = int(self.cfg.blender_capture_size[0]), int(self.cfg.blender_capture_size[1])
+        cfg_samples = int(self.cfg.blender_capture_samples)
+        if tier == "draft":
+            eff_width = int(width if width is not None else min(cfg_w, DRAFT_MAX_SIZE[0]))
+            eff_height = int(height if height is not None else min(cfg_h, DRAFT_MAX_SIZE[1]))
+            eff_samples = int(samples if samples is not None else min(cfg_samples, DRAFT_MAX_SAMPLES))
+        else:
+            eff_width = int(width if width is not None else cfg_w)
+            eff_height = int(height if height is not None else cfg_h)
+            eff_samples = int(samples if samples is not None else cfg_samples)
+        cid = digest(
+            canonical(
+                [
+                    key,
+                    custom,
+                    eff_width,
+                    eff_height,
+                    eff_samples,
+                    bool(denoise),
+                    [c.model_dump() for c in cameras],
+                ]
+            )
+        )
         path = self.root / "views" / cid
 
         def generate():
@@ -132,8 +168,8 @@ class Versions:
                 path,
                 ir=ir,
                 cameras=cams,
-                width=self.cfg.blender_capture_size[0],
-                height=self.cfg.blender_capture_size[1],
+                width=eff_width,
+                height=eff_height,
                 interior=ir.interior,
                 samples=eff_samples,
                 denoise=bool(denoise),

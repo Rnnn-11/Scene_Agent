@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import yaml
@@ -68,10 +69,23 @@ def runpath(name):
 
 
 @contextlib.contextmanager
-def lock(path):
+def lock(path, *, timeout_s: float | None = None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, float(timeout_s))
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"timed out after {timeout_s:.1f}s waiting for lock {path}"
+                        )
+                    time.sleep(0.05)
         yield
 
 

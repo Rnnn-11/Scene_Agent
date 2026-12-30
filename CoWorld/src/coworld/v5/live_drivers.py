@@ -167,7 +167,7 @@ _EFFORT_RANK = {'minimal': 0, 'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4}
 _AUX_DESIGN_STAGES = frozenset({
     'p4_inspection_plan', 'p4_visual_gap', 'p4_camera', 'p5_overview_camera',
     'v5_requirements', 'v5_wm0_plan', 'v5_lookdev', 'v5_video_camera', 'v5_image_camera',
-    'p9_wm0', 'p9_concepts', 'p9_qwen', 'p9_tour', 'p9_action', 'p9_gaps',
+    'p9_wm0', 'p9_concepts', 'p9_qwen', 'p9_tour', 'p9_action', 'p9_gaps', 'p9_solar_revise',
 })
 _AUX_REVIEW_STAGES = frozenset({
     'p4_inspection_review', 'p5_ref_audit', 'p5_video_frames', 'p5_partial',
@@ -226,9 +226,10 @@ def make_live_drivers(run, cfg, *, cached_only=False):
                 return False
             try:
                 until = read(sf).get('until')
-                return until is None or time.time() < float(until)
+                expiry = float(until) if until is not None else (sf.stat().st_mtime + 600.0)
+                return time.time() < expiry
             except Exception:
-                return True
+                return time.time() < (sf.stat().st_mtime + 600.0)
 
         serial = _p9_serial_active()
         guard = llm_sem if llm_sem is not None and not serial else lock(run.parent / '.v5-model.lock')

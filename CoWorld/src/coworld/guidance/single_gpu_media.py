@@ -17,10 +17,11 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 from PIL import Image
@@ -81,15 +82,73 @@ class VideoGenerationReceipt(Strict):
     external_media_api_cost: float = 0.0
 
 
+class GPULockTimeout(TimeoutError):
+    """Raised when the shared GPU device lock cannot be acquired within timeout_s."""
+
+
+_GPU_COORD_LOCK = threading.Lock()
+_GPU_HOLDERS: dict[Path, dict[str, Callable[[], None]]] = {}
+
+
+def release_gpu_holders(lock_path: Path | str, *, exclude: str | None = None) -> list[str]:
+    """Proactively release any persistent in-process GPU holders (e.g. Qwen daemon) before lock acquisition."""
+    lp = Path(lock_path).resolve()
+    with _GPU_COORD_LOCK:
+        items = [
+            (owner, cb)
+            for owner, cb in _GPU_HOLDERS.get(lp, {}).items()
+            if owner != exclude
+        ]
+    released: list[str] = []
+    for owner, cb in items:
+        try:
+            cb()
+            released.append(owner)
+        except Exception:
+            pass
+    return released
+
+
 @contextmanager
-def shared_gpu_device_lock(lock_path: Path | str):
-    """Global single-GPU mutex shared across Qwen, SolarRenderer, WorldRender, and GPU verifiers."""
+def shared_gpu_device_lock(
+    lock_path: Path | str,
+    *,
+    owner: str | None = None,
+    release_cb: Callable[[], None] | None = None,
+    timeout_s: float | None = None,
+):
+    """Unified single-GPU scheduler mutex shared across FLUX, Qwen, SolarRenderer, WorldRender, and Cycles."""
     lp = Path(lock_path).resolve()
     lp.parent.mkdir(parents=True, exist_ok=True)
+    # Evict persistent in-process holders (such as Qwen daemon) before waiting on flock to prevent deadlock.
+    release_gpu_holders(lp, exclude=owner)
     from .idle_gpu import demand_file
-    # Demand is held from before the GPU wait through model release.
-    with lock(demand_file(lp)), lock(lp):
-        yield lp
+
+    deadline = (time.monotonic() + max(0.0, float(timeout_s))) if timeout_s is not None else None
+
+    def _rem() -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+
+    try:
+        # Demand is held from before the GPU wait through model release.
+        with lock(demand_file(lp), timeout_s=_rem()), lock(lp, timeout_s=_rem()):
+            if owner and release_cb is not None:
+                with _GPU_COORD_LOCK:
+                    _GPU_HOLDERS.setdefault(lp, {})[owner] = release_cb
+            try:
+                yield lp
+            finally:
+                if owner and release_cb is not None:
+                    with _GPU_COORD_LOCK:
+                        holders = _GPU_HOLDERS.get(lp)
+                        if holders is not None:
+                            holders.pop(owner, None)
+                            if not holders:
+                                _GPU_HOLDERS.pop(lp, None)
+    except TimeoutError as exc:
+        raise GPULockTimeout(str(exc)) from exc
 
 
 def decode_video_keyframes(
@@ -325,7 +384,7 @@ class SingleGPUVideoAdapter:
         first_sha = filehash(first_frame) if (first_frame and first_frame.is_file()) else None
         exported = list(exported_conditions or ['structure_video', 'prompt'])
 
-        with shared_gpu_device_lock(self.cfg.gpu_lock_path):
+        with shared_gpu_device_lock(self.cfg.gpu_lock_path, owner='solar'):
             t0 = time.monotonic()
             prompt_file.write_text(prompt, encoding='utf-8')
             (out / 'video-receipt.json').unlink(missing_ok=True)

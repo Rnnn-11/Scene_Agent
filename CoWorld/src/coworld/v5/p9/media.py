@@ -60,6 +60,15 @@ non_diegetic_music:
 {self.non_diegetic_music}"""
 
 
+class StrictCaption(Caption):
+    @model_validator(mode="after")
+    def strict_word_bounds(self):
+        words = len(self.detailed_description.split())
+        if not 350 <= words <= 500:
+            raise ValueError(f"SolarRenderer requires 350-500 words, got {words}")
+        return self
+
+
 class Direction(Strict):
     prompt: str = Field(min_length=1)
     preserve: list[str]
@@ -186,6 +195,9 @@ def reference(
         decision, selected=len(choices) - len(shortlist) + decision["selected"]
     )
     anchor = Path(choices[decision["selected"]]["path"])
+    # Release Qwen immediately after selection so subsequent Blender GPU capture or Solar never blocks on it.
+    if hasattr(daemon, "close"):
+        daemon.close()
     record = {
         "name": name,
         "revision": key,
@@ -206,6 +218,24 @@ def reference(
                 [*frames, str(anchor)],
                 concepts=False,
             )
+            word_count = len(caption.detailed_description.split())
+            if not 350 <= word_count <= 500:
+                try:
+                    caption = ask(
+                        "p9_solar_revise",
+                        {
+                            "goal": goal,
+                            "word_count": word_count,
+                            "target_words": "350-500",
+                            "draft": caption.model_dump(exclude={"schema_version"}),
+                        },
+                        StrictCaption,
+                        (),
+                        concepts=False,
+                    )
+                except Failure as exc:
+                    if exc.code != "invalid_response":
+                        raise
             prompt = caption.full()
             daemon.close()
             receipt = adapter.generate(

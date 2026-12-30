@@ -74,9 +74,10 @@ def _serial_active(run):
         return False
     try:
         until = read(sf).get("until")
-        return until is None or time.time() < float(until)
+        expiry = float(until) if until is not None else (sf.stat().st_mtime + 600.0)
+        return time.time() < expiry
     except Exception:
-        return True
+        return time.time() < (sf.stat().st_mtime + 600.0)
 
 
 def wave(run, jobs, worker):
